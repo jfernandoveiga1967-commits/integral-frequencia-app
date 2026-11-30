@@ -772,6 +772,8 @@ export interface SemanarioPlan {
   substitutionReason?: string; // Motivo da substituição (quando status === 'substituida')
   photos?: string[]; // URLs ou Base64 das fotos/mídias anexas
   notes?: string; // Observações gerais
+  turno?: 'manha' | 'tarde'; // Turno da atividade (especialmente no Curso de Férias: Manhã ou Tarde)
+  isCursoFerias?: boolean; // Indica atividade pertencente ao Modo Curso de Férias (13/01 a 29/01/2027)
   createdAt?: string;
   updatedAt?: string;
   updatedBy?: string;

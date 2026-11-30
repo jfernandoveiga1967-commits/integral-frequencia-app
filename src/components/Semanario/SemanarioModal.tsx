@@ -24,6 +24,7 @@ import {
 import { ActivityItem, DayOfWeek, ScheduleBlock, SemanarioPlan, SemanarioStatus, TurmaAtribuicao, TurmaType, UserProfile } from '../../types';
 import {
   getCategoriesForTurma,
+  getAllCategoriesAlphabetical,
   getScheduleBlocksForTurma,
   generateCuratedProposal,
   isTurmaEligibleForProjeto,
@@ -31,6 +32,12 @@ import {
   upsertSemanarioPlans,
   normalizeKeyComponent,
   normalizeTimeKey,
+  VACATION_BASE_SLOTS,
+  VACATION_MODALITY_SUGGESTIONS,
+  isDateInVacationPeriod,
+  isWeekInVacationPeriod,
+  inferTurnoFromTimeSlot,
+  buildVacationSlotPlanId,
 } from '../../utils/semanarioUtils';
 import { loadSemanarioPlans } from '../../utils/storageUtils';
 import { getWeekInfo, getWeekDays, normalizeDayOfWeek, getDayOfWeekFromDate } from '../../utils/dateUtils';
@@ -55,6 +62,7 @@ interface SemanarioModalProps {
   defaultDate?: string;
   defaultDayOfWeek?: DayOfWeek;
   existingPlans?: SemanarioPlan[];
+  isVacationMode?: boolean;
 }
 
 // Dias letivos da semana para replicação
@@ -83,16 +91,18 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
   defaultDate,
   defaultDayOfWeek = 'segunda',
   existingPlans,
+  isVacationMode = false,
 }) => {
   // Contextual metadata
   const [turma, setTurma] = useState<TurmaType>(turmas[0] || '1º Ano Azul');
   const [dayOfWeek, setDayOfWeek] = useState<DayOfWeek>(defaultDayOfWeek);
   const [timeSlot, setTimeSlot] = useState<string>('13:30 - 14:30');
+  const [turno, setTurno] = useState<'manha' | 'tarde'>('tarde');
 
   // Exact Requested Fields
   // 1. Tema da Semana
   const [weekTheme, setWeekTheme] = useState<string>('');
-  // 2. Categoria
+  // 2. Categoria / Modalidade (totalmente editável)
   const [category, setCategory] = useState<string>('');
   // 3. Atividade Proposta
   const [title, setTitle] = useState<string>('');
@@ -144,10 +154,36 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
     return weekDays[idx]?.dateStr || weekInfo.startDate;
   };
 
+  const effectiveVacationMode = useMemo(() => {
+    const targetDayDate = getDateForDay(dayOfWeek);
+    return Boolean(
+      isVacationMode ||
+        isWeekInVacationPeriod(weekInfo) ||
+        isDateInVacationPeriod(initialPlan?.date) ||
+        isDateInVacationPeriod(targetDayDate) ||
+        initialPlan?.isCursoFerias ||
+        (initialPlan?.id && initialPlan.id.startsWith('plan_ferias_'))
+    );
+  }, [isVacationMode, weekInfo, initialPlan, dayOfWeek, weekDays]);
+
   // Available categories for currently selected class strictly from Grade Horária (alphabetical)
   const availableCategories = useMemo(() => {
     return getCategoriesForTurma(turma, schedules, activitiesList);
   }, [turma, schedules, activitiesList]);
+
+  // Full selectable suggestions list (class categories + global catalog + vacation workshops when applicable)
+  const modalitySuggestionOptions = useMemo(() => {
+    const allCatalog = getAllCategoriesAlphabetical(activitiesList);
+    const merged = new Set<string>([
+      ...(effectiveVacationMode ? VACATION_MODALITY_SUGGESTIONS : []),
+      ...availableCategories,
+      ...allCatalog,
+    ]);
+    return Array.from(merged)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }));
+  }, [availableCategories, activitiesList, effectiveVacationMode]);
 
   // Scheduled blocks for currently selected turma and day of week
   const scheduledBlocksForDay = useMemo(() => {
@@ -189,9 +225,16 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
       if (initialPlan) {
         const initTurma = initialPlan.turma || turmas[0] || '1º Ano Azul';
         const initDay = normalizeDayOfWeek(initialPlan.dayOfWeek) || defaultDayOfWeek;
+        const initIsVacation = Boolean(
+          isVacationMode ||
+            isWeekInVacationPeriod(weekInfo) ||
+            isDateInVacationPeriod(initialPlan.date) ||
+            initialPlan.isCursoFerias ||
+            (initialPlan.id && initialPlan.id.startsWith('plan_ferias_'))
+        );
         const validCats = getCategoriesForTurma(initTurma, schedules, activitiesList);
-        const initCat = initialPlan.category || validCats[0] || '';
-        const initTime = initialPlan.timeSlot || '13:30 - 14:30';
+        const initCat = initialPlan.category || (initIsVacation ? 'Oficina de Culinária' : validCats[0] || '');
+        const initTime = initialPlan.timeSlot !== undefined ? initialPlan.timeSlot : (initIsVacation ? '' : '13:30 - 14:30');
 
         // Caso o card tenha vindo como placeholder/parcial, resgata o registro salvo equivalente se existir
         const pool = existingPlans && existingPlans.length > 0 ? existingPlans : loadSemanarioPlans();
@@ -203,6 +246,9 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
                 if (normalizeKeyComponent(p.turma) !== normalizeKeyComponent(initTurma)) return false;
                 const pDay = normalizeDayOfWeek(p.dayOfWeek) || (p.date ? getDayOfWeekFromDate(p.date) : null);
                 if (pDay !== initDay) return false;
+                if (initIsVacation && initialPlan.timeSlot && normalizeTimeKey(p.timeSlot) === normalizeTimeKey(initialPlan.timeSlot)) {
+                  return true;
+                }
                 return normalizeKeyComponent(p.category) === normalizeKeyComponent(initCat);
               })
             : undefined;
@@ -211,10 +257,14 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
           ? { ...initialPlan, ...savedFallback }
           : initialPlan;
 
-        // Mantém preenchidos: Turma, Dia da Semana, Horário e Categoria
+        const resolvedTime = sourcePlan.timeSlot !== undefined ? sourcePlan.timeSlot : initTime;
+        const fallbackShift = sourcePlan.id?.includes('_tarde_') ? 'tarde' : 'manha';
+
+        // Mantém preenchidos: Turma, Dia da Semana, Horário, Turno e Categoria/Modalidade
         setTurma(initTurma);
         setDayOfWeek(initDay);
-        setTimeSlot(sourcePlan.timeSlot || initTime);
+        setTimeSlot(resolvedTime);
+        setTurno(sourcePlan.turno || (resolvedTime.trim() ? inferTurnoFromTimeSlot(resolvedTime) : fallbackShift));
         setCategory(sourcePlan.category || initCat);
         setStatus(sourcePlan.status || 'pendente');
 
@@ -233,12 +283,22 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
         const initialTurma = turmas[0] || '1º Ano Azul';
         const cats = getCategoriesForTurma(initialTurma, schedules, activitiesList);
         const blocks = getScheduleBlocksForTurma(initialTurma, defaultDayOfWeek, schedules);
-        const defaultTime = blocks.length > 0 ? `${blocks[0].startTime} - ${blocks[0].endTime}` : '13:30 - 14:30';
-        const defaultCat = blocks.length > 0 ? blocks[0].activityId : cats[0] || '';
+        const defaultIsVacation = Boolean(isVacationMode || isWeekInVacationPeriod(weekInfo));
+        const defaultTime = defaultIsVacation
+          ? ''
+          : blocks.length > 0
+          ? `${blocks[0].startTime} - ${blocks[0].endTime}`
+          : '13:30 - 14:30';
+        const defaultCat = defaultIsVacation
+          ? 'Oficina de Culinária'
+          : blocks.length > 0
+          ? blocks[0].activityId
+          : cats[0] || '';
 
         setTurma(initialTurma);
         setDayOfWeek(defaultDayOfWeek);
         setTimeSlot(defaultTime);
+        setTurno(defaultIsVacation ? 'manha' : inferTurnoFromTimeSlot(defaultTime));
         setCategory(defaultCat);
         setStatus('pendente');
 
@@ -269,16 +329,19 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
     initialPlan?.dayOfWeek,
     initialPlan?.category,
     initialPlan?.timeSlot,
+    isVacationMode,
   ]);
 
-  // Adjust category if turma changes and previously selected category is invalid
+  // Adjust category if turma changes in regular mode and no custom modality is set
   const handleTurmaChange = (newTurma: TurmaType) => {
     setTurma(newTurma);
     // Remove newTurma from copy selections if it was selected
     setSelectedCopyTurmas((prev) => prev.filter((t) => t !== newTurma));
-    const validCats = getCategoriesForTurma(newTurma, schedules, activitiesList);
-    if (!validCats.includes(category)) {
-      setCategory(validCats[0] || '');
+    if (!effectiveVacationMode) {
+      const validCats = getCategoriesForTurma(newTurma, schedules, activitiesList);
+      if (!category.trim() && validCats.length > 0) {
+        setCategory(validCats[0] || '');
+      }
     }
   };
 
@@ -523,13 +586,28 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
     const savedObj = objectives.trim();
     const targetYear = initialPlan?.year || year;
     const targetWeekNumber = initialPlan?.weekNumber || weekNumber;
-    const resolvedCategory = category.trim() || availableCategories[0] || 'Acolhimento';
 
     // Recalcula a data correta caso o dia da semana tenha sido alterado na edição/criação
     const primaryDate =
       initialPlan?.dayOfWeek && initialPlan.dayOfWeek !== dayOfWeek
         ? getDateForDay(dayOfWeek)
         : initialPlan?.date || getDateForDay(dayOfWeek);
+
+    const isVacationPlan = Boolean(
+      effectiveVacationMode ||
+        isDateInVacationPeriod(primaryDate) ||
+        (initialPlan?.id && initialPlan.id.startsWith('plan_ferias_')) ||
+        initialPlan?.isCursoFerias
+    );
+
+    const resolvedCategory =
+      category.trim() ||
+      (isVacationPlan ? 'Atividade de Férias' : availableCategories[0] || 'Acolhimento');
+    const resolvedTimeSlot =
+      timeSlot.trim() ||
+      (isVacationPlan ? '' : turno === 'manha' ? '08:30 - 09:45' : '13:30 - 14:45');
+    const resolvedTurno: 'manha' | 'tarde' =
+      turno || (resolvedTimeSlot ? inferTurnoFromTimeSlot(resolvedTimeSlot) : 'manha');
 
     const currentAllPlans = existingPlans && existingPlans.length > 0 ? existingPlans : loadSemanarioPlans();
     const cleanAllPlans = deduplicateSemanarioPlans(currentAllPlans);
@@ -596,12 +674,21 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
       return `plan_sched_${safeTurmaId}_${targetDay}_${safeCatId}_${safeTime}_w${targetWeekNumber}_${targetYear}`;
     };
 
-    // Se o usuário mudou turma, dia ou categoria em um registro existente, não reutilizar/sobrescrever o ID do slot anterior
+    // Identifica se o plano original veio de um bloco-base do Curso de Férias (ex: manha_1, tarde_2)
+    const matchedVacationBaseSlot = isVacationPlan
+      ? VACATION_BASE_SLOTS.find(
+          (slot) => Boolean(initialPlan?.id && initialPlan.id.includes(`_${slot.slotKey}_`))
+        )
+      : undefined;
+
+    // Se o usuário mudou turma ou dia (ou categoria no modo regular), não sobrescrever o ID do slot anterior.
+    // No Curso de Férias, editar o nome da modalidade em-place preserva o ID do bloco para não duplicar o slot base.
     const slotChanged = Boolean(
       initialPlan?.id &&
         ((initialPlan.turma && normalizeKeyComponent(initialPlan.turma) !== normalizeKeyComponent(turma)) ||
           (initialPlan.dayOfWeek && normalizeDayOfWeek(initialPlan.dayOfWeek) !== dayOfWeek) ||
-          (initialPlan.category &&
+          (!isVacationPlan &&
+            initialPlan.category &&
             normalizeKeyComponent(initialPlan.category) !== normalizeKeyComponent(resolvedCategory)))
     );
 
@@ -610,7 +697,7 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
       dayOfWeek,
       primaryDate,
       resolvedCategory,
-      timeSlot,
+      resolvedTimeSlot,
       savedTitle
     );
 
@@ -618,8 +705,10 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
       initialPlan?.id && !slotChanged
         ? initialPlan.id
         : existingPrimaryMatch?.id ||
-          buildDeterministicSlotId(turma, dayOfWeek, resolvedCategory, timeSlot) ||
-          `plan_${Date.now()}_w${targetWeekNumber}_${targetYear}_${Math.random().toString(36).substring(2, 7)}`;
+          (isVacationPlan && matchedVacationBaseSlot
+            ? buildVacationSlotPlanId(turma, dayOfWeek, matchedVacationBaseSlot.slotKey, targetWeekNumber, targetYear)
+            : buildDeterministicSlotId(turma, dayOfWeek, resolvedCategory, resolvedTimeSlot)) ||
+          `${isVacationPlan ? 'plan_ferias_custom_' : 'plan_'}${Date.now()}_w${targetWeekNumber}_${targetYear}_${Math.random().toString(36).substring(2, 7)}`;
 
     const hadInitialDesc = Boolean(
       !slotChanged &&
@@ -633,7 +722,9 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
       year: targetWeekNumber ? targetYear : year,
       date: primaryDate,
       dayOfWeek,
-      timeSlot,
+      timeSlot: resolvedTimeSlot,
+      turno: resolvedTurno,
+      ...(isVacationPlan ? { isCursoFerias: true } : {}),
       weekTheme: weekTheme.trim() || undefined,
       category: resolvedCategory,
       title: savedTitle,
@@ -677,21 +768,25 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
         }
 
         const targetDate = getDateForDay(d);
+        const targetIsVacation = Boolean(isVacationPlan || isDateInVacationPeriod(targetDate));
 
-        // Para outras turmas ou outros dias da semana, alinha ao horário oficial da mesma categoria na grade daquela turma/dia
-        let targetTimeSlot = timeSlot;
-        const targetBlocks = getScheduleBlocksForTurma(t, d, schedules);
-        const normCat = normalizeKeyComponent(resolvedCategory);
-        const matchingCategoryBlocks = targetBlocks.filter(
-          (b) => normalizeKeyComponent(b.activityId) === normCat
-        );
-        if (matchingCategoryBlocks.length > 0) {
-          const sameTimeBlock = matchingCategoryBlocks.find(
-            (b) => normalizeTimeKey(`${b.startTime} - ${b.endTime}`) === normalizeTimeKey(timeSlot)
+        // No modo regular, alinha ao horário oficial da mesma categoria na grade daquela turma/dia;
+        // No Curso de Férias, preserva exatamente o horário, turno, modalidade e monitora editados!
+        let targetTimeSlot = resolvedTimeSlot;
+        if (!targetIsVacation) {
+          const targetBlocks = getScheduleBlocksForTurma(t, d, schedules);
+          const normCat = normalizeKeyComponent(resolvedCategory);
+          const matchingCategoryBlocks = targetBlocks.filter(
+            (b) => normalizeKeyComponent(b.activityId) === normCat
           );
-          const chosenBlock = sameTimeBlock || matchingCategoryBlocks[0];
-          if (chosenBlock && (t !== turma || d !== dayOfWeek || !targetTimeSlot)) {
-            targetTimeSlot = `${chosenBlock.startTime} - ${chosenBlock.endTime}`;
+          if (matchingCategoryBlocks.length > 0) {
+            const sameTimeBlock = matchingCategoryBlocks.find(
+              (b) => normalizeTimeKey(`${b.startTime} - ${b.endTime}`) === normalizeTimeKey(resolvedTimeSlot)
+            );
+            const chosenBlock = sameTimeBlock || matchingCategoryBlocks[0];
+            if (chosenBlock && (t !== turma || d !== dayOfWeek || !targetTimeSlot)) {
+              targetTimeSlot = `${chosenBlock.startTime} - ${chosenBlock.endTime}`;
+            }
           }
         }
 
@@ -707,8 +802,12 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
 
         const replicaId =
           existingMatch?.id ||
-          buildDeterministicSlotId(t, d, resolvedCategory, targetTimeSlot) ||
-          `plan_${Date.now()}_${replicaIndex++}_w${targetWeekNumber}_${targetYear}_${d}_${Math.random().toString(36).substring(2, 7)}`;
+          (targetIsVacation && matchedVacationBaseSlot
+            ? buildVacationSlotPlanId(t, d, matchedVacationBaseSlot.slotKey, targetWeekNumber, targetYear)
+            : !targetIsVacation
+            ? buildDeterministicSlotId(t, d, resolvedCategory, targetTimeSlot)
+            : null) ||
+          `${targetIsVacation ? 'plan_ferias_custom_' : 'plan_'}${Date.now()}_${replicaIndex++}_w${targetWeekNumber}_${targetYear}_${d}_${Math.random().toString(36).substring(2, 7)}`;
 
         replicatedPlans.push({
           ...primaryPlan,
@@ -719,6 +818,8 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
           dayOfWeek: d,
           date: targetDate,
           timeSlot: targetTimeSlot,
+          turno: resolvedTurno,
+          ...(targetIsVacation ? { isCursoFerias: true } : {}),
           status: copyExecutionRecords ? status : 'pendente',
           substitutionReason: copyExecutionRecords && status === 'substituida' ? substitutionReason.trim() : undefined,
           photos: copyExecutionRecords && photos.length > 0 ? [...photos] : undefined,
@@ -765,11 +866,18 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
               <FileText className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-extrabold text-white">
-                {initialPlan?.id ? 'Editar Proposta' : 'Nova Proposta do Semanário'}
-              </h3>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-extrabold text-white">
+                  {initialPlan?.id ? 'Editar Proposta' : 'Nova Proposta do Semanário'}
+                </h3>
+                {effectiveVacationMode && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-black bg-amber-400 text-slate-950">
+                    ☀️ Curso de Férias
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
-                Semana {weekNumber} • Ano {year} • Programa Integral
+                Semana {weekNumber} • Ano {year} • {effectiveVacationMode ? 'Turmas 2027 (Manhã + Tarde)' : 'Programa Integral'}
               </p>
             </div>
           </div>
@@ -852,53 +960,91 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
 
         {/* Modal Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-4">
-          {/* Top Context Bar: Turma, Dia da Semana, Horário */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-slate-50 border border-slate-200 rounded-2xl">
-            <div>
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                Turma Oficial ({turmas.length} turmas)
-              </label>
-              <select
-                value={turma}
-                onChange={(e) => handleTurmaChange(e.target.value)}
-                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
-              >
-                {turmas.map((t, tIdx) => (
-                  <option key={`${t}-${tIdx}`} value={t}>
-                    {t}
-                  </option>
-                ))}
-              </select>
-            </div>
+          {/* Top Context Bar: Turma, Dia da Semana, Turno & Horário */}
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {effectiveVacationMode ? `Turma 2027 (${turmas.length} turmas)` : `Turma Oficial (${turmas.length} turmas)`}
+                </label>
+                <select
+                  value={turma}
+                  onChange={(e) => handleTurmaChange(e.target.value)}
+                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
+                >
+                  {turmas.map((t, tIdx) => (
+                    <option key={`${t}-${tIdx}`} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                Dia da Semana
-              </label>
-              <select
-                value={dayOfWeek}
-                onChange={(e) => handleDayOfWeekChange(e.target.value as DayOfWeek)}
-                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
-              >
-                <option value="segunda">Segunda-feira</option>
-                <option value="terca">Terça-feira</option>
-                <option value="quarta">Quarta-feira</option>
-                <option value="quinta">Quinta-feira</option>
-                <option value="sexta">Sexta-feira</option>
-              </select>
-            </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Dia da Semana
+                </label>
+                <select
+                  value={dayOfWeek}
+                  onChange={(e) => handleDayOfWeekChange(e.target.value as DayOfWeek)}
+                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
+                >
+                  <option value="segunda">Segunda-feira</option>
+                  <option value="terca">Terça-feira</option>
+                  <option value="quarta">Quarta-feira</option>
+                  <option value="quinta">Quinta-feira</option>
+                  <option value="sexta">Sexta-feira</option>
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                Horário / Faixa
-              </label>
-              <input
-                type="text"
-                value={timeSlot}
-                onChange={(e) => setTimeSlot(e.target.value)}
-                placeholder="Ex: 13:30 - 14:30"
-                className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-              />
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Turno
+                </label>
+                <div className="grid grid-cols-2 gap-1 bg-white border border-slate-200 rounded-xl p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setTurno('manha')}
+                    className={`py-1 px-2 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                      turno === 'manha'
+                        ? 'bg-amber-400 text-slate-950 shadow-2xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    ☀️ Manhã
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTurno('tarde')}
+                    className={`py-1 px-2 rounded-lg text-[11px] font-extrabold transition-all cursor-pointer ${
+                      turno === 'tarde'
+                        ? 'bg-indigo-600 text-white shadow-2xs'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    🌤️ Tarde
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Horário / Faixa
+                </label>
+                <input
+                  type="text"
+                  value={timeSlot}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTimeSlot(nextVal);
+                    if (/\d{1,2}[:h]\d{0,2}/.test(nextVal)) {
+                      setTurno(inferTurnoFromTimeSlot(nextVal));
+                    }
+                  }}
+                  placeholder="Ex: 09:00 - 10:00 (opcional)"
+                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                />
+              </div>
             </div>
           </div>
 
@@ -913,16 +1059,16 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
               type="text"
               value={weekTheme}
               onChange={(e) => setWeekTheme(e.target.value)}
-              placeholder="Ex: Perdoar como Jesus nos ensinou"
+              placeholder={effectiveVacationMode ? 'Ex: Semana da Aventura Aquática & Culinária' : 'Ex: Perdoar como Jesus nos ensinou'}
               className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
             />
           </div>
 
-          {/* 2. Categoria */}
-          <div>
-            <div className="flex items-center justify-between mb-1">
+          {/* 2. Categoria / Modalidade (Editável + Catálogo) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
               <label className="text-xs font-bold text-slate-800">
-                Categoria
+                Modalidade / Categoria (editável livremente)
               </label>
               {isTurmaEligibleForProjeto(turma) && (
                 <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-1.5 py-0.2 rounded-md border border-rose-200">
@@ -930,17 +1076,40 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
                 </span>
               )}
             </div>
-            <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-              className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
-            >
-              {availableCategories.map((cat) => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <div className="sm:col-span-7 relative">
+                <input
+                  type="text"
+                  list="modal-category-suggestions"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  placeholder="Digite qualquer modalidade (ex: Oficina de Culinária, Gincana Aquática, Natação...)"
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                />
+                <datalist id="modal-category-suggestions">
+                  {modalitySuggestionOptions.map((cat) => (
+                    <option key={cat} value={cat} />
+                  ))}
+                </datalist>
+              </div>
+              <div className="sm:col-span-5">
+                <select
+                  value={modalitySuggestionOptions.includes(category) ? category : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setCategory(e.target.value);
+                  }}
+                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 cursor-pointer"
+                  title="Selecionar rapidamente uma modalidade do catálogo"
+                >
+                  <option value="">Escolher do catálogo...</option>
+                  {modalitySuggestionOptions.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
           </div>
 
           {/* 3. Atividade Proposta */}
@@ -980,11 +1149,11 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
             />
           </div>
 
-          {/* 4. ADI Responsável & 5. Monitora(s) */}
+          {/* 4. ADI Responsável & 5. Monitora(s) (Digitação livre aceita) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-slate-800 mb-1">
-                ADI Responsável
+                ADI Responsável <span className="text-[10px] font-medium text-slate-500">(livre ou lista)</span>
               </label>
               <div className="relative">
                 <input
@@ -992,7 +1161,7 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
                   list="adi-suggestions"
                   value={adiResponsible}
                   onChange={(e) => setAdiResponsible(e.target.value)}
-                  placeholder="Ex: Patrícia"
+                  placeholder="Ex: Patrícia ou digite outro nome..."
                   className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                 />
                 <datalist id="adi-suggestions">
@@ -1005,7 +1174,7 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
 
             <div>
               <label className="block text-xs font-bold text-slate-800 mb-1">
-                Monitora(s)
+                Monitora(s) / Responsável <span className="text-[10px] font-medium text-slate-500">(digitação livre)</span>
               </label>
               <div className="relative">
                 <input
@@ -1013,7 +1182,7 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
                   list="monitors-suggestions"
                   value={monitors}
                   onChange={(e) => setMonitors(e.target.value)}
-                  placeholder="Ex: Sthefany e Márcia"
+                  placeholder="Digite livremente (ex: Tia Carla - Apoio Manhã) ou selecione..."
                   className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                 />
                 <datalist id="monitors-suggestions">
@@ -1022,6 +1191,9 @@ export const SemanarioModal: React.FC<SemanarioModalProps> = ({
                   ))}
                 </datalist>
               </div>
+              <p className="text-[10px] text-slate-500 mt-1">
+                Aceita nomes avulsos de outros setores sem necessidade de cadastro em Usuários.
+              </p>
             </div>
           </div>
 

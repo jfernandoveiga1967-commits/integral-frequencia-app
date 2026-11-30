@@ -3185,6 +3185,8 @@ function mapFirestoreDocToSemanarioPlan(docId: string, data: any): SemanarioPlan
     substitutionReason: data.substitutionReason || '',
     photos: Array.isArray(data.photos) ? data.photos : [],
     notes: data.notes || '',
+    ...(data.turno === 'manha' || data.turno === 'tarde' ? { turno: data.turno } : {}),
+    ...(data.isCursoFerias !== undefined ? { isCursoFerias: Boolean(data.isCursoFerias) } : {}),
     createdAt: data.createdAt || '',
     updatedAt: data.updatedAt || '',
     updatedBy: data.updatedBy || '',
@@ -3242,6 +3244,8 @@ function buildSemanarioFirestorePayload(plan: SemanarioPlan, includePhotos = tru
 
   if (plan.horaInicio) payload.horaInicio = plan.horaInicio;
   if (plan.horaFim) payload.horaFim = plan.horaFim;
+  if (plan.turno === 'manha' || plan.turno === 'tarde') payload.turno = plan.turno;
+  if (plan.isCursoFerias !== undefined) payload.isCursoFerias = Boolean(plan.isCursoFerias);
 
   // Se for apenas troca de status em card sem texto carregado (ex.: placeholder/parcial),
   // NUNCA grava strings vazias por cima dos campos pedagógicos já salvos no Firestore!

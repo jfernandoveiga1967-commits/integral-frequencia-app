@@ -3321,13 +3321,22 @@ export function generateSemanarioPDFReport(
       doc.addPage();
     }
 
-    const turmaPlans = plans.filter((p) => p.turma === turmaName);
+    const turmaPlans = plans.filter(
+      (p) => (p.turma || '').trim().toLowerCase() === (turmaName || '').trim().toLowerCase()
+    );
+
+    const hasVacationContext =
+      (weekInfo.endDate >= '2027-01-13' && weekInfo.startDate <= '2027-01-29') ||
+      turmaPlans.some((p) => p.isCursoFerias || (p.date && p.date >= '2027-01-13' && p.date <= '2027-01-29'));
 
     // Filter labels for Header Tier 4
     const filterDetails: string[] = [
       `Semana ${weekInfo.weekNumber} (${formatDateBR(weekInfo.startDate)} a ${formatDateBR(weekInfo.endDate)})`,
       `Turma: ${turmaName}`,
     ];
+    if (hasVacationContext) {
+      filterDetails.push('Curso de Férias (13/01 a 29/01/2027)');
+    }
     if (selectedDay && selectedDay !== 'all') {
       filterDetails.push(`Dia: ${dayLabels[selectedDay] || selectedDay}`);
     } else {
@@ -3437,8 +3446,24 @@ export function generateSemanarioPDFReport(
             }
           }
 
+          const respParts: string[] = [];
+          if (p.adiResponsible && p.adiResponsible.trim()) respParts.push(`ADI: ${p.adiResponsible.trim()}`);
+          if (p.monitors && p.monitors.trim()) respParts.push(`Monitora: ${p.monitors.trim()}`);
+          const respLabel =
+            respParts.length > 0
+              ? respParts.join(' • ')
+              : p.teacherName || 'Monitora';
+
+          const turnoOnly =
+            p.turno === 'manha' ? 'Manhã' : p.turno === 'tarde' ? 'Tarde' : '';
+          const turnoLabel = turnoOnly ? `${turnoOnly} • ` : '';
+          const cleanedTime = (p.timeSlot || '').trim();
+          const horarioLabel = cleanedTime
+            ? `${turnoLabel}${cleanedTime}`
+            : turnoOnly || 'Integral';
+
           const detailsText = [
-            `Horário: ${p.timeSlot || 'Integral'} • Responsável: ${p.teacherName || p.monitors || p.adiResponsible || 'Monitora'}`,
+            `Horário: ${horarioLabel} • Responsável: ${respLabel}`,
             reforcoNote,
             p.objectives ? `Proposta / Intenção: ${p.objectives}` : '',
             p.development ? `${p.development}` : '',
@@ -3447,11 +3472,15 @@ export function generateSemanarioPDFReport(
             .filter(Boolean)
             .join('\n\n');
 
-          const timePrefix = p.timeSlot ? `${p.timeSlot}\n` : '';
+          const timePrefix = cleanedTime
+            ? `${turnoLabel}${cleanedTime}\n`
+            : turnoOnly
+            ? `${turnoOnly}\n`
+            : '';
 
           return [
             `${timePrefix}${p.category}\n[${statusStr}]`,
-            `${p.title.toUpperCase()}\n\n${detailsText}`,
+            `${(p.title || p.category || '').toUpperCase()}\n\n${detailsText}`,
           ];
         });
 

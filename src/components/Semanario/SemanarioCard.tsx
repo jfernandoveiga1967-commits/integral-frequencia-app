@@ -11,7 +11,14 @@ import {
   BookMarked,
 } from 'lucide-react';
 import { SemanarioPlan, SemanarioStatus, Student } from '../../types';
-import { getCategoryBadgeStyle, getStatusStyle, isPlanContentFilled, isReforcoActivity } from '../../utils/semanarioUtils';
+import {
+  getCategoryBadgeStyle,
+  getStatusStyle,
+  isPlanContentFilled,
+  isReforcoActivity,
+  inferTurnoFromTimeSlot,
+  isDateInVacationPeriod,
+} from '../../utils/semanarioUtils';
 
 interface SemanarioCardProps {
   plan: SemanarioPlan;
@@ -46,12 +53,30 @@ export const SemanarioCard: React.FC<SemanarioCardProps> = ({
   const categoryStyle = getCategoryBadgeStyle(plan.category);
   const statusStyle = getStatusStyle(plan.status);
   const dayLabel = DAY_LABELS[plan.dayOfWeek] || plan.dayOfWeek || 'Dia';
+  const isVacationPlan = Boolean(
+    plan.isCursoFerias || isDateInVacationPeriod(plan.date) || (plan.id && plan.id.startsWith('plan_ferias_'))
+  );
+  const cleanedTimeSlot = (plan.timeSlot || '').trim();
+  const hasTimeSlot = Boolean(cleanedTimeSlot && cleanedTimeSlot !== '-');
+  const effectiveTurno =
+    plan.turno ||
+    (isVacationPlan
+      ? plan.id?.includes('_tarde_')
+        ? 'tarde'
+        : hasTimeSlot
+        ? inferTurnoFromTimeSlot(cleanedTimeSlot)
+        : 'manha'
+      : undefined);
+
+  const adiLabel = (plan.adiResponsible || '').trim();
+  const monitorsLabel = (plan.monitors || '').trim();
+  const hasResponsible = Boolean(adiLabel || monitorsLabel);
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-md hover:border-indigo-300 transition-all duration-200 flex flex-col justify-between overflow-hidden group">
-      {/* Top Section: Category Badge & Time */}
+      {/* Top Section: Category Badge, Shift & Time */}
       <div className="p-4 pb-3 border-b border-slate-100 bg-slate-50/50">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           {/* Category Badge */}
           <span
             className={`inline-flex items-center space-x-1.5 px-3 py-1 rounded-xl text-xs font-extrabold border shadow-2xs ${categoryStyle.bg} ${categoryStyle.text} ${categoryStyle.border}`}
@@ -60,15 +85,27 @@ export const SemanarioCard: React.FC<SemanarioCardProps> = ({
             <span>{plan.category}</span>
           </span>
 
-          {/* Time Slot */}
-          {plan.timeSlot ? (
-            <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-xl text-xs font-bold text-slate-700 bg-white border border-slate-200/80 shadow-2xs">
-              <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-              <span>{plan.timeSlot}</span>
-            </span>
-          ) : (
-            <span className="text-[11px] font-medium text-slate-400">Horário livre</span>
-          )}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {effectiveTurno && (
+              <span
+                className={`inline-flex items-center px-2 py-1 rounded-xl text-[10px] font-black border ${
+                  effectiveTurno === 'manha'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                }`}
+              >
+                {effectiveTurno === 'manha' ? '☀️ Manhã' : '🌤️ Tarde'}
+              </span>
+            )}
+
+            {/* Time Slot - exibido apenas quando preenchido pelo usuário */}
+            {hasTimeSlot && (
+              <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-xl text-xs font-bold text-slate-700 bg-white border border-slate-200/80 shadow-2xs tabular-nums">
+                <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <span>{cleanedTimeSlot}</span>
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -109,17 +146,31 @@ export const SemanarioCard: React.FC<SemanarioCardProps> = ({
                 {plan.development || (plan as any).descricao}
               </p>
             ) : null}
-            {(plan.adiResponsible || plan.monitors) && (
-              <div className="text-[10px] text-slate-500 font-medium">
-                Resp: <span className="font-bold text-slate-700">{plan.adiResponsible || plan.monitors}</span>
+            {hasResponsible && (
+              <div className="text-[10px] text-slate-500 font-medium flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5">
+                {adiLabel && (
+                  <span>
+                    ADI: <span className="font-bold text-slate-700">{adiLabel}</span>
+                  </span>
+                )}
+                {monitorsLabel && (
+                  <span>
+                    Monitora: <span className="font-bold text-slate-800">{monitorsLabel}</span>
+                  </span>
+                )}
               </div>
             )}
           </div>
         ) : (
-          <div className="py-1 px-2.5 bg-slate-50 border border-dashed border-slate-200 rounded-xl text-center">
+          <div className="py-1 px-2.5 bg-slate-50 border border-dashed border-slate-200 rounded-xl text-center space-y-0.5">
             <p className="text-[11px] text-slate-500 font-medium">
               Proposta pedagógica ainda não registrada.
             </p>
+            {hasResponsible && (
+              <p className="text-[10px] text-slate-600 font-semibold">
+                {monitorsLabel ? `Monitora: ${monitorsLabel}` : `ADI: ${adiLabel}`}
+              </p>
+            )}
           </div>
         )}
 

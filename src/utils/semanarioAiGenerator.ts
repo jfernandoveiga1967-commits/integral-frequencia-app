@@ -1,5 +1,12 @@
 import { ActivityItem, SemanarioPlan, WeekInfo, ScheduleBlock, UserProfile } from '../types';
-import { getScheduleBlocksForTurma, generateCuratedProposal, DAYS_OF_WEEK_ORDER } from './semanarioUtils';
+import {
+  getScheduleBlocksForTurma,
+  generateCuratedProposal,
+  DAYS_OF_WEEK_ORDER,
+  VACATION_BASE_SLOTS,
+  isDateInVacationPeriod,
+  buildVacationSlotPlanId,
+} from './semanarioUtils';
 import { getWeekDays } from './dateUtils';
 import {
   fetchGeminiProposal,
@@ -54,12 +61,15 @@ export interface SemanarioAiBatchResult {
 
 /**
  * Prepara o esqueleto inicial de planos para as turmas e semana fornecidas.
+ * No período de Curso de Férias (13/01 a 29/01/2027) ou quando isVacationOverride estiver ativo,
+ * gera os 4 blocos Manhã + Tarde para cada dia útil.
  */
 export function buildPlanTemplatesForTurmas(
   turmasList: string[],
   weekInfo: WeekInfo,
   schedules?: ScheduleBlock[],
-  _activitiesList?: ActivityItem[]
+  _activitiesList?: ActivityItem[],
+  isVacationOverride?: boolean
 ): SemanarioPlan[] {
   const plans: SemanarioPlan[] = [];
   const weekDays = getWeekDays(weekInfo.startDate);
@@ -67,6 +77,49 @@ export function buildPlanTemplatesForTurmas(
   turmasList.forEach((turmaName) => {
     DAYS_OF_WEEK_ORDER.forEach((day, dayOffset) => {
       const dayDate = weekDays[dayOffset]?.dateStr || weekInfo.startDate;
+      const isVacationDay = Boolean(isVacationOverride) || isDateInVacationPeriod(dayDate);
+
+      if (isVacationDay) {
+        VACATION_BASE_SLOTS.forEach((slot) => {
+          const categoryName = slot.defaultCategory;
+          const timeSlot = slot.startTime && slot.endTime ? `${slot.startTime} - ${slot.endTime}` : '';
+          const curated = generateCuratedProposal(turmaName, categoryName);
+
+          plans.push({
+            id: buildVacationSlotPlanId(turmaName, day, slot.slotKey, weekInfo.weekNumber, weekInfo.year),
+            turma: turmaName,
+            weekNumber: weekInfo.weekNumber,
+            year: weekInfo.year,
+            date: dayDate,
+            dayOfWeek: day,
+            timeSlot: timeSlot,
+            turno: slot.turno,
+            isCursoFerias: true,
+            category: categoryName,
+            title: curated.title,
+            objectives: curated.objectives,
+            development: curated.development,
+            materials: curated.materials,
+            teacherName: 'Coordenação Pedagógica (IA)',
+            status: 'pendente',
+            substitutionReason: undefined,
+            photos: [],
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            updatedBy: 'Coordenação Pedagógica (IA)',
+            ...({
+              descricao: curated.development,
+              proposta: curated.title,
+              conteudo: curated.objectives,
+              isSavedByUser: true,
+              hasSavedContent: true,
+              isPlaceholder: false,
+            } as any),
+          });
+        });
+        return;
+      }
+
       const dayBlocks = getScheduleBlocksForTurma(turmaName, day, schedules);
 
       dayBlocks.forEach((block) => {
@@ -131,9 +184,12 @@ export async function populateTurmasWithAI(
     abortSignal?: AbortSignal;
     plansToProcess?: SemanarioPlan[];
     currentUser?: UserProfile | null;
+    isVacationOverride?: boolean;
   }
 ): Promise<SemanarioAiBatchResult> {
-  const plans = options?.plansToProcess || buildPlanTemplatesForTurmas(turmasList, weekInfo, schedules, activitiesList);
+  const plans =
+    options?.plansToProcess ||
+    buildPlanTemplatesForTurmas(turmasList, weekInfo, schedules, activitiesList, options?.isVacationOverride);
   const total = plans.length;
   const concurrency = Math.max(1, Math.min(options?.concurrency || 3, 5));
 

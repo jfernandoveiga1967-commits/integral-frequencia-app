@@ -1,11 +1,177 @@
 import { ActivityItem, DayOfWeek, ScheduleBlock, SemanarioPlan, SemanarioStatus, Student, WeekInfo } from '../types';
-import { getTurmaPedagogicalWeight } from './turmaUtils';
+import { getTurmaPedagogicalWeight, sortTurmasPedagogical } from './turmaUtils';
 import { loadActivities, loadSchedules } from './storageUtils';
 import { ACTIVITIES_LIST, TURMAS_LIST } from '../data/initialData';
 import { getISOWeekNumber, getWeekInfo, getWeekDays, isStudentScheduledForDay, isStudentScheduledForDate, isStudentActiveOnDate, toISODateString, normalizeDayOfWeek, getDayOfWeekFromDate } from './dateUtils';
 import { OFFICIAL_SCHEDULE_TEMPLATES, getDefaultScheduleBlocks } from './scheduleDefaults';
 
 export const CATEGORIA_PROJETO = 'Projeto';
+
+// ============================================================================
+// MODO CURSO DE FÉRIAS (13/01/2027 a 29/01/2027)
+// ============================================================================
+export const VACATION_START_DATE = '2027-01-13';
+export const VACATION_END_DATE = '2027-01-29';
+
+export interface VacationBaseSlot {
+  slotKey: 'manha_1' | 'manha_2' | 'tarde_1' | 'tarde_2';
+  turno: 'manha' | 'tarde';
+  startTime: string;
+  endTime: string;
+  defaultCategory: string;
+}
+
+export const VACATION_BASE_SLOTS: VacationBaseSlot[] = [
+  {
+    slotKey: 'manha_1',
+    turno: 'manha',
+    startTime: '',
+    endTime: '',
+    defaultCategory: 'Manhã • Atividade 1',
+  },
+  {
+    slotKey: 'manha_2',
+    turno: 'manha',
+    startTime: '',
+    endTime: '',
+    defaultCategory: 'Manhã • Atividade 2',
+  },
+  {
+    slotKey: 'tarde_1',
+    turno: 'tarde',
+    startTime: '',
+    endTime: '',
+    defaultCategory: 'Tarde • Atividade 1',
+  },
+  {
+    slotKey: 'tarde_2',
+    turno: 'tarde',
+    startTime: '',
+    endTime: '',
+    defaultCategory: 'Tarde • Atividade 2',
+  },
+];
+
+export const VACATION_MODALITY_SUGGESTIONS: string[] = [
+  'Oficina de Culinária',
+  'Gincana Aquática',
+  'Cinema com Pipoca',
+  'Natação',
+  'Judô',
+  'Oficina de Artes',
+  'Recreação Livre',
+  'Caça ao Tesouro',
+  'Contação de Histórias',
+  'Brincadeiras Musicais',
+  'Esportes & Quadra',
+  'Piquenique no Jardim',
+  'Jogos de Tabuleiro',
+  'Balé',
+  'Psicomotricidade',
+];
+
+export function isDateInVacationPeriod(dateStr?: string | null): boolean {
+  if (!dateStr || typeof dateStr !== 'string') return false;
+  const clean = dateStr.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return false;
+  return clean >= VACATION_START_DATE && clean <= VACATION_END_DATE;
+}
+
+export function isWeekInVacationPeriod(weekInfo?: Pick<WeekInfo, 'startDate' | 'endDate'> | null): boolean {
+  if (!weekInfo || !weekInfo.startDate || !weekInfo.endDate) return false;
+  return weekInfo.endDate >= VACATION_START_DATE && weekInfo.startDate <= VACATION_END_DATE;
+}
+
+export function getVacationWeekInfo(weekOffset: 0 | 1 | 2 = 0): WeekInfo {
+  // Semana 2 de 2027: 11/01 a 15/01/2027 (contém 13/01/2027 - Quarta-feira)
+  // Semana 3 de 2027: 18/01 a 22/01/2027
+  // Semana 4 de 2027: 25/01 a 29/01/2027
+  return getWeekInfo(2027, 2 + weekOffset);
+}
+
+export function inferTurnoFromTimeSlot(
+  timeSlot?: string | null,
+  explicitTurno?: 'manha' | 'tarde' | string
+): 'manha' | 'tarde' {
+  if (explicitTurno === 'manha' || explicitTurno === 'tarde') {
+    return explicitTurno;
+  }
+  const mins = parseTimeToMinutes(timeSlot);
+  if (mins !== 9999 && mins < 12 * 60 + 30) {
+    return 'manha';
+  }
+  return 'tarde';
+}
+
+export function buildVacationSlotPlanId(
+  turmaName: string,
+  day: DayOfWeek,
+  slotKey: string,
+  weekNumber: number,
+  year: number
+): string {
+  const safeTurmaId = (turmaName || '').trim().replace(/\s+/g, '_').toLowerCase();
+  return `plan_ferias_${safeTurmaId}_${day}_${slotKey}_w${weekNumber}_${year}`;
+}
+
+export function getVacationScheduleBlocksForDay(
+  turmaName: string,
+  dayOfWeek: DayOfWeek
+): ScheduleBlock[] {
+  const safeTurmaId = (turmaName || '').trim().replace(/\s+/g, '_').toLowerCase();
+  return VACATION_BASE_SLOTS.map((slot) => ({
+    id: `sched_ferias_${safeTurmaId}_${dayOfWeek}_${slot.slotKey}`,
+    turma: turmaName as any,
+    dayOfWeek,
+    startTime: slot.startTime,
+    endTime: slot.endTime,
+    activityId: slot.defaultCategory,
+    location: slot.turno === 'manha' ? 'Turno Manhã' : 'Turno Tarde',
+  }));
+}
+
+/**
+ * Retorna a lista de turmas cadastradas para o exercício de 2027 (ordenadas pedagogicamente).
+ * Reutiliza prioritariamente as turmas dos alunos matriculados em 2027; caso não existam,
+ * aproveita turmas de planos de férias/2027 ou a lista base do sistema.
+ */
+export function get2027TurmasList(
+  students?: Student[],
+  fallbackTurmas?: string[],
+  extraPlans?: SemanarioPlan[]
+): string[] {
+  const set = new Set<string>();
+  const students2027 = Array.isArray(students)
+    ? students.filter((s) => s && Number(s.anoLetivo) === 2027)
+    : [];
+
+  const activeStudents2027 = students2027.filter((s) => {
+    const status = (s.status || s.statusMatricula || 'ativo').toString().trim().toLowerCase();
+    return status === 'ativo' || status === 'regular';
+  });
+
+  const sourceStudents = activeStudents2027.length > 0 ? activeStudents2027 : students2027;
+  sourceStudents.forEach((s) => {
+    const t = (s.turma || '').trim();
+    if (t) set.add(t);
+  });
+
+  if (Array.isArray(extraPlans)) {
+    extraPlans.forEach((p) => {
+      if (p && (p.isCursoFerias || isDateInVacationPeriod(p.date) || Number(p.year) === 2027)) {
+        const t = (p.turma || '').trim();
+        if (t) set.add(t);
+      }
+    });
+  }
+
+  if (set.size > 0) {
+    return sortTurmasPedagogical(Array.from(set));
+  }
+
+  const fb = fallbackTurmas && fallbackTurmas.length > 0 ? fallbackTurmas : TURMAS_LIST;
+  return sortTurmasPedagogical(fb);
+}
 
 /**
  * Normaliza o nome da turma para comparação flexível (sem acentos, sem símbolos).
@@ -284,6 +450,21 @@ export function normalizeAndSyncSemanarioPlans(
 
     if (!resolvedDay) {
       normalized.push(p);
+      return;
+    }
+
+    // Planos do Curso de Férias (ou dentro de 13/01/2027 a 29/01/2027) preservam integralmente horário (inclusive vazio), turno e modalidade editada
+    if (p.isCursoFerias || isDateInVacationPeriod(p.date) || (p.id && p.id.startsWith('plan_ferias_'))) {
+      const effectiveTimeSlot = (p.timeSlot || '').trim();
+      const idTurnoHint = p.id && p.id.includes('_tarde_') ? 'tarde' : 'manha';
+      normalized.push({
+        ...p,
+        dayOfWeek: resolvedDay,
+        timeSlot: effectiveTimeSlot,
+        turno: p.turno || (effectiveTimeSlot ? inferTurnoFromTimeSlot(effectiveTimeSlot) : idTurnoHint),
+        isCursoFerias: true,
+        status: p.status || 'pendente',
+      });
       return;
     }
 

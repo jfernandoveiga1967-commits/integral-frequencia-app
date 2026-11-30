@@ -28,6 +28,7 @@ import {
   Trash2,
   AlertTriangle,
   Loader2,
+  Sun,
 } from 'lucide-react';
 import { ActivityItem, DayOfWeek, ScheduleBlock, SemanarioPlan, SemanarioStatus, Student, TurmaAtribuicao, TurmaType, UserProfile, WeekInfo } from '../../types';
 import { doc, deleteDoc } from 'firebase/firestore';
@@ -53,6 +54,15 @@ import {
   normalizeTimeKey,
   hasPlanPedagogicalContent,
   getSemanarioPlanUniqueKey,
+  VACATION_BASE_SLOTS,
+  VACATION_MODALITY_SUGGESTIONS,
+  isDateInVacationPeriod,
+  isWeekInVacationPeriod,
+  getVacationWeekInfo,
+  getVacationScheduleBlocksForDay,
+  buildVacationSlotPlanId,
+  get2027TurmasList,
+  inferTurnoFromTimeSlot,
 } from '../../utils/semanarioUtils';
 import { sortTurmasPedagogical, getTurmaPedagogicalWeight } from '../../utils/turmaUtils';
 import { getISOWeekNumber, getWeekInfo, getWeekDays, normalizeDayOfWeek, getDayOfWeekFromDate } from '../../utils/dateUtils';
@@ -169,6 +179,21 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
   // Navigation State: null = Overview of all turmas; string = Selected Turma Detailed View
   const [activeTurma, setActiveTurma] = useState<string | null>(null);
+
+  // Modo Curso de Férias (13/01/2027 a 29/01/2027)
+  const [manualVacationMode, setManualVacationMode] = useState<boolean>(false);
+  const [previousWeekBeforeVacation, setPreviousWeekBeforeVacation] = useState<WeekInfo | null>(null);
+  const isAutoVacationWeek = useMemo(() => isWeekInVacationPeriod(currentWeek), [currentWeek]);
+  const isVacationMode = isAutoVacationWeek || manualVacationMode;
+  const weekDaysList = useMemo(() => getWeekDays(currentWeek.startDate), [currentWeek.startDate]);
+
+  const isDayVacationActive = (day: DayOfWeek, explicitDate?: string): boolean => {
+    if (manualVacationMode) return true;
+    if (!isAutoVacationWeek) return false;
+    const idx = DAYS_OF_WEEK_CONFIG.findIndex((d) => d.id === day);
+    const resolvedDate = explicitDate || weekDaysList[idx >= 0 ? idx : 0]?.dateStr || '';
+    return isDateInVacationPeriod(resolvedDate);
+  };
 
   // Filters State - strictly single day selection from Segunda to Sexta
   const [selectedDay, setSelectedDay] = useState<DayOfWeek>(() => getInitialDayOfWeek());
@@ -294,6 +319,28 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     if (onSelectWeek) onSelectWeek(newWeek);
   };
 
+  const handleToggleVacationMode = () => {
+    if (!isVacationMode) {
+      setPreviousWeekBeforeVacation(currentWeek);
+      setManualVacationMode(true);
+      if (onSelectWeek && !isAutoVacationWeek) {
+        onSelectWeek(getVacationWeekInfo(0));
+        setSelectedDay('quarta'); // 13/01/2027
+      }
+    } else {
+      setManualVacationMode(false);
+      if (onSelectWeek && isAutoVacationWeek) {
+        const fallback =
+          previousWeekBeforeVacation ||
+          (() => {
+            const iso = getISOWeekNumber(new Date());
+            return getWeekInfo(iso.year, iso.weekNumber);
+          })();
+        onSelectWeek(fallback);
+      }
+    }
+  };
+
   // Filtered Plans for Current Week (Sanitized against official schedule)
   const weekPlans = useMemo(() => {
     const raw = activities.filter((p) => {
@@ -308,6 +355,19 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     });
     return cleanupInvalidTurmaPlans(raw, schedules);
   }, [activities, currentWeek, schedules]);
+
+  // Turmas efetivas: no Modo Curso de Férias (13/01 a 29/01/2027 ou toggle ativo), reutiliza turmas de 2027
+  const vacationTurmas2027 = useMemo(
+    () => get2027TurmasList(students, sortedTurmas, weekPlans),
+    [students, sortedTurmas, weekPlans]
+  );
+  const effectiveTurmas = isVacationMode ? vacationTurmas2027 : sortedTurmas;
+
+  useEffect(() => {
+    if (activeTurma && !effectiveTurmas.some((t) => normalizeKeyComponent(t) === normalizeKeyComponent(activeTurma))) {
+      setActiveTurma(null);
+    }
+  }, [effectiveTurmas, activeTurma]);
 
   // General KPI Metrics for Current Week (Apenas atividades com conteúdo salvo)
   const metrics = useMemo(() => {
@@ -332,18 +392,17 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     );
   }, [weekPlans, activeTurma, deletedActivityIds]);
 
-  // Vínculo Estrito com a Grade Horária Oficial da Turma no Dia Selecionado:
-  // Carrega todas as atividades previstas na matriz curricular da turma para o dia ativo (do acolhimento à saída),
-  // garantindo horários oficiais de início/fim e status padrão [⏳ Pendente] para itens não preenchidos,
-  // além de incorporar quaisquer propostas personalizadas salvas para o dia sem omissões.
+  // Vínculo com a Grade Horária Oficial (ou Grade Base Manhã + Tarde no Modo Curso de Férias):
+  // Carrega todas as atividades previstas da turma para o dia ativo,
+  // preservando integralmente propostas personalizadas salvas e blocos extras adicionados.
   const activeTurmaDaySchedulePlans = useMemo(() => {
     if (!activeTurma) return [];
 
-    // Blocos oficiais da Grade Horária para a turma e o dia selecionado (ordenados por horário)
-    const officialBlocks = getScheduleBlocksForTurma(activeTurma, selectedDay, schedules);
     const weekDays = getWeekDays(currentWeek.startDate);
     const dayIndex = DAYS_OF_WEEK_CONFIG.findIndex((d) => d.id === selectedDay);
     const dayDate = weekDays[dayIndex >= 0 ? dayIndex : 0]?.dateStr || currentWeek.startDate;
+    const isActiveDayVacation =
+      manualVacationMode || (isAutoVacationWeek && isDateInVacationPeriod(dayDate));
 
     const getResolvedDay = (p: SemanarioPlan): DayOfWeek | null =>
       normalizeDayOfWeek(p.dayOfWeek) || (p.date ? getDayOfWeekFromDate(p.date) : null);
@@ -352,6 +411,110 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     const activeDayPlans = activeTurmaPlans.filter(
       (p) => getResolvedDay(p) === selectedDay && !deletedActivityIds.has(p.id)
     );
+
+    if (isActiveDayVacation) {
+      const vacationMappedPlans = VACATION_BASE_SLOTS.map((slot) => {
+        const officialTimeSlot =
+          slot.startTime && slot.endTime ? `${slot.startTime} - ${slot.endTime}` : '';
+        const generatedId = buildVacationSlotPlanId(
+          activeTurma,
+          selectedDay,
+          slot.slotKey,
+          currentWeek.weekNumber,
+          currentWeek.year
+        );
+
+        if (deletedActivityIds.has(generatedId)) {
+          return null;
+        }
+
+        const normSlotTime = officialTimeSlot ? normalizeTimeKey(officialTimeSlot) : '';
+        const normSlotCat = normalizeKeyComponent(slot.defaultCategory);
+
+        const existingPlan =
+          activeDayPlans.find((p) => !usedExistingPlanIds.has(p.id) && p.id === generatedId) ||
+          (normSlotTime
+            ? activeDayPlans.find(
+                (p) =>
+                  !usedExistingPlanIds.has(p.id) &&
+                  p.timeSlot &&
+                  normalizeTimeKey(p.timeSlot) === normSlotTime
+              )
+            : undefined) ||
+          activeDayPlans.find(
+            (p) =>
+              !usedExistingPlanIds.has(p.id) &&
+              normalizeKeyComponent(p.category) === normSlotCat
+          );
+
+        if (existingPlan) {
+          usedExistingPlanIds.add(existingPlan.id);
+          return {
+            ...existingPlan,
+            dayOfWeek: selectedDay,
+            timeSlot: (existingPlan.timeSlot || '').trim(),
+            turno: existingPlan.turno || slot.turno,
+            isCursoFerias: true,
+            title: existingPlan.title || (existingPlan as any).proposta || '',
+            development: existingPlan.development || (existingPlan as any).descricao || '',
+            objectives: existingPlan.objectives || (existingPlan as any).conteudo || '',
+            status: existingPlan.status || 'pendente',
+          };
+        }
+
+        const newVacationPlan: SemanarioPlan = {
+          id: generatedId,
+          turma: activeTurma as TurmaType,
+          weekNumber: currentWeek.weekNumber,
+          year: currentWeek.year,
+          date: dayDate,
+          dayOfWeek: selectedDay,
+          timeSlot: officialTimeSlot,
+          turno: slot.turno,
+          isCursoFerias: true,
+          category: slot.defaultCategory,
+          title: '',
+          objectives: '',
+          development: '',
+          materials: '',
+          teacherName: 'Aguardando preenchimento',
+          status: 'pendente',
+          photos: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          ...({
+            descricao: '',
+            conteudo: '',
+            proposta: '',
+            isSavedByUser: false,
+            hasSavedContent: false,
+            isPlaceholder: true,
+          } as any),
+        };
+
+        return newVacationPlan;
+      }).filter((p): p is SemanarioPlan => p !== null);
+
+      const extraPlans = activeDayPlans
+        .filter((p) => !usedExistingPlanIds.has(p.id))
+        .map((p) => ({
+          ...p,
+          timeSlot: (p.timeSlot || '').trim(),
+          turno:
+            p.turno ||
+            (p.id?.includes('_tarde_')
+              ? 'tarde'
+              : p.timeSlot && p.timeSlot.trim()
+              ? inferTurnoFromTimeSlot(p.timeSlot)
+              : 'manha'),
+          isCursoFerias: true,
+        }));
+
+      return [...vacationMappedPlans, ...extraPlans];
+    }
+
+    // Blocos oficiais da Grade Horária Regular para a turma e o dia selecionado (ordenados por horário)
+    const officialBlocks = getScheduleBlocksForTurma(activeTurma, selectedDay, schedules);
 
     // Passo 1: correspondência estrita por ID ou categoria + horário exato
     const firstPassMatches: Array<SemanarioPlan | null> = officialBlocks.map((block) => {
@@ -472,7 +635,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     );
 
     return [...officialMappedPlans, ...extraPlans];
-  }, [activeTurma, selectedDay, schedules, activeTurmaPlans, currentWeek, deletedActivityIds]);
+  }, [activeTurma, selectedDay, schedules, activeTurmaPlans, currentWeek, deletedActivityIds, manualVacationMode, isAutoVacationWeek]);
 
   // Filtered and Chronologically Sorted Plans inside selected Turma and selected Day
   const filteredActiveTurmaPlans = useMemo(() => {
@@ -533,17 +696,47 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
   // Allowed categories for active turma across the whole week (for filter options)
   const activeTurmaAllowedCategories = useMemo(() => {
     if (!activeTurma) return [];
+    if (isVacationMode) {
+      const merged = new Set<string>([
+        ...VACATION_BASE_SLOTS.map((s) => s.defaultCategory),
+        ...VACATION_MODALITY_SUGGESTIONS,
+        ...activeTurmaPlans.map((p) => (p.category || '').trim()).filter(Boolean),
+        ...activeTurmaDayCategories,
+      ]);
+      return Array.from(merged).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }
     return getCategoriesForTurma(activeTurma, schedules, activitiesList);
-  }, [activeTurma, schedules, activitiesList]);
+  }, [activeTurma, schedules, activitiesList, isVacationMode, activeTurmaPlans, activeTurmaDayCategories]);
 
   // Handlers for Plan CRUD
-  const handleCreateNewPlan = (day?: DayOfWeek, category?: string, prefillTurma?: string) => {
-    const targetTurma = prefillTurma || activeTurma || sortedTurmas[0] || '1º Ano Azul';
+  const handleCreateNewPlan = (
+    day?: DayOfWeek,
+    category?: string,
+    prefillTurma?: string,
+    options?: { turno?: 'manha' | 'tarde'; timeSlot?: string }
+  ) => {
+    const targetTurma = prefillTurma || activeTurma || effectiveTurmas[0] || '1º Ano Azul';
+    const targetDay = day || selectedDay;
+    const dayIdx = DAYS_OF_WEEK_CONFIG.findIndex((d) => d.id === targetDay);
+    const dayDate = weekDaysList[dayIdx >= 0 ? dayIdx : 0]?.dateStr || currentWeek.startDate;
+    const vacDay = isDayVacationActive(targetDay, dayDate);
+    const defaultShift = options?.turno || (vacDay ? 'manha' : undefined);
+    const defaultTime =
+      options?.timeSlot !== undefined
+        ? options.timeSlot
+        : vacDay
+        ? ''
+        : undefined;
+
     setEditingPlan({
       turma: targetTurma as TurmaType,
+      date: dayDate,
       category: category || undefined,
+      ...(defaultTime !== undefined ? { timeSlot: defaultTime } : {}),
+      ...(defaultShift ? { turno: defaultShift } : {}),
+      ...(vacDay ? { isCursoFerias: true } : {}),
     });
-    setDefaultDayForModal(day || selectedDay);
+    setDefaultDayForModal(targetDay);
     setDefaultCategoryForModal(category);
     setIsModalOpen(true);
   };
@@ -674,7 +867,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
       return;
     }
 
-    const targetTurma = turmaOverride || activeTurma || sortedTurmas[0] || '1º Ano Azul';
+    const targetTurma = turmaOverride || activeTurma || effectiveTurmas[0] || '1º Ano Azul';
     const filledKeys = new Set(
       weekPlans.filter(isPlanContentFilled).map((p) => getSemanarioPlanUniqueKey(p))
     );
@@ -684,17 +877,24 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
     DAYS_OF_WEEK_CONFIG.forEach((day, dayIndex) => {
       const dayDate = weekDays[dayIndex]?.dateStr || currentWeek.startDate;
-      const scheduledBlocks = getScheduleBlocksForTurma(targetTurma, day.id, schedules);
+      const vacDay = isDayVacationActive(day.id, dayDate);
+      const scheduledBlocks = vacDay
+        ? getVacationScheduleBlocksForDay(targetTurma, day.id)
+        : getScheduleBlocksForTurma(targetTurma, day.id, schedules);
 
-      scheduledBlocks.forEach((block) => {
+      scheduledBlocks.forEach((block, blockIdx) => {
+        const vacSlot = vacDay ? VACATION_BASE_SLOTS[blockIdx] : undefined;
         const candidate: SemanarioPlan = {
-          id: `plan_sched_${targetTurma.replace(/\s+/g, '_').toLowerCase()}_${day.id}_${(block.activityId || '').replace(/\s+/g, '_').toLowerCase()}_${(block.startTime || '').replace(':', '')}_w${currentWeek.weekNumber}_${currentWeek.year}`,
+          id: vacDay && vacSlot
+            ? buildVacationSlotPlanId(targetTurma, day.id, vacSlot.slotKey, currentWeek.weekNumber, currentWeek.year)
+            : `plan_sched_${targetTurma.replace(/\s+/g, '_').toLowerCase()}_${day.id}_${(block.activityId || '').replace(/\s+/g, '_').toLowerCase()}_${(block.startTime || '').replace(':', '')}_w${currentWeek.weekNumber}_${currentWeek.year}`,
           turma: targetTurma,
           weekNumber: currentWeek.weekNumber,
           year: currentWeek.year,
           date: dayDate,
           dayOfWeek: day.id,
-          timeSlot: `${block.startTime} - ${block.endTime}`,
+          timeSlot: block.startTime && block.endTime ? `${block.startTime} - ${block.endTime}` : '',
+          ...(vacDay && vacSlot ? { turno: vacSlot.turno, isCursoFerias: true } : {}),
           category: block.activityId,
           title: '',
           development: '',
@@ -751,13 +951,13 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     const filledKeys = new Set(
       weekPlans.filter(isPlanContentFilled).map((p) => getSemanarioPlanUniqueKey(p))
     );
-    const allTemplates = buildPlanTemplatesForTurmas(sortedTurmas, currentWeek, schedules, activitiesList);
+    const allTemplates = buildPlanTemplatesForTurmas(effectiveTurmas, currentWeek, schedules, activitiesList, manualVacationMode);
     const pendingTemplates = allTemplates.filter(
       (tpl) => !filledKeys.has(getSemanarioPlanUniqueKey(tpl))
     );
 
     if (pendingTemplates.length === 0) {
-      alert(`Todas as ${sortedTurmas.length} turmas na ${currentWeek.label} já estão com todas as atividades preenchidas e preservadas.`);
+      alert(`Todas as ${effectiveTurmas.length} turmas na ${currentWeek.label} já estão com todas as atividades preenchidas e preservadas.`);
       return;
     }
 
@@ -782,7 +982,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
     try {
       const result: SemanarioAiBatchResult = await populateTurmasWithAI(
-        sortedTurmas,
+        effectiveTurmas,
         currentWeek,
         schedules,
         activitiesList,
@@ -791,6 +991,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
           plansToProcess: pendingTemplates,
           abortSignal: abortController.signal,
           currentUser,
+          isVacationOverride: manualVacationMode,
           onProgress: (prog) => {
             setAiProgress(prog);
           },
@@ -832,13 +1033,13 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
       return;
     }
 
-    const target = turmaName || activeTurma || sortedTurmas[0];
+    const target = turmaName || activeTurma || effectiveTurmas[0];
     if (isGeneratingBatchAI || !target) return;
 
     const filledKeys = new Set(
       weekPlans.filter(isPlanContentFilled).map((p) => getSemanarioPlanUniqueKey(p))
     );
-    const turmaTemplates = buildPlanTemplatesForTurmas([target], currentWeek, schedules, activitiesList);
+    const turmaTemplates = buildPlanTemplatesForTurmas([target], currentWeek, schedules, activitiesList, manualVacationMode);
     const pendingTemplates = turmaTemplates.filter(
       (tpl) => !filledKeys.has(getSemanarioPlanUniqueKey(tpl))
     );
@@ -870,6 +1071,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
           plansToProcess: pendingTemplates,
           abortSignal: abortController.signal,
           currentUser,
+          isVacationOverride: manualVacationMode,
           onProgress: (prog) => {
             setAiProgress(prog);
           },
@@ -976,7 +1178,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
       targetDay,
       currentUser,
       false,
-      sortedTurmas,
+      effectiveTurmas,
       students,
       schedules
     );
@@ -1053,7 +1255,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
             title="Escolher turma para o PDF"
           >
             <option value="all">Todas as Turmas</option>
-            {sortedTurmas.map((t, tIdx) => (
+            {effectiveTurmas.map((t, tIdx) => (
               <option key={`${t}-${tIdx}`} value={t}>
                 {t}
               </option>
@@ -1115,10 +1317,10 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
   // Turmas filtered by overview search term
   const displayedTurmas = useMemo(() => {
-    if (!overviewSearchTerm.trim()) return sortedTurmas;
+    if (!overviewSearchTerm.trim()) return effectiveTurmas;
     const q = overviewSearchTerm.toLowerCase();
-    return sortedTurmas.filter((t) => t.toLowerCase().includes(q));
-  }, [sortedTurmas, overviewSearchTerm]);
+    return effectiveTurmas.filter((t) => t.toLowerCase().includes(q));
+  }, [effectiveTurmas, overviewSearchTerm]);
 
   return (
     <div className="space-y-6">
@@ -1251,56 +1453,118 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
           </div>
         </div>
 
-        {/* Week Navigator Bar */}
-        <div className="mt-6 pt-5 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4 print:hidden no-print">
-          <div className="flex items-center space-x-2">
-            <button
-              type="button"
-              onClick={handlePrevWeek}
-              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition-colors cursor-pointer"
-              title="Semana Anterior"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
+        {/* Week Navigator Bar & Curso de Férias Toggle */}
+        <div className="mt-6 pt-5 border-t border-slate-800 flex flex-col gap-3.5 print:hidden no-print">
+          <div className="flex flex-col lg:flex-row items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-center lg:justify-start gap-2">
+              <button
+                type="button"
+                onClick={handlePrevWeek}
+                className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition-colors cursor-pointer"
+                title="Semana Anterior"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
 
-            <div className="px-4 py-1.5 bg-slate-800 border border-slate-700 rounded-xl flex items-center space-x-2 text-xs font-bold text-white">
-              <Calendar className="w-4 h-4 text-amber-400" />
-              <span>{currentWeek.label}</span>
+              <div className="px-4 py-1.5 bg-slate-800 border border-slate-700 rounded-xl flex items-center space-x-2 text-xs font-bold text-white tabular-nums">
+                <Calendar className="w-4 h-4 text-amber-400" />
+                <span>{currentWeek.label}</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleNextWeek}
+                className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition-colors cursor-pointer"
+                title="Próxima Semana"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCurrentWeek}
+                className="px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              >
+                Semana Atual
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleVacationMode}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all flex items-center space-x-1.5 cursor-pointer border shadow-xs ${
+                  isVacationMode
+                    ? 'bg-amber-400 text-slate-950 border-amber-300 ring-2 ring-amber-400/40'
+                    : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-amber-500/40'
+                }`}
+                title="Ativar/desativar Modo Curso de Férias (13/01 a 29/01/2027) com grade Manhã + Tarde e turmas 2027"
+              >
+                <Sun className="w-3.5 h-3.5 shrink-0" />
+                <span>☀️ Curso de Férias (13/01 a 29/01/2027)</span>
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleNextWeek}
-              className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl transition-colors cursor-pointer"
-              title="Próxima Semana"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCurrentWeek}
-              className="px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
-            >
-              Semana Atual
-            </button>
+            {/* Quick KPI stats in header */}
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs">
+              <div className="flex items-center space-x-1.5 px-3 py-1 bg-slate-800/80 rounded-xl border border-slate-700 tabular-nums">
+                <span className="text-slate-400">Total Lançadas:</span>
+                <span className="font-extrabold text-white">{metrics.total}</span>
+              </div>
+              <div className="flex items-center space-x-1.5 px-3 py-1 bg-emerald-950/60 text-emerald-400 rounded-xl border border-emerald-800/60 tabular-nums">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span className="font-bold">{metrics.realizadas} Realizadas</span>
+              </div>
+              <div className="flex items-center space-x-1.5 px-3 py-1 bg-amber-950/60 text-amber-400 rounded-xl border border-amber-800/60 tabular-nums">
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span className="font-bold">{metrics.substituidas} Subst.</span>
+              </div>
+            </div>
           </div>
 
-          {/* Quick KPI stats in header */}
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs">
-            <div className="flex items-center space-x-1.5 px-3 py-1 bg-slate-800/80 rounded-xl border border-slate-700">
-              <span className="text-slate-400">Total Lançadas:</span>
-              <span className="font-extrabold text-white">{metrics.total}</span>
+          {/* Selo Informativo do Modo Curso de Férias */}
+          {isVacationMode && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 py-2.5 rounded-2xl bg-amber-500/15 border border-amber-400/40">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center px-3 py-1 rounded-xl text-xs font-black bg-amber-400 text-slate-950 shadow-xs">
+                  ☀️ Curso de Férias • 13/01 a 29/01/2027 (Turmas 2027)
+                </span>
+                <span className="text-[11px] font-semibold text-amber-100">
+                  Grade base Manhã + Tarde editável • Modalidades e monitoras livres (sem vínculo obrigatório)
+                </span>
+              </div>
+
+              {onSelectWeek && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { offset: 0 as const, label: '13/01 a 15/01', defaultDay: 'quarta' as DayOfWeek },
+                    { offset: 1 as const, label: '18/01 a 22/01', defaultDay: 'segunda' as DayOfWeek },
+                    { offset: 2 as const, label: '25/01 a 29/01', defaultDay: 'segunda' as DayOfWeek },
+                  ].map((item) => {
+                    const targetW = getVacationWeekInfo(item.offset);
+                    const active =
+                      currentWeek.year === targetW.year &&
+                      currentWeek.weekNumber === targetW.weekNumber;
+                    return (
+                      <button
+                        key={item.offset}
+                        type="button"
+                        onClick={() => {
+                          onSelectWeek(targetW);
+                          setSelectedDay(item.defaultDay);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer tabular-nums ${
+                          active
+                            ? 'bg-white text-slate-950 shadow-xs'
+                            : 'bg-slate-800/80 text-amber-200 hover:bg-slate-700 border border-slate-700'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-            <div className="flex items-center space-x-1.5 px-3 py-1 bg-emerald-950/60 text-emerald-400 rounded-xl border border-emerald-800/60">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span className="font-bold">{metrics.realizadas} Realizadas</span>
-            </div>
-            <div className="flex items-center space-x-1.5 px-3 py-1 bg-amber-950/60 text-amber-400 rounded-xl border border-amber-800/60">
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span className="font-bold">{metrics.substituidas} Subst.</span>
-            </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -1314,7 +1578,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
             INSTITUTO EDUCACIONAL CRESCER • COLÉGIO CRESCER
           </h1>
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-            SEMANÁRIO DE ATIVIDADES — {currentWeek.label}
+            SEMANÁRIO DE ATIVIDADES — {currentWeek.label} {isVacationMode ? '• CURSO DE FÉRIAS (TURMAS 2027)' : ''}
           </h2>
           <div className="flex justify-between text-[10px] font-semibold text-slate-600 pt-1 border-t border-slate-300">
             <span>Período: {currentWeek.startDate} até {currentWeek.endDate}</span>
@@ -1336,10 +1600,10 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
               </div>
               <div>
                 <h2 className="text-sm font-extrabold text-slate-900 leading-tight">
-                  Painel de Turmas
+                  {isVacationMode ? 'Painel de Turmas 2027 • Curso de Férias' : 'Painel de Turmas'}
                 </h2>
                 <p className="text-xs text-slate-500 font-medium">
-                  {sortedTurmas.length} turmas ativas • Clique em uma turma para abrir seus registros
+                  {effectiveTurmas.length} {isVacationMode ? 'turmas de 2027 disponíveis' : 'turmas ativas'} • Clique em uma turma para abrir seus registros
                 </p>
               </div>
             </div>
@@ -1364,15 +1628,16 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
               const turmaPlans = weekPlans.filter((p) => normalizeKeyComponent(p.turma) === normT);
               // Atividades que possuem texto/conteúdo pedagógico salvo (descricao, conteudo ou proposta preenchidos)
               const filledTurmaPlans = turmaPlans.filter(isPlanContentFilled);
-              const allowedCategories = getCategoriesForTurma(t, schedules, activitiesList);
-              const scheduledBlocks = getScheduleBlocksForTurma(t, undefined, schedules);
-              const totalExpected = scheduledBlocks.length > 0 ? scheduledBlocks.length : allowedCategories.length || 10;
-              const launchedCount = filledTurmaPlans.length;
-              const realizadasCount = filledTurmaPlans.filter((p) => p.status === 'realizada').length;
-              const substituidasCount = filledTurmaPlans.filter((p) => p.status === 'substituida').length;
-              const pendentesCount = Math.max(0, totalExpected - realizadasCount - substituidasCount);
-
-              // Categorias Preenchidas: Apenas categorias com atividades que possuem registro de conteúdo salvo
+              const weeklyBlocksCount = DAYS_OF_WEEK_CONFIG.reduce((sum, d, dIdx) => {
+                const dDate = weekDaysList[dIdx]?.dateStr;
+                if (isDayVacationActive(d.id, dDate)) {
+                  return sum + VACATION_BASE_SLOTS.length;
+                }
+                return sum + getScheduleBlocksForTurma(t, d.id, schedules).length;
+              }, 0);
+              const baseAllowedCategories = isVacationMode
+                ? VACATION_BASE_SLOTS.map((s) => s.defaultCategory)
+                : getCategoriesForTurma(t, schedules, activitiesList);
               const distinctCategoriesLaunched = Array.from(
                 new Set(
                   filledTurmaPlans
@@ -1380,6 +1645,16 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
                     .filter(Boolean)
                 )
               );
+              const allowedCategories = isVacationMode
+                ? Array.from(new Set([...distinctCategoriesLaunched, ...baseAllowedCategories]))
+                : baseAllowedCategories;
+              const totalExpected =
+                weeklyBlocksCount > 0 ? weeklyBlocksCount : allowedCategories.length || 10;
+              const launchedCount = filledTurmaPlans.length;
+              const realizadasCount = filledTurmaPlans.filter((p) => p.status === 'realizada').length;
+              const substituidasCount = filledTurmaPlans.filter((p) => p.status === 'substituida').length;
+              const pendentesCount = Math.max(0, totalExpected - realizadasCount - substituidasCount);
+
               const progressPercentage = totalExpected > 0 ? Math.min(100, Math.round((launchedCount / totalExpected) * 100)) : 0;
 
               const stageInfo = getTurmaStageInfo(t);
@@ -1389,7 +1664,11 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
                   key={`${t}-${tIdx}`}
                   onClick={() => {
                     setActiveTurma(t);
-                    setSelectedDay(getInitialDayOfWeek());
+                    setSelectedDay(
+                      isAutoVacationWeek && currentWeek.weekNumber === 2 && currentWeek.year === 2027
+                        ? 'quarta'
+                        : getInitialDayOfWeek()
+                    );
                     setSelectedCategory('all');
                     setSelectedStatus('all');
                     setSearchTerm('');
@@ -1543,7 +1822,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
           {/* Relatório Consolidado de Impressão Geral por Turma (Visível apenas na impressão quando visão geral) */}
           <div className="print-only hidden print:block space-y-8">
-            {sortedTurmas.map((turma, turmaIndex) => {
+            {effectiveTurmas.map((turma, turmaIndex) => {
               const normTurma = normalizeKeyComponent(turma);
               const turmaPlans = weekPlans.filter((p) => normalizeKeyComponent(p.turma) === normTurma);
               return (
@@ -1708,7 +1987,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
                   onChange={(e) => setActiveTurma(e.target.value)}
                   className="bg-transparent text-xs font-extrabold text-slate-800 focus:outline-none cursor-pointer"
                 >
-                  {sortedTurmas.map((t, tIdx) => (
+                  {effectiveTurmas.map((t, tIdx) => (
                     <option key={`${t}-${tIdx}`} value={t}>
                       {t}
                     </option>
@@ -1784,8 +2063,12 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
 
             {/* Day Filter Pills - Strictly Segunda a Sexta */}
             <div className="flex items-center gap-1.5 overflow-x-auto pt-1 pb-0.5 border-t border-slate-100">
-              {DAYS_OF_WEEK_CONFIG.map((d) => {
-                const dayBlocks = getScheduleBlocksForTurma(activeTurma, d.id, schedules);
+              {DAYS_OF_WEEK_CONFIG.map((d, dIdx) => {
+                const dayDateInfo = weekDaysList[dIdx];
+                const vacDay = isDayVacationActive(d.id, dayDateInfo?.dateStr);
+                const dayBlocks = vacDay
+                  ? getVacationScheduleBlocksForDay(activeTurma, d.id)
+                  : getScheduleBlocksForTurma(activeTurma, d.id, schedules);
                 const countForDay = dayBlocks.length;
                 const isSelected = selectedDay === d.id;
                 return (
@@ -1799,7 +2082,10 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                     }`}
                   >
-                    <span>{d.label}</span>
+                    <span>
+                      {d.label}
+                      {isVacationMode && dayDateInfo?.dayShort ? ` • ${dayDateInfo.dayShort.replace(/^.*?\(/, '').replace(')', '')}` : ''}
+                    </span>
                     <span
                       className={`text-[10px] px-1.5 py-0.2 rounded-full font-extrabold ${
                         isSelected ? 'bg-slate-950 text-white' : 'bg-slate-200 text-slate-700'
@@ -1844,50 +2130,142 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
                   className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-sm transition-all cursor-pointer flex items-center space-x-2"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Adicionar Atividade em {DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.short}</span>
+                  <span>
+                    {isDayVacationActive(selectedDay)
+                      ? 'Adicionar Bloco (Manhã/Tarde)'
+                      : `Adicionar Atividade em ${DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.short}`}
+                  </span>
                 </button>
               </div>
             </div>
           ) : (
             <div className="space-y-4">
               {/* Header do Dia em Ordem Cronológica */}
-              <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                <div className="flex items-center space-x-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                <div className="flex items-center space-x-2.5 flex-wrap">
                   <div className="w-3 h-3 rounded-full bg-amber-500 ring-4 ring-amber-100" />
                   <h3 className="text-sm font-black text-slate-900 uppercase tracking-wider">
-                    {DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.label} • Grade Horária (Ordem Cronológica)
+                    {DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.label} •{' '}
+                    {isDayVacationActive(selectedDay)
+                      ? 'Curso de Férias (Manhã + Tarde)'
+                      : 'Grade Horária (Ordem Cronológica)'}
                   </h3>
                   <span className="text-xs font-bold text-slate-600 bg-slate-100 px-2.5 py-0.5 rounded-full">
                     {filteredActiveTurmaPlans.length} {filteredActiveTurmaPlans.length === 1 ? 'atividade' : 'atividades'}
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleCreateNewPlan(selectedDay, undefined, activeTurma)}
-                  className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center space-x-1 cursor-pointer bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 rounded-xl transition-all border border-indigo-200/60"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Adicionar em {DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.short}</span>
-                </button>
+                {isDayVacationActive(selectedDay) ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCreateNewPlan(selectedDay, undefined, activeTurma, {
+                          turno: 'manha',
+                          timeSlot: '',
+                        })
+                      }
+                      className="text-xs font-extrabold text-amber-950 bg-amber-100 hover:bg-amber-200 flex items-center space-x-1 cursor-pointer px-3 py-1.5 rounded-xl transition-all border border-amber-300 shadow-2xs"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Adicionar Bloco (Manhã/Tarde)</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleCreateNewPlan(selectedDay, undefined, activeTurma)}
+                    className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center space-x-1 cursor-pointer bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 rounded-xl transition-all border border-indigo-200/60"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Adicionar em {DAYS_OF_WEEK_CONFIG.find((d) => d.id === selectedDay)?.short}</span>
+                  </button>
+                )}
               </div>
 
-              {/* Lista dos Cards em Ordem Cronológica */}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {filteredActiveTurmaPlans.map((plan) => (
-                  <SemanarioCard
-                    key={plan.id}
-                    plan={plan}
-                    reforcoStudents={getReforcoStudentsForCard(plan, students, schedules)}
-                    onEdit={handleEditPlan}
-                    onDelete={handleRequestDeleteActivity}
-                    onDuplicate={handleDuplicatePlan}
-                    onStatusChange={handleStatusChange}
-                    onRegenerateWithAI={handleRegenerateWithAI}
-                    isCoordinator={canDeleteSemanarioActivity(currentUser)}
-                  />
-                ))}
-              </div>
+              {/* Lista dos Cards: agrupados em Manhã + Tarde no Curso de Férias, ou grade cronológica única no modo regular */}
+              {isDayVacationActive(selectedDay) ? (
+                <div className="space-y-6">
+                  {(['manha', 'tarde'] as const).map((shiftKey) => {
+                    const shiftPlans = filteredActiveTurmaPlans.filter((p) => {
+                      const resolvedShift =
+                        p.turno ||
+                        (p.id?.includes('_tarde_')
+                          ? 'tarde'
+                          : p.timeSlot && p.timeSlot.trim()
+                          ? inferTurnoFromTimeSlot(p.timeSlot)
+                          : 'manha');
+                      return resolvedShift === shiftKey;
+                    });
+                    if (shiftPlans.length === 0) return null;
+                    return (
+                      <div key={shiftKey} className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`inline-flex items-center px-3 py-1 rounded-xl text-xs font-black border ${
+                                shiftKey === 'manha'
+                                  ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                  : 'bg-indigo-50 text-indigo-900 border-indigo-300'
+                              }`}
+                            >
+                              {shiftKey === 'manha' ? '☀️ Turno da Manhã' : '🌤️ Turno da Tarde'}
+                            </span>
+                            <span className="text-[11px] font-bold text-slate-500">
+                              {shiftPlans.length} {shiftPlans.length === 1 ? 'bloco' : 'blocos'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCreateNewPlan(selectedDay, undefined, activeTurma, {
+                                turno: shiftKey,
+                                timeSlot: '',
+                              })
+                            }
+                            className="text-[11px] font-bold text-slate-700 hover:text-indigo-700 bg-white hover:bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg transition-colors flex items-center space-x-1 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Bloco ({shiftKey === 'manha' ? 'Manhã' : 'Tarde'})</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                          {shiftPlans.map((plan) => (
+                            <SemanarioCard
+                              key={plan.id}
+                              plan={plan}
+                              reforcoStudents={getReforcoStudentsForCard(plan, students, schedules)}
+                              onEdit={handleEditPlan}
+                              onDelete={handleRequestDeleteActivity}
+                              onDuplicate={handleDuplicatePlan}
+                              onStatusChange={handleStatusChange}
+                              onRegenerateWithAI={handleRegenerateWithAI}
+                              isCoordinator={canDeleteSemanarioActivity(currentUser)}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {filteredActiveTurmaPlans.map((plan) => (
+                    <SemanarioCard
+                      key={plan.id}
+                      plan={plan}
+                      reforcoStudents={getReforcoStudentsForCard(plan, students, schedules)}
+                      onEdit={handleEditPlan}
+                      onDelete={handleRequestDeleteActivity}
+                      onDuplicate={handleDuplicatePlan}
+                      onStatusChange={handleStatusChange}
+                      onRegenerateWithAI={handleRegenerateWithAI}
+                      isCoordinator={canDeleteSemanarioActivity(currentUser)}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1901,7 +2279,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
         onSave={onSavePlan}
         onBatchSave={onBatchSavePlans}
         initialPlan={editingPlan}
-        turmas={sortedTurmas}
+        turmas={effectiveTurmas}
         users={users}
         currentUser={currentUser}
         activitiesList={activitiesList}
@@ -1911,6 +2289,7 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
         year={currentWeek.year}
         defaultDayOfWeek={defaultDayForModal}
         existingPlans={plans}
+        isVacationMode={isVacationMode}
       />
 
       {/* Modal for Adding New Turma */}

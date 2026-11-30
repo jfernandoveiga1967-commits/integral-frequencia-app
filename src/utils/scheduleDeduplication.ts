@@ -74,7 +74,10 @@ export function getSemanarioPlanUniqueKey(plan: {
     (plan.date ? getDayOfWeekFromDate(plan.date) : null) ||
     plan.dayOfWeek;
   const dayKey = normalizeKeyComponent(resolvedDay || '');
-  const timeKey = normalizeTimeKey(plan.timeSlot);
+  const rawTimeKey = normalizeTimeKey(plan.timeSlot);
+  const timeKey =
+    rawTimeKey ||
+    ((plan as any).isCursoFerias && (plan as any).turno ? String((plan as any).turno) : '');
   // Modalidade: categoria tem prioridade; se não houver, usa o título
   const modalidadeKey = normalizeKeyComponent(plan.category || plan.title);
 
@@ -247,7 +250,12 @@ export function mergeSemanarioPlanRecords(
     year: Number(primary.year) || Number(secondary.year) || new Date().getFullYear(),
     date: primary.date || secondary.date,
     dayOfWeek: primary.dayOfWeek || secondary.dayOfWeek,
-    timeSlot: (primary.timeSlot && primary.timeSlot.trim()) ? primary.timeSlot : secondary.timeSlot,
+    timeSlot:
+      options?.explicitModalEdit && primary === incoming && (primary.isCursoFerias || secondary.isCursoFerias)
+        ? (primary.timeSlot || '').trim()
+        : (primary.timeSlot && primary.timeSlot.trim())
+        ? primary.timeSlot
+        : secondary.timeSlot,
     category: (primary.category && primary.category.trim()) ? primary.category : secondary.category,
     weekTheme: mergedWeekTheme || undefined,
     title: mergedTitle,
