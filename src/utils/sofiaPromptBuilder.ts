@@ -233,12 +233,12 @@ export const SOFIA_DEFAULT_TEMPERATURE = 0.6;
 /**
  * Modelo oficial padrão do Gemini para o agente Sofia.
  */
-export const SOFIA_DEFAULT_MODEL = 'gemini-2.5-flash';
+export const SOFIA_DEFAULT_MODEL = 'gemini-4-hydrogen';
 
 /**
- * Modelo de fallback configurado para o agente Sofia (sem modelos descontinuados).
+ * Modelo de fallback configurado para o agente Sofia.
  */
-export const SOFIA_FALLBACK_MODEL = 'gemini-2.5-flash';
+export const SOFIA_FALLBACK_MODEL = 'gemini-3.8-flash';
 
 /**
  * Mensagem padrão de bloqueio de acesso à assistente Sofia para perfis não-administradores.

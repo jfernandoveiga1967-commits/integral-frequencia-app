@@ -68,6 +68,8 @@ import { getStoredSofiaAdminAlert, clearStoredSofiaAdminAlert, SOFIA_ADMIN_ALERT
 import {
   clearServerSession,
   clearSofiaClientMemoryAndStorage,
+  establishServerSession,
+  getServerSessionToken,
   getSofiaAuthHeaders,
 } from './services/authSessionService';
 import {
@@ -291,6 +293,9 @@ export default function App() {
     let cancelled = false;
     const syncAlertFromServer = async () => {
       try {
+        if (!getServerSessionToken() && currentUser.email && currentUser.pin) {
+          await establishServerSession(currentUser.email, currentUser.pin);
+        }
         const res = await fetch('/api/sofia/admin-status', {
           credentials: 'include',
           headers: getSofiaAuthHeaders(),

@@ -170,12 +170,13 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   const isDeprecatedModelAlert = (alert?: SofiaAdminAiAlert | null): boolean => {
     if (!alert) return false;
     const combined = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
-    return combined.includes('gemini-2.0-flash');
+    return combined.includes('gemini-2.0-flash') || combined.includes('gemini-2.5-flash');
   };
 
   const sanitizeDisplayModel = (model?: string | null): string => {
     const value = String(model || '').trim();
-    if (!value || value.toLowerCase().includes('gemini-2.0-flash')) {
+    const lower = value.toLowerCase();
+    if (!value || lower.includes('gemini-2.0-flash') || lower.includes('gemini-2.5-flash')) {
       return SOFIA_DEFAULT_MODEL;
     }
     return value;
@@ -252,7 +253,9 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
           fallbackUsed: Boolean(data.fallbackUsed),
           lastError: activeAlert
             ? { code: activeAlert.code, message: activeAlert.lastError || activeAlert.message, model: sanitizeDisplayModel(activeAlert.model) }
-            : data.lastError && !String(data.lastError.model || '').toLowerCase().includes('gemini-2.0-flash')
+            : data.lastError &&
+              !String(data.lastError.model || '').toLowerCase().includes('gemini-2.0-flash') &&
+              !String(data.lastError.model || '').toLowerCase().includes('gemini-2.5-flash')
             ? data.lastError
             : null,
         });

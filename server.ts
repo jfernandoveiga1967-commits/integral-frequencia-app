@@ -99,10 +99,10 @@ function getAIClient(): GoogleGenAI | null {
 
 const SOFIA_ADMIN_ALERT_FILE = path.join(process.cwd(), '.sofia-admin-alert.json');
 
-function isStaleDeprecatedGemini20Alert(alert: any): boolean {
+function isStaleDeprecatedModelAlert(alert: any): boolean {
   if (!alert) return false;
   const text = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
-  return text.includes('gemini-2.0-flash');
+  return text.includes('gemini-2.0-flash') || text.includes('gemini-2.5-flash');
 }
 
 function readSofiaAdminAlertFromDisk(): SofiaAdminAiAlert | null {
@@ -110,7 +110,7 @@ function readSofiaAdminAlertFromDisk(): SofiaAdminAiAlert | null {
     if (!fs.existsSync(SOFIA_ADMIN_ALERT_FILE)) return null;
     const raw = fs.readFileSync(SOFIA_ADMIN_ALERT_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
-    if (isStaleDeprecatedGemini20Alert(parsed)) {
+    if (isStaleDeprecatedModelAlert(parsed)) {
       fs.unlinkSync(SOFIA_ADMIN_ALERT_FILE);
       return null;
     }
@@ -380,9 +380,18 @@ async function findAuthoritativeUserByEmail(emailInput: string): Promise<any | n
     try {
       const db = getServerFirestoreDb();
       if (isMasterAlias) {
-        const coordSnap = await getDoc(doc(db, 'users', 'usr_coord_1'));
-        if (coordSnap.exists()) {
-          return { id: coordSnap.id, ...coordSnap.data() };
+        for (const colName of ['users', 'usuarios']) {
+          const coordSnap = await getDoc(doc(db, colName, 'usr_coord_1'));
+          if (coordSnap.exists()) {
+            const data = coordSnap.data() as any;
+            const presetCoord = PRESET_USERS.find((u) => u.id === 'usr_coord_1');
+            return {
+              ...presetCoord,
+              ...data,
+              id: coordSnap.id,
+              pin: data?.pin || presetCoord?.pin,
+            };
+          }
         }
       }
       for (const colName of ['users', 'usuarios']) {
@@ -391,7 +400,14 @@ async function findAuthoritativeUserByEmail(emailInput: string): Promise<any | n
         );
         if (!snap.empty) {
           const d = snap.docs[0];
-          return { id: d.id, ...d.data() };
+          const data = d.data() as any;
+          const presetMatch = PRESET_USERS.find((u) => u.id === d.id || (u.email || '').toLowerCase() === cleanEmail);
+          return {
+            ...presetMatch,
+            ...data,
+            id: d.id,
+            pin: data?.pin || presetMatch?.pin,
+          };
         }
       }
     } catch {
@@ -532,13 +548,16 @@ app.use('/api/sofia', requireAdminSession);
 
 // Status administrativo da Sofia (cota/créditos/modelo/último erro para banner/painel admin)
 app.get('/api/sofia/admin-status', (req, res) => {
-  if (isStaleDeprecatedGemini20Alert(currentSofiaAdminAlert)) {
+  if (isStaleDeprecatedModelAlert(currentSofiaAdminAlert)) {
     currentSofiaAdminAlert = null;
     currentSofiaLastError = null;
     writeSofiaAdminAlertToDisk(null);
   }
+  const lowerLastModel = String(currentSofiaLastModelUsed || '').toLowerCase();
   const safeModel =
-    currentSofiaLastModelUsed && !String(currentSofiaLastModelUsed).includes('gemini-2.0-flash')
+    currentSofiaLastModelUsed &&
+    !lowerLastModel.includes('gemini-2.0-flash') &&
+    !lowerLastModel.includes('gemini-2.5-flash')
       ? currentSofiaLastModelUsed
       : SOFIA_DEFAULT_MODEL;
   res.json({
@@ -1593,29 +1612,30 @@ app.post('/api/sofia/chat', async (req, res) => {
       ? FunctionCallingConfigMode.NONE
       : FunctionCallingConfigMode.AUTO;
 
-    const baseConfig: any = {
-      systemInstruction,
-      temperature: SOFIA_DEFAULT_TEMPERATURE,
-      tools: [{ functionDeclarations: SOFIA_FUNCTION_DECLARATIONS as any }],
-      toolConfig: {
-        functionCallingConfig: {
-          mode: functionCallingMode,
-        },
-      },
-    };
-
     const callGeminiWithModel = async (modelName: string) => {
+      const isGemini4Series = modelName.toLowerCase().startsWith('gemini-4-');
+      const requestConfig: any = {
+        systemInstruction,
+        ...(isGemini4Series ? {} : { temperature: SOFIA_DEFAULT_TEMPERATURE }),
+        tools: [{ functionDeclarations: SOFIA_FUNCTION_DECLARATIONS as any }],
+        toolConfig: {
+          functionCallingConfig: {
+            mode: functionCallingMode,
+          },
+        },
+      };
+
       try {
         return await ai.models.generateContent({
           model: modelName,
           contents: contentsPayload,
-          config: baseConfig,
+          config: requestConfig,
         });
       } catch (err: any) {
         const msg = String(err?.message || err || '').toLowerCase();
         if (msg.includes('temperature') && (msg.includes('400') || msg.includes('invalid') || msg.includes('unsupported'))) {
           console.warn(`[Sofia Chat API] Modelo ${modelName} rejeitou temperature; repetindo chamada sem temperature.`);
-          const { temperature: _removed, ...fallbackConfig } = baseConfig;
+          const { temperature: _removed, ...fallbackConfig } = requestConfig;
           return await ai.models.generateContent({
             model: modelName,
             contents: contentsPayload,

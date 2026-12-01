@@ -283,7 +283,7 @@ export function subscribeSofiaAuditLogs(
 function isStaleDeprecatedModelAlert(alert?: Partial<SofiaAdminAiAlert> | null): boolean {
   if (!alert) return false;
   const combined = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
-  return combined.includes('gemini-2.0-flash');
+  return combined.includes('gemini-2.0-flash') || combined.includes('gemini-2.5-flash');
 }
 
 export function getStoredSofiaAdminAlert(): SofiaAdminAiAlert | null {

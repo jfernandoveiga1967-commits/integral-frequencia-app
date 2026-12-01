@@ -51,7 +51,7 @@ import {
   persistSofiaAdminAlertToDbAndNotify,
   resolvePersistentSofiaAdminAlert,
 } from './sofiaSecurityService';
-import { getSofiaAuthHeaders } from './authSessionService';
+import { establishServerSession, getSofiaAuthHeaders } from './authSessionService';
 
 export {
   SOFIA_ADMIN_ALERT_EVENT,
@@ -392,9 +392,11 @@ async function postSofiaChatWithRetry(
   body: Record<string, any>,
   apiBaseUrl = '',
   users?: UserProfile[],
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  currentUser?: UserProfile | null
 ): Promise<any> {
   let lastError: any = null;
+  let sessionRefreshed = false;
   const endpoint = `${apiBaseUrl}/api/sofia/chat`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -417,6 +419,19 @@ async function postSofiaChatWithRetry(
       }
 
       if (res.status === 401 || res.status === 403) {
+        if (
+          !sessionRefreshed &&
+          currentUser &&
+          isAdmin(currentUser) &&
+          currentUser.email &&
+          currentUser.pin
+        ) {
+          sessionRefreshed = true;
+          const reauth = await establishServerSession(currentUser.email, currentUser.pin, apiBaseUrl);
+          if (reauth.ok && reauth.isAdmin) {
+            continue;
+          }
+        }
         const authErr = new Error(
           res.status === 403 ? (parsed?.error || SOFIA_ADMIN_ONLY_MESSAGE) : 'Sessão administrativa expirada.'
         );
@@ -587,7 +602,8 @@ export async function sendSofiaMessage(params: {
         },
         apiBaseUrl,
         scopedContext.users,
-        authHeaders
+        authHeaders,
+        scopedContext.currentUser
       );
 
       if (data?.model) lastModelUsed = String(data.model);
@@ -645,7 +661,8 @@ export async function sendSofiaMessage(params: {
         },
         apiBaseUrl,
         scopedContext.users,
-        authHeaders
+        authHeaders,
+        scopedContext.currentUser
       );
       if (wrapUpData?.model) lastModelUsed = String(wrapUpData.model);
       if (wrapUpData?.fallbackUsed) anyFallbackUsed = true;
@@ -674,7 +691,8 @@ export async function sendSofiaMessage(params: {
           },
           apiBaseUrl,
           scopedContext.users,
-          authHeaders
+          authHeaders,
+          scopedContext.currentUser
         );
         if (retryAntiRepetition?.model) lastModelUsed = String(retryAntiRepetition.model);
         if (retryAntiRepetition?.fallbackUsed) anyFallbackUsed = true;

@@ -228,6 +228,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, onSaveUser, u
       onSaveUser(newUser);
     }
 
+    await establishServerSession(newUser.email, newUser.pin || '');
     onLogin(newUser);
   };
 
