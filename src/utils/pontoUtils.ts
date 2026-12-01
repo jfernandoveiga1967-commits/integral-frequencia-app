@@ -1,5 +1,5 @@
 import { PontoRecord, PontoMonthClosing, HolidayItem, UserProfile, PontoStatus, RegimeTrabalho } from '../types';
-import { isWeekend, isSaturday, isSunday, isHolidayOrRecess, toISODateString } from './dateUtils';
+import { isWeekend, isSaturday, isSunday, isHolidayOrRecess, toISODateString, formatDateBR } from './dateUtils';
 import { FolhaApuracaoProfessorHoristaResult } from '../services/FolhaService';
 export * from './calculosHoras';
 import {
@@ -420,6 +420,10 @@ export interface DayPontoStatusResult {
  * 3. Trabalho em Dias de Descanso / Feriados (CLT):
  *    Se houver batidas registradas em dia de descanso/feriado, atualiza para "TRABALHO EM DIA DE DESCANSO (HE 100%)".
  */
+export function getEffectiveStartDate(user?: Partial<UserProfile> | null): string {
+  return (user?.startDate || user?.dataAdmissao || '').trim();
+}
+
 export function getDayPontoStatus({
   record,
   defaultStatus = 'normal',
@@ -429,6 +433,7 @@ export function getDayPontoStatus({
   holidayName,
   referenceDateStr,
   isDiaDescanso: explicitIsDiaDescanso,
+  startDate,
   dataAdmissao,
 }: {
   record?: Partial<PontoRecord> | null;
@@ -439,25 +444,29 @@ export function getDayPontoStatus({
   holidayName?: string;
   referenceDateStr?: string;
   isDiaDescanso?: boolean;
+  startDate?: string;
   dataAdmissao?: string;
 }): DayPontoStatusResult {
   const todayStr = referenceDateStr || toISODateString(new Date());
   const isToday = dateStr === todayStr;
   const isPast = dateStr < todayStr;
   const status = record?.status || defaultStatus;
+  const effectiveStartDate = (startDate || dataAdmissao || '').trim();
 
-  // 0. Proporcionalidade de Admissão: Período anterior à data de admissão do colaborador
-  if ((dataAdmissao && dateStr < dataAdmissao) || status === 'nao_admitido') {
+  // 0. Proporcionalidade de Início / Admissão: Período anterior à data de início do colaborador
+  if ((effectiveStartDate && dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido') {
     return {
-      statusKey: 'nao_admitido',
-      label: 'NÃO ADMITIDO / FORA DO CONTRATO',
+      statusKey: 'pre_admissao',
+      label: 'Não Iniciado / Pré-Admissão',
       badgeBg: 'bg-slate-100 border border-slate-200',
       badgeText: 'text-slate-500 font-medium',
       isShiftComplete: true,
       hasPunches: false,
       isToday,
       isPast,
-      tooltip: 'Período anterior à admissão do colaborador (fora de vigência contratual)',
+      tooltip: effectiveStartDate
+        ? `Anterior à data de início (${formatDateBR(effectiveStartDate)}) — sem exigência de ponto, faltas ou horas negativas`
+        : 'Período anterior à data de início contratual do colaborador',
     };
   }
 
@@ -751,7 +760,8 @@ export function calculateDayWorkedMinutes(
   explicitDailyMinutes?: number,
   isDiaDescansoParam?: boolean,
   holidays?: HolidayItem[],
-  user?: Partial<UserProfile> | null
+  user?: Partial<UserProfile> | null,
+  explicitStartDate?: string
 ): DayWorkedMinutesResult {
   if (!record) {
     return {
@@ -769,6 +779,27 @@ export function calculateDayWorkedMinutes(
 
   const recStatus = record.status || 'normal';
   const dateStr = record.date;
+  const effectiveStartDate = (explicitStartDate || user?.startDate || user?.dataAdmissao || '').trim();
+
+  // 0. Dias anteriores à Data de Início / Admissão (Pré-Admissão): zero horas esperadas, zero trabalhadas, zero faltas/atrasos
+  if (
+    (effectiveStartDate && dateStr && dateStr < effectiveStartDate) ||
+    recStatus === 'pre_admissao' ||
+    recStatus === 'nao_admitido'
+  ) {
+    return {
+      workedMinutes: 0,
+      overtimeMinutes: 0,
+      overtime50Minutes: 0,
+      overtime100Minutes: 0,
+      missingMinutes: 0,
+      effectiveSummary: 'Não Iniciado / Pré-Admissão',
+      isDiaDescanso: false,
+      isDiaDescansoTrabalhado: false,
+      expectedDailyMinutes: 0,
+    };
+  }
+
   const isDiaDescanso = isDiaDescansoParam !== undefined
     ? isDiaDescansoParam
     : checkIsDiaDescanso(dateStr, recStatus, holidays);
@@ -1225,6 +1256,7 @@ export function calculateMonthlyPontoFinancials({
   extraHoursRateMultiplier = FATOR_HORA_EXTRA_50,
   manualAddition = 0,
   manualDiscount = 0,
+  startDate,
   dataAdmissao,
   customFolhaHorista,
 }: {
@@ -1248,6 +1280,7 @@ export function calculateMonthlyPontoFinancials({
   extraHoursRateMultiplier?: number;
   manualAddition?: number;
   manualDiscount?: number;
+  startDate?: string;
   dataAdmissao?: string;
 }): {
   regimeTrabalho: RegimeTrabalho;
@@ -1265,6 +1298,10 @@ export function calculateMonthlyPontoFinancials({
   horaAtividade?: number;
   dsr?: number;
   baseSalary: number;
+  fullBaseSalary: number;
+  isProportionalStartMonth: boolean;
+  eligibleCalendarDays: number;
+  totalDaysInMonth: number;
   divisorHours: number;
   divisorDays: number;
   contractDailyHours: number;
@@ -1298,12 +1335,20 @@ export function calculateMonthlyPontoFinancials({
   paidHolidaysCount: number;
   paidRecessDaysCount: number;
   workedDaysCount: number;
+  expectedWorkDaysCount: number;
+  expectedWorkedMinutes: number;
+  expectedWorkedFormatted: string;
+  saldoMinutes: number;
+  saldoFormatted: string;
+  isFullMonthBeforeStartDate: boolean;
+  effectiveStartDate?: string;
   manualAddition: number;
   manualDiscount: number;
   totalDescontos: number;
   subtotalSalarial: number;
   netTotal: number;
 } {
+  const effectiveStartDate = (startDate || dataAdmissao || '').trim();
   const isProfessor = regimeTrabalho === 'professor_horista';
   const safeValorHoraAula = Math.max(0, Number(valorHoraAula) || 0);
   const safeDuracaoAula = Number(duracaoAulaMinutos) > 0 ? Number(duracaoAulaMinutos) : DURACAO_AULA_PADRAO_MINUTOS;
@@ -1358,18 +1403,53 @@ export function calculateMonthlyPontoFinancials({
 
   const monthStr = String(month).padStart(2, '0');
   const monthKey = `${year}-${monthStr}`;
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const monthStartStr = `${monthKey}-01`;
+  const monthEndStr = `${monthKey}-${String(daysInMonth).padStart(2, '0')}`;
+  const isFullMonthBeforeStartDate = Boolean(effectiveStartDate && monthEndStr < effectiveStartDate);
+
+  // Proporcionalidade automática da Bolsa / Salário Base para Mensalistas / Estagiários no mês de admissão
+  let isProportionalStartMonth = false;
+  let eligibleCalendarDays = daysInMonth;
+  let effectiveMensalistaBaseSalary = safeBase;
+
+  if (isFullMonthBeforeStartDate) {
+    eligibleCalendarDays = 0;
+    effectiveMensalistaBaseSalary = 0;
+  } else if (effectiveStartDate && effectiveStartDate > monthStartStr && effectiveStartDate <= monthEndStr) {
+    const startDayParsed = Number(effectiveStartDate.split('-')[2]);
+    if (!isNaN(startDayParsed) && startDayParsed >= 2 && startDayParsed <= daysInMonth) {
+      isProportionalStartMonth = true;
+      eligibleCalendarDays = daysInMonth - startDayParsed + 1;
+      effectiveMensalistaBaseSalary = Math.round((safeBase * (eligibleCalendarDays / daysInMonth)) * 100) / 100;
+    }
+  }
+
+  // Dias Úteis Previstos e Horas Previstas exclusivamente a partir de effectiveStartDate
+  let expectedWorkDaysCount = 0;
+  for (let dNum = 1; dNum <= daysInMonth; dNum++) {
+    const dStr = `${monthKey}-${String(dNum).padStart(2, '0')}`;
+    if (effectiveStartDate && dStr < effectiveStartDate) {
+      continue;
+    }
+    if (!checkIsDiaDescanso(dStr, 'normal', holidays)) {
+      expectedWorkDaysCount++;
+    }
+  }
+  const expectedWorkedMinutes = expectedWorkDaysCount * safeMinutes;
+  const expectedWorkedFormatted = formatMinutesToHoursAndMinutes(expectedWorkedMinutes);
 
   (records || []).forEach((rec) => {
     if (!rec || !rec.date || !rec.date.startsWith(monthKey)) return;
 
     const recStatus = rec.status || 'normal';
 
-    // Se o dia for anterior à data de admissão do colaborador, não gera falta nem descontos
-    if ((dataAdmissao && rec.date < dataAdmissao) || recStatus === 'nao_admitido') {
+    // Se o dia for anterior à data de início/admissão do colaborador, desconsidera totalmente
+    if ((effectiveStartDate && rec.date < effectiveStartDate) || recStatus === 'pre_admissao' || recStatus === 'nao_admitido') {
       return;
     }
     const isDiaDescanso = checkIsDiaDescanso(rec.date, recStatus, holidays);
-    const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, safeMinutes, isDiaDescanso, holidays);
+    const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, safeMinutes, isDiaDescanso, holidays, null, effectiveStartDate);
 
     if (isDiaDescanso) {
       // REGRA CLT PARA DIAS NÃO ÚTEIS / DESCANSO (SÁBADO, DOMINGO, FERIADO, RECESSO)
@@ -1441,6 +1521,14 @@ export function calculateMonthlyPontoFinancials({
   const extraHoursFormatted = formatMinutesToHoursAndMinutes(totalExtraMinutes);
   const extraHoursAmount = extraHours50Amount + extraHours100Amount;
 
+  // Saldo do Mês (exclusivamente sobre dias a partir de effectiveStartDate)
+  const saldoMinutes = isFullMonthBeforeStartDate
+    ? 0
+    : totalExtraMinutes - totalMissingMinutes - (unjustifiedAbsencesCount * safeMinutes);
+  const saldoFormatted = saldoMinutes > 0
+    ? `+${formatMinutesToHoursAndMinutes(saldoMinutes)}`
+    : formatMinutesToHoursAndMinutes(saldoMinutes);
+
   if (regimeTrabalho === 'prestador_aula_efetiva') {
     // =========================================================================
     // REGIME PRESTADOR POR AULA EFETIVA (PJ / HORISTA EFETIVO)
@@ -1482,6 +1570,10 @@ export function calculateMonthlyPontoFinancials({
       horaAtividade: 0,
       dsr: 0,
       baseSalary: salarioAulas,
+      fullBaseSalary: salarioAulas,
+      isProportionalStartMonth: false,
+      eligibleCalendarDays: isFullMonthBeforeStartDate ? 0 : daysInMonth,
+      totalDaysInMonth: daysInMonth,
       divisorHours: safeDivisorHours,
       divisorDays: safeDivisorDays,
       contractDailyHours: Number(safeHours.toFixed(2)),
@@ -1515,6 +1607,13 @@ export function calculateMonthlyPontoFinancials({
       paidHolidaysCount,
       paidRecessDaysCount,
       workedDaysCount,
+      expectedWorkDaysCount,
+      expectedWorkedMinutes,
+      expectedWorkedFormatted,
+      saldoMinutes,
+      saldoFormatted,
+      isFullMonthBeforeStartDate,
+      effectiveStartDate: effectiveStartDate || undefined,
       manualAddition: safeManualAdd,
       manualDiscount: safeManualDesc,
       totalDescontos,
@@ -1547,6 +1646,10 @@ export function calculateMonthlyPontoFinancials({
         horaAtividade: folha.valorHoraAtividade,
         dsr: folha.valorDsr,
         baseSalary: folha.salarioBaseAulas,
+        fullBaseSalary: folha.salarioBaseAulas,
+        isProportionalStartMonth: false,
+        eligibleCalendarDays: isFullMonthBeforeStartDate ? 0 : daysInMonth,
+        totalDaysInMonth: daysInMonth,
         divisorHours: safeDivisorHours,
         divisorDays: safeDivisorDays,
         contractDailyHours: Number(safeHours.toFixed(2)),
@@ -1580,6 +1683,13 @@ export function calculateMonthlyPontoFinancials({
         paidHolidaysCount: folha.totalFeriadosRecessos,
         paidRecessDaysCount: 0,
         workedDaysCount: folha.totalAulasCumpridasGrade,
+        expectedWorkDaysCount,
+        expectedWorkedMinutes,
+        expectedWorkedFormatted,
+        saldoMinutes,
+        saldoFormatted,
+        isFullMonthBeforeStartDate,
+        effectiveStartDate: effectiveStartDate || undefined,
         manualAddition: folha.manualAddition,
         manualDiscount: folha.manualDiscount,
         totalDescontos: folha.totalDescontosGeral,
@@ -1626,6 +1736,10 @@ export function calculateMonthlyPontoFinancials({
       horaAtividade,
       dsr,
       baseSalary: salarioAulas, // Base contratual do mês é o Salário de Aulas
+      fullBaseSalary: salarioAulas,
+      isProportionalStartMonth: false,
+      eligibleCalendarDays: isFullMonthBeforeStartDate ? 0 : daysInMonth,
+      totalDaysInMonth: daysInMonth,
       divisorHours: safeDivisorHours,
       divisorDays: safeDivisorDays,
       contractDailyHours: Number(safeHours.toFixed(2)),
@@ -1659,6 +1773,13 @@ export function calculateMonthlyPontoFinancials({
       paidHolidaysCount,
       paidRecessDaysCount,
       workedDaysCount,
+      expectedWorkDaysCount,
+      expectedWorkedMinutes,
+      expectedWorkedFormatted,
+      saldoMinutes,
+      saldoFormatted,
+      isFullMonthBeforeStartDate,
+      effectiveStartDate: effectiveStartDate || undefined,
       manualAddition: safeManualAdd,
       manualDiscount: safeManualDesc,
       totalDescontos,
@@ -1671,27 +1792,39 @@ export function calculateMonthlyPontoFinancials({
   // REGIME MENSALISTA (JORNADA PADRÃO - 220H)
   // =========================================================================
   // Faltas integrais descontadas com base na carga diária de 8,8h (diariaRate)
-  const unjustifiedAbsencesDiscount = unjustifiedAbsencesCount * diariaRate;
+  const unjustifiedAbsencesDiscount = isFullMonthBeforeStartDate ? 0 : unjustifiedAbsencesCount * diariaRate;
 
   // Atrasos e minutos faltantes computados sobre a taxa do minuto contratual
-  const missingHoursDiscount = totalMissingMinutes * minuteRate;
-  const missingHoursFormatted = formatMinutesToHoursAndMinutes(totalMissingMinutes);
+  const missingHoursDiscount = isFullMonthBeforeStartDate ? 0 : totalMissingMinutes * minuteRate;
+  const missingHoursFormatted = formatMinutesToHoursAndMinutes(isFullMonthBeforeStartDate ? 0 : totalMissingMinutes);
 
-  const totalDescontos = unjustifiedAbsencesDiscount + missingHoursDiscount + (Number(manualDiscount) || 0);
+  const effectiveManualAddition = isFullMonthBeforeStartDate ? 0 : (Number(manualAddition) || 0);
+  const effectiveManualDiscount = isFullMonthBeforeStartDate ? 0 : (Number(manualDiscount) || 0);
+  const effectiveAjudaMensalista = isFullMonthBeforeStartDate ? 0 : safeAjudaDeCusto;
+  const effectiveExtraAmount = isFullMonthBeforeStartDate ? 0 : extraHoursAmount;
 
-  // Subtotal Salarial sujeito a reflexos: (Salário Base + Horas Extras - Descontos)
-  const subtotalSalarial = Math.max(
-    0,
-    safeBase + extraHoursAmount + (Number(manualAddition) || 0) - totalDescontos
-  );
+  const totalDescontos = isFullMonthBeforeStartDate
+    ? 0
+    : unjustifiedAbsencesDiscount + missingHoursDiscount + effectiveManualDiscount;
 
-  // Total Líquido Estimado: (Salário Base + Horas Extras - Descontos) + R$ 150,00 (Ajuda de Custo)
-  // Ajuda de Custo é verba não salarial / não indenizatória: entra líquida sem sofrer deduções
-  const netTotal = subtotalSalarial + safeAjudaDeCusto;
+  // Subtotal Salarial sujeito a reflexos: (Base Proporcional ou Integral + Horas Extras - Descontos)
+  const subtotalSalarial = isFullMonthBeforeStartDate
+    ? 0
+    : Math.max(
+        0,
+        effectiveMensalistaBaseSalary + effectiveExtraAmount + effectiveManualAddition - totalDescontos
+      );
+
+  // Total Líquido Estimado: (Base do Mês + Horas Extras - Descontos) + Ajuda de Custo (verba não salarial)
+  const netTotal = isFullMonthBeforeStartDate ? 0 : subtotalSalarial + effectiveAjudaMensalista;
 
   return {
     regimeTrabalho: 'mensalista',
-    baseSalary: safeBase,
+    baseSalary: effectiveMensalistaBaseSalary,
+    fullBaseSalary: safeBase,
+    isProportionalStartMonth,
+    eligibleCalendarDays,
+    totalDaysInMonth: daysInMonth,
     divisorHours: safeDivisorHours,
     divisorDays: safeDivisorDays,
     contractDailyHours: Number(safeHours.toFixed(2)),
@@ -1700,7 +1833,7 @@ export function calculateMonthlyPontoFinancials({
     diariaRate,
     hourlyRate,
     minuteRate,
-    ajudaDeCusto: safeAjudaDeCusto,
+    ajudaDeCusto: effectiveAjudaMensalista,
     extraHoursRateMultiplier: safeExtraMultiplier,
     unjustifiedAbsencesCount,
     unjustifiedAbsencesDiscount,
@@ -1725,6 +1858,13 @@ export function calculateMonthlyPontoFinancials({
     paidHolidaysCount,
     paidRecessDaysCount,
     workedDaysCount,
+    expectedWorkDaysCount,
+    expectedWorkedMinutes,
+    expectedWorkedFormatted,
+    saldoMinutes,
+    saldoFormatted,
+    isFullMonthBeforeStartDate,
+    effectiveStartDate: effectiveStartDate || undefined,
     manualAddition: Number(manualAddition) || 0,
     manualDiscount: Number(manualDiscount) || 0,
     totalDescontos,

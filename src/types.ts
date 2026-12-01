@@ -501,6 +501,7 @@ export type PontoStatus =
   | 'compensado'
   | 'sabado'
   | 'domingo'
+  | 'pre_admissao'
   | 'nao_admitido'
   | 'falta_nao_abonada'
   | 'Falta Não Abonada (Descontar 1 Diária)';
@@ -583,7 +584,8 @@ export interface PontoMonthClosing {
   companyName: string; // default "GADAL - Gestão e Apoio"
   institutionName: string; // default "Instituto Educacional Crescer"
   pixKey?: string;
-  dataAdmissao?: string; // Data de admissão / início de contrato (YYYY-MM-DD)
+  startDate?: string; // Data de Início / Admissão (YYYY-MM-DD)
+  dataAdmissao?: string; // Alias legado compatível para data de admissão / início de contrato (YYYY-MM-DD)
   unjustifiedAbsencesCount: number;
   unjustifiedAbsencesDiscount: number;
   missingMinutesTotal?: number;
@@ -634,7 +636,8 @@ export interface UserProfile {
   birthDate?: string; // YYYY-MM-DD or DD/MM/YYYY
   pin?: string;
   status?: UserStatus; // 'ATIVO' | 'INATIVO' | 'DESLIGADO' (padrão: 'ATIVO')
-  dataAdmissao?: string; // Data de admissão / início de contrato (YYYY-MM-DD)
+  startDate?: string; // Data de Início / Admissão (YYYY-MM-DD)
+  dataAdmissao?: string; // Alias legado compatível para data de admissão / início de contrato (YYYY-MM-DD)
   dataDesligamento?: string; // Data do desligamento/inativação (YYYY-MM-DD)
   motivoDesligamento?: string; // Motivo opcional do desligamento/inativação
   assignedActivities?: ActivityType[]; // Extracurricular activities assigned to this user
@@ -799,6 +802,40 @@ export interface TurmaAtribuicao {
   observacao?: string; // Notas ou orientações pedagógicas da atribuição
   updatedAt?: string;
   updatedBy?: string;
+}
+
+/**
+ * Registro individual de turma dentro de um snapshot cronológico do Quadro de Atribuições
+ */
+export interface QuadroAtribuicaoSnapshotItem {
+  id?: string;
+  turma: string;
+  adiId?: string;
+  adiName: string;
+  adiPhone?: string;
+  monitors: string[];
+  monitoraId?: string;
+  monitoraName?: string;
+  monitoraPhone?: string;
+  monitoraAssistenteId?: string;
+  monitoraAssistenteName?: string;
+  monitoraAssistentePhone?: string;
+  horarioTurno?: string;
+  espacoBase?: string;
+  notes?: string;
+}
+
+/**
+ * Snapshot cronológico das atribuições por turma no Quadro Geral de Atribuições
+ * Gravado na coleção Firestore 'quadroAtribuicoesHistory/{snapshotId}'
+ */
+export interface QuadroAtribuicoesSnapshot {
+  id: string; // Ex.: YYYY-MM-DD
+  effectiveDate: string; // YYYY-MM-DD
+  capturedAt: string; // ISO timestamp
+  capturedBy: string; // Nome/email do usuário responsável
+  changeSummary: string[];
+  assignments: QuadroAtribuicaoSnapshotItem[];
 }
 
 /**

@@ -100,6 +100,8 @@
         "allowedTabs": { "type": "array" },
         "canManageStudents": { "type": "boolean" },
         "canMarkAttendance": { "type": "boolean" },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "dataAdmissao": { "type": "string", "maxLength": 32 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "name", "email", "role"]
@@ -461,6 +463,20 @@
         "resolvedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "adiName", "titulo", "descricao", "prazoData", "prioridade", "status", "createdAt"]
+    },
+    "QuadroAtribuicoesSnapshot": {
+      "title": "QuadroAtribuicoesSnapshot",
+      "description": "Chronological snapshot of Quadro Geral de Atribuições by effective date for historical lookup and audit trail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "effectiveDate": { "type": "string", "maxLength": 10 },
+        "capturedAt": { "type": "string", "maxLength": 64 },
+        "capturedBy": { "type": "string", "maxLength": 200 },
+        "changeSummary": { "type": "array", "description": "List of human-readable change descriptions vs previous snapshot" },
+        "assignments": { "type": "array", "description": "Complete list of turma assignments active on effectiveDate" }
+      },
+      "required": ["id", "effectiveDate", "capturedAt", "capturedBy", "changeSummary", "assignments"]
     }
   },
   "firestore": {
@@ -523,6 +539,10 @@
     "/quadroAtribuicoes/{turmaId}": {
       "schema": "TurmaAtribuicao",
       "description": "Collection of team assignments and Sua ADI by turma"
+    },
+    "/quadroAtribuicoesHistory/{snapshotId}": {
+      "schema": "QuadroAtribuicoesSnapshot",
+      "description": "Chronological snapshots of Quadro Geral de Atribuições by effectiveDate"
     },
     "/manual_normas/{normaId}": {
       "schema": "ManualNorma",

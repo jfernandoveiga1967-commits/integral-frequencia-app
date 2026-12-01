@@ -34,6 +34,7 @@ import {
 import {
   AdiDemandPriority,
   AdiDemandRecord,
+  QuadroAtribuicoesSnapshot,
   Student,
   TurmaAtribuicao,
   UserProfile,
@@ -58,6 +59,15 @@ import {
   updateAdiDemandPhone,
   updateAdiDemandStatus,
 } from '../services/adiDemandService';
+import {
+  ensureInitialQuadroSnapshot,
+  formatSnapshotDateBR,
+  formatSnapshotDateTimeBR,
+  getQuadroAtribuicoesAtDate,
+  resolveQuadroAtribuicoesAtDate,
+  snapshotAssignmentsToTurmaAtribuicoes,
+  subscribeQuadroHistory,
+} from '../services/quadroHistoryService';
 
 export interface QuadroAtribuicoesModalProps {
   isOpen: boolean;
@@ -69,7 +79,7 @@ export interface QuadroAtribuicoesModalProps {
   onBatchSaveAtribuicoes?: (items: TurmaAtribuicao[]) => void;
   students?: Student[];
   demands?: AdiDemandRecord[];
-  initialViewMode?: 'atribuicoes' | 'demandas';
+  initialViewMode?: 'atribuicoes' | 'demandas' | 'historico';
   initialAdiFilter?: string;
   initialTurmaFilter?: string;
 }
@@ -90,6 +100,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
 }) => {
   const isCoord = isCoordenador(currentUser);
   const canEdit = canEditQuadroAtribuicoes(currentUser);
+  const todayIso = toISODateString(new Date());
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState<'todas' | 'minhas'>('todas');
@@ -128,8 +139,74 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
 
   const demands = externalDemands !== undefined ? externalDemands : internalDemands;
 
+  // Histórico cronológico do Quadro de Atribuições
+  const [historySnapshots, setHistorySnapshots] = useState<QuadroAtribuicoesSnapshot[]>([]);
+  const [selectedHistoryDate, setSelectedHistoryDate] = useState<string>(todayIso);
+  const [resolvedHistoricalSnapshot, setResolvedHistoricalSnapshot] =
+    useState<QuadroAtribuicoesSnapshot | null>(null);
+  const [isLoadingHistoricalSnapshot, setIsLoadingHistoricalSnapshot] = useState(false);
+
+  const isHistoricalMode = selectedHistoryDate < todayIso;
+  const effectiveCanEdit = canEdit && !isHistoricalMode;
+
+  useEffect(() => {
+    const unsubscribe = subscribeQuadroHistory((snapshots) => {
+      setHistorySnapshots(snapshots);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || atribuicoes.length === 0) return;
+    const actorLabel = currentUser?.name
+      ? currentUser.email
+        ? `${currentUser.name} (${currentUser.email})`
+        : currentUser.name
+      : currentUser?.email || 'Sistema (Linha de Base Inicial)';
+    ensureInitialQuadroSnapshot(atribuicoes, actorLabel).catch((err) => {
+      console.warn('Falha ao garantir linha de base do histórico do Quadro:', err);
+    });
+  }, [isOpen, atribuicoes, currentUser]);
+
+  useEffect(() => {
+    if (!isOpen || !isHistoricalMode) {
+      setResolvedHistoricalSnapshot(null);
+      setIsLoadingHistoricalSnapshot(false);
+      return;
+    }
+
+    setEditingTurmaId(null);
+    setEditForm(null);
+
+    const immediate = resolveQuadroAtribuicoesAtDate(selectedHistoryDate, historySnapshots);
+    if (immediate) {
+      setResolvedHistoricalSnapshot(immediate);
+    }
+
+    let cancelled = false;
+    setIsLoadingHistoricalSnapshot(!immediate);
+    getQuadroAtribuicoesAtDate(
+      selectedHistoryDate,
+      historySnapshots.length > 0 ? historySnapshots : undefined
+    )
+      .then((snap) => {
+        if (!cancelled) {
+          setResolvedHistoricalSnapshot(snap);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingHistoricalSnapshot(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isHistoricalMode, selectedHistoryDate, historySnapshots]);
+
   // View Mode & Filters
-  const [viewMode, setViewMode] = useState<'atribuicoes' | 'demandas'>(initialViewMode);
+  const [viewMode, setViewMode] = useState<'atribuicoes' | 'demandas' | 'historico'>(initialViewMode);
   const [demandStatusFilter, setDemandStatusFilter] = useState<'abertas' | 'concluidas' | 'todas'>('abertas');
   const [selectedAdiFilter, setSelectedAdiFilter] = useState<string>(initialAdiFilter || 'TODAS');
   const [selectedTurmaFilter, setSelectedTurmaFilter] = useState<string>(initialTurmaFilter || 'TODAS');
@@ -140,11 +217,13 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
       setSelectedAdiFilter(initialAdiFilter || 'TODAS');
       setSelectedTurmaFilter(initialTurmaFilter || 'TODAS');
       setDemandStatusFilter('abertas');
+      setSelectedHistoryDate(toISODateString(new Date()));
+      setEditingTurmaId(null);
+      setEditForm(null);
     }
   }, [isOpen, initialViewMode, initialAdiFilter, initialTurmaFilter]);
 
   // New Demand Form state
-  const todayIso = toISODateString(new Date());
   const [isNewDemandFormOpen, setIsNewDemandFormOpen] = useState(false);
   const [newAdiName, setNewAdiName] = useState('');
   const [newAdiPhone, setNewAdiPhone] = useState('');
@@ -234,9 +313,16 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
     return demands.filter((d) => d.status !== 'concluido').length;
   }, [demands]);
 
+  // Atribuições exibidas (atuais ou do snapshot histórico consultado)
+  const displayedAtribuicoes = useMemo(() => {
+    if (!isHistoricalMode) return atribuicoes;
+    if (!resolvedHistoricalSnapshot) return [];
+    return snapshotAssignmentsToTurmaAtribuicoes(resolvedHistoricalSnapshot);
+  }, [isHistoricalMode, atribuicoes, resolvedHistoricalSnapshot]);
+
   // Filtered atribuicoes list
   const filteredList = useMemo(() => {
-    return atribuicoes.filter((item) => {
+    return displayedAtribuicoes.filter((item) => {
       if (filterMode === 'minhas' && !isCoord) {
         if (!userTurmas.has(item.turma)) return false;
       }
@@ -252,7 +338,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
         (item.observacao || '').toLowerCase().includes(term)
       );
     });
-  }, [atribuicoes, filterMode, isCoord, userTurmas, searchTerm]);
+  }, [displayedAtribuicoes, filterMode, isCoord, userTurmas, searchTerm]);
 
   // Filtered & grouped demands by ADI
   const filteredDemands = useMemo(() => {
@@ -494,6 +580,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
   };
 
   const startEdit = (item: TurmaAtribuicao) => {
+    if (!effectiveCanEdit) return;
     setEditingTurmaId(item.id);
     setEditForm({
       ...item,
@@ -507,7 +594,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
   };
 
   const handleSaveEdit = () => {
-    if (!editForm) return;
+    if (!editForm || !effectiveCanEdit) return;
     onSaveAtribuicao(editForm);
     setEditingTurmaId(null);
     setEditForm(null);
@@ -553,10 +640,29 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
 
   const handleExportPDF = () => {
     try {
-      generateQuadroAtribuicoesPDF(atribuicoes, true);
+      generateQuadroAtribuicoesPDF(
+        displayedAtribuicoes,
+        true,
+        isHistoricalMode ? formatSnapshotDateBR(selectedHistoryDate) : undefined
+      );
     } catch (err) {
       console.error('Erro ao gerar PDF do Quadro de Atribuições:', err);
     }
+  };
+
+  const handleSelectHistoryDate = (dateValue: string) => {
+    const clean = (dateValue || '').trim().slice(0, 10);
+    if (!clean) {
+      setSelectedHistoryDate(todayIso);
+      return;
+    }
+    setSelectedHistoryDate(clean > todayIso ? todayIso : clean);
+    setViewMode('atribuicoes');
+  };
+
+  const handleResetToToday = () => {
+    setSelectedHistoryDate(todayIso);
+    setViewMode('atribuicoes');
   };
 
   return (
@@ -603,8 +709,8 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
         {/* Top Filter and Actions Bar */}
         <div className="px-5 py-3 bg-amber-50/40 border-b border-amber-100/80 space-y-2.5 shrink-0">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-            {/* Segmented Switch: Atribuições vs Demandas por ADI */}
-            <div className="inline-flex rounded-xl bg-white p-1 border border-slate-300 shadow-xs text-xs font-extrabold self-start">
+            {/* Segmented Switch: Atribuições vs Demandas por ADI vs Histórico de Alterações */}
+            <div className="inline-flex flex-wrap rounded-xl bg-white p-1 border border-slate-300 shadow-xs text-xs font-extrabold self-start gap-0.5">
               <button
                 type="button"
                 onClick={() => setViewMode('atribuicoes')}
@@ -639,6 +745,26 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                   {totalOpenDemandsCount}
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('historico')}
+                className={`px-3 py-1.5 rounded-lg transition-all flex items-center space-x-1.5 cursor-pointer ${
+                  viewMode === 'historico'
+                    ? 'bg-indigo-700 text-white shadow-xs'
+                    : 'text-slate-700 hover:text-slate-900'
+                }`}
+              >
+                <span>📜 Histórico de Alterações</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                    viewMode === 'historico'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-indigo-50 text-indigo-800'
+                  }`}
+                >
+                  {historySnapshots.length}
+                </span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -652,6 +778,8 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                   placeholder={
                     viewMode === 'demandas'
                       ? 'Buscar demanda, ADI, aluno...'
+                      : viewMode === 'historico'
+                      ? 'Filtrar histórico por data, turma, ADI...'
                       : 'Buscar por turma, monitora ou ADI...'
                   }
                   className="w-full pl-8 pr-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 shadow-xs"
@@ -717,6 +845,98 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
               )}
             </div>
           </div>
+
+          {/* Sub-barra de Consulta por Data Passada */}
+          {viewMode === 'atribuicoes' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200/70">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="quadro-history-date-input"
+                  className="inline-flex items-center gap-1.5 text-xs font-extrabold text-slate-700"
+                >
+                  <span>📅 Consultar Data:</span>
+                </label>
+                <input
+                  id="quadro-history-date-input"
+                  type="date"
+                  max={todayIso}
+                  value={selectedHistoryDate}
+                  onChange={(e) => handleSelectHistoryDate(e.target.value)}
+                  className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleResetToToday}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition-all cursor-pointer ${
+                    !isHistoricalMode
+                      ? 'bg-emerald-600 text-white border-emerald-700 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300'
+                  }`}
+                >
+                  Hoje (Vigente)
+                </button>
+              </div>
+
+              {historySnapshots.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Snapshots salvos:
+                  </span>
+                  {historySnapshots.slice(0, 5).map((snap) => {
+                    const isSelectedSnap = selectedHistoryDate === snap.effectiveDate;
+                    return (
+                      <button
+                        key={snap.id}
+                        type="button"
+                        onClick={() => handleSelectHistoryDate(snap.effectiveDate)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold border transition-colors cursor-pointer ${
+                          isSelectedSnap
+                            ? 'bg-indigo-600 text-white border-indigo-700'
+                            : 'bg-white text-slate-600 border-slate-300 hover:bg-indigo-50 hover:text-indigo-800'
+                        }`}
+                        title={`Ver quadro de ${formatSnapshotDateBR(snap.effectiveDate)} (${snap.capturedBy})`}
+                      >
+                        {formatSnapshotDateBR(snap.effectiveDate)}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Banner de Modo Consulta Histórica (Somente Leitura) */}
+          {viewMode === 'atribuicoes' && isHistoricalMode && (
+            <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 flex flex-wrap items-center justify-between gap-2 animate-in fade-in">
+              <div className="space-y-0.5">
+                <div className="text-xs font-black text-indigo-950">
+                  🕰️ Modo Consulta Histórica • Exibindo atribuições vigentes em{' '}
+                  {formatSnapshotDateBR(selectedHistoryDate)} (Somente Leitura)
+                </div>
+                {resolvedHistoricalSnapshot && (
+                  <div className="text-[11px] font-semibold text-indigo-800/80">
+                    {resolvedHistoricalSnapshot.effectiveDate !== selectedHistoryDate
+                      ? `Última versão vigente até ${formatSnapshotDateBR(
+                          selectedHistoryDate
+                        )}: snapshot de ${formatSnapshotDateBR(
+                          resolvedHistoricalSnapshot.effectiveDate
+                        )} • `
+                      : 'Snapshot exato da data • '}
+                    Registrado por {resolvedHistoricalSnapshot.capturedBy} em{' '}
+                    {formatSnapshotDateTimeBR(resolvedHistoricalSnapshot.capturedAt)}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleResetToToday}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-extrabold shadow-xs transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Voltar para Quadro Atual</span>
+              </button>
+            </div>
+          )}
 
           {/* Sub-barra de filtros do modo Demandas por ADI */}
           {viewMode === 'demandas' && (
@@ -1336,11 +1556,130 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                 ))}
               </div>
             )
+          ) : viewMode === 'historico' ? (
+            /* VISÃO: HISTÓRICO CRONOLÓGICO DE ALTERAÇÕES */
+            (() => {
+              const term = normalizeAdiText(searchTerm);
+              const filteredSnapshots = term
+                ? historySnapshots.filter((snap) => {
+                    const haystack = normalizeAdiText(
+                      `${snap.effectiveDate} ${formatSnapshotDateBR(snap.effectiveDate)} ${
+                        snap.capturedBy
+                      } ${snap.changeSummary.join(' ')} ${snap.assignments
+                        .map((a) => `${a.turma} ${a.adiName} ${a.monitors.join(' ')}`)
+                        .join(' ')}`
+                    );
+                    return haystack.includes(term);
+                  })
+                : historySnapshots;
+
+              if (filteredSnapshots.length === 0) {
+                return (
+                  <div className="text-center py-12 text-slate-500 bg-slate-50/70 rounded-2xl border border-dashed border-slate-200">
+                    <History className="w-12 h-12 mx-auto text-slate-300 mb-2" />
+                    <p className="font-extrabold text-sm text-slate-700">
+                      Nenhum snapshot histórico encontrado.
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1">
+                      As alterações realizadas no Quadro Geral de Atribuições são registradas automaticamente aqui.
+                    </p>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-3">
+                  {filteredSnapshots.map((snap, index) => {
+                    const isCurrentEffective = snap.effectiveDate === todayIso || index === 0;
+                    return (
+                      <div
+                        key={snap.id}
+                        className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-xs hover:border-indigo-300 transition-colors"
+                      >
+                        <div className="px-4 py-3 bg-gradient-to-r from-slate-50 to-indigo-50/40 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-700 text-white text-xs font-black">
+                              <Calendar className="w-3.5 h-3.5" />
+                              <span>{formatSnapshotDateBR(snap.effectiveDate)}</span>
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase border ${
+                                isCurrentEffective
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              {snap.effectiveDate === todayIso ? 'Vigente Hoje' : 'Snapshot Histórico'}
+                            </span>
+                            <span className="text-xs font-bold text-slate-700 truncate">
+                              Responsável: <span className="text-slate-950">{snap.capturedBy}</span>
+                            </span>
+                            <span className="text-[11px] font-medium text-slate-500">
+                              • Capturado em {formatSnapshotDateTimeBR(snap.capturedAt)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-bold text-slate-600">
+                              {snap.assignments.length}{' '}
+                              {snap.assignments.length === 1 ? 'turma' : 'turmas'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedHistoryDate(snap.effectiveDate);
+                                setViewMode('atribuicoes');
+                              }}
+                              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold shadow-xs transition-colors cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                              <span>Ver Quadro desta Data</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-4 bg-white">
+                          <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 mb-1.5">
+                            Resumo de Alterações
+                          </div>
+                          <ul className="space-y-1">
+                            {snap.changeSummary.map((line, lineIdx) => (
+                              <li
+                                key={`${snap.id}_line_${lineIdx}`}
+                                className="flex items-start gap-2 text-xs font-medium text-slate-700"
+                              >
+                                <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 mt-1.5 shrink-0" />
+                                <span>{line}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()
+          ) : isLoadingHistoricalSnapshot ? (
+            <div className="text-center py-12 text-slate-500">
+              <History className="w-10 h-10 mx-auto text-indigo-400 mb-2 animate-pulse" />
+              <p className="font-bold text-sm text-slate-700">
+                Consultando snapshot histórico de {formatSnapshotDateBR(selectedHistoryDate)}...
+              </p>
+            </div>
           ) : filteredList.length === 0 ? (
             <div className="text-center py-12 text-slate-500">
               <Users className="w-12 h-12 mx-auto text-slate-300 mb-2" />
-              <p className="font-bold text-sm">Nenhuma atribuição encontrada.</p>
-              <p className="text-xs text-slate-400">Verifique o termo buscado ou limpe os filtros.</p>
+              <p className="font-bold text-sm">
+                {isHistoricalMode
+                  ? `Nenhuma atribuição registrada para ${formatSnapshotDateBR(selectedHistoryDate)}.`
+                  : 'Nenhuma atribuição encontrada.'}
+              </p>
+              <p className="text-xs text-slate-400">
+                {isHistoricalMode
+                  ? 'Selecione outra data ou clique em "Voltar para Quadro Atual".'
+                  : 'Verifique o termo buscado ou limpe os filtros.'}
+              </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -1381,7 +1720,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                           <Clock className="w-3 h-3 text-amber-600" />
                           {getDisplayHorario(item)}
                         </span>
-                        {canEdit && !isEditing && (
+                        {effectiveCanEdit && !isEditing && (
                           <button
                             onClick={() => startEdit(item)}
                             className="p-1 rounded-lg text-slate-400 hover:text-amber-700 hover:bg-amber-100/50 transition-colors"
@@ -1644,7 +1983,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                             </div>
 
                             {/* Badge de Demandas Pendentes + Atalho "+ Lembrete" */}
-                            {(itemPendingDemands.length > 0 || canEdit) && (
+                            {(itemPendingDemands.length > 0 || effectiveCanEdit) && (
                               <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-amber-200/70">
                                 {itemPendingDemands.length > 0 ? (
                                   <button
@@ -1669,7 +2008,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                                   </span>
                                 )}
 
-                                {canEdit && item.adiName && (
+                                {effectiveCanEdit && item.adiName && (
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -1763,7 +2102,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
                                   <Edit3 className="w-3.5 h-3.5" />
                                 </button>
                               </div>
-                            ) : canEdit ? (
+                            ) : effectiveCanEdit ? (
                               <button
                                 type="button"
                                 onClick={() => startEdit(item)}
@@ -1835,6 +2174,7 @@ export const QuadroAtribuicoesModal: React.FC<QuadroAtribuicoesModalProps> = ({
         destinatarioPhone={apoioModalState.destinatarioPhone}
         turmaName={apoioModalState.turmaName}
         onUpdatePhone={(newPhone) => {
+          if (isHistoricalMode) return;
           // Atualiza o telefone na atribuição correspondente
           const target = atribuicoes.find((a) => a.turma === apoioModalState.turmaName);
           if (target) {

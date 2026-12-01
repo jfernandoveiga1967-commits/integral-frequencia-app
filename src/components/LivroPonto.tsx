@@ -101,6 +101,7 @@ import {
   getDayPontoStatus,
   isDayShiftComplete,
   checkIsDiaDescanso,
+  getEffectiveStartDate,
 } from '../utils/pontoUtils';
 import {
   generateLivroPontoPDFReport,
@@ -440,7 +441,9 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
     5,
     contractDailyMinutes,
     isDiaDescansoModal,
-    holidays
+    holidays,
+    targetUser,
+    getEffectiveStartDate(targetUser)
   );
   const hasPunches = Boolean(localRecord.entry1 || localRecord.entry2 || localRecord.exit1 || localRecord.exit2);
   const hasCompletePair = isDayShiftComplete(localRecord, effectiveModalContinuous);
@@ -1041,10 +1044,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
   const [manualDiscount, setManualDiscount] = useState<number>(() => closingRecord?.manualDiscount || 0);
   const [manualDiscountNote, setManualDiscountNote] = useState<string>(() => closingRecord?.manualDiscountNote || '');
 
+  const effectiveStartDate = getEffectiveStartDate(targetUser) || (closingRecord?.startDate || closingRecord?.dataAdmissao || '').trim();
+  const effectiveStartDateBR = effectiveStartDate ? formatDateBR(effectiveStartDate) : '';
+  const isTodayBeforeStartDate = Boolean(effectiveStartDate && toISODateString(new Date()) < effectiveStartDate);
+
   // User contract editing state (inside Livro Ponto)
   const [userEditName, setUserEditName] = useState('');
   const [userEditCargo, setUserEditCargo] = useState('');
-  const [userEditDataAdmissao, setUserEditDataAdmissao] = useState('');
+  const [userEditStartDate, setUserEditStartDate] = useState('');
   const [userEditPhone, setUserEditPhone] = useState('');
   const [userEditPixKey, setUserEditPixKey] = useState('');
   const [userEditWorkShiftType, setUserEditWorkShiftType] = useState<'continua_6h' | 'padrao_8h' | 'personalizada'>('continua_6h');
@@ -1090,7 +1097,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     if (targetUser) {
       setUserEditName(targetUser.name || '');
       setUserEditCargo(targetUser.cargoLabel || 'Estagiária / Monitora');
-      setUserEditDataAdmissao(targetUser.dataAdmissao || '');
+      setUserEditStartDate(getEffectiveStartDate(targetUser));
       setUserEditPhone(targetUser.phone || '');
       setUserEditPixKey(targetUser.pixKey || targetUser.phone || '');
       const shift = targetUser.workShiftType || (isContinuousShift(targetUser, targetUser.contractSchedule) ? 'continua_6h' : 'padrao_8h');
@@ -1155,11 +1162,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       }
     }
 
+    const resolvedStartDate = userEditStartDate.trim() || undefined;
+
     const updatedUser: UserProfile = {
       ...targetUser,
       name: userEditName.trim() || targetUser.name,
       cargoLabel: userEditCargo.trim() || targetUser.cargoLabel,
-      dataAdmissao: userEditDataAdmissao.trim() || undefined,
+      startDate: resolvedStartDate,
+      dataAdmissao: resolvedStartDate,
       phone: userEditPhone.trim() || undefined,
       pixKey: userEditPixKey.trim() || userEditPhone.trim() || undefined,
       regimeTrabalho: userEditRegimeTrabalho,
@@ -1234,12 +1244,11 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       isWk: boolean;
       isSat: boolean;
       isSun: boolean;
+      isBeforeStartDate: boolean;
       holidayItem?: HolidayItem;
       record?: PontoRecord;
       defaultStatus: PontoStatus;
     }[] = [];
-
-    const userAdmissionDate = targetUser?.dataAdmissao ? targetUser.dataAdmissao.trim() : '';
 
     for (let day = 1; day <= daysInMonth; day++) {
       const dayPad = String(day).padStart(2, '0');
@@ -1249,11 +1258,11 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       const isSun = isSunday(dateStr);
       const isWk = isSat || isSun;
       const holidayItem = isHolidayOrRecess(dateStr, holidays);
-      const isBeforeAdmission = Boolean(userAdmissionDate && dateStr < userAdmissionDate);
+      const isBeforeStartDate = Boolean(effectiveStartDate && dateStr < effectiveStartDate);
 
       let defaultStatus: PontoStatus = 'normal';
-      if (isBeforeAdmission) {
-        defaultStatus = 'nao_admitido';
+      if (isBeforeStartDate) {
+        defaultStatus = 'pre_admissao';
       } else if (isSun) {
         defaultStatus = 'domingo';
       } else if (isSat) {
@@ -1272,13 +1281,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
         isWk,
         isSat,
         isSun,
+        isBeforeStartDate,
         holidayItem,
         record: existingRecord,
-        defaultStatus: isBeforeAdmission ? 'nao_admitido' : (existingRecord?.status || defaultStatus),
+        defaultStatus: isBeforeStartDate ? 'pre_admissao' : (existingRecord?.status || defaultStatus),
       });
     }
     return list;
-  }, [selectedYear, selectedMonth, monthKey, daysInMonth, holidays, monthUserRecords, targetUser?.dataAdmissao]);
+  }, [selectedYear, selectedMonth, monthKey, daysInMonth, holidays, monthUserRecords, effectiveStartDate]);
 
   // Registros de chamada/frequência para apuração inteira de aulas de prestadores PJ / Efetivo
   const effectiveAttendanceRecords = useMemo(() => {
@@ -1375,7 +1385,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       contractSchedule,
       manualAddition,
       manualDiscount,
-      dataAdmissao: targetUser?.dataAdmissao,
+      startDate: effectiveStartDate || undefined,
+      dataAdmissao: effectiveStartDate || undefined,
     });
   }, [
     monthUserRecords,
@@ -1396,18 +1407,27 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     contractSchedule,
     manualAddition,
     manualDiscount,
-    targetUser?.dataAdmissao,
+    effectiveStartDate,
   ]);
 
-  // Handle Quick Punch (Registrar Batida Livre — sem impedimentos)
+  // Handle Quick Punch (Registrar Batida Livre — respeitando Data de Início / Admissão)
   const handleQuickPunch = async () => {
+    const currentNow = new Date();
+    const todayStr = toISODateString(currentNow);
+    if (effectiveStartDate && todayStr < effectiveStartDate) {
+      setPunchFeedback({
+        text: `Colaborador(a) inicia em ${effectiveStartDateBR} — marcação de ponto não exigida antes desta data.`,
+        type: 'info',
+      });
+      setTimeout(() => setPunchFeedback(null), 5000);
+      return;
+    }
+
     if (isRegisteringPunchRef.current) return;
     isRegisteringPunchRef.current = true;
     setIsRegisteringPunch(true);
 
     try {
-      const currentNow = new Date();
-      const todayStr = toISODateString(currentNow);
       const currentHoursMinutes = `${String(currentNow.getHours()).padStart(2, '0')}:${String(currentNow.getMinutes()).padStart(2, '0')}`;
 
       const freshLocal = loadPontoRecords();
@@ -1585,7 +1605,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       companyName,
       institutionName,
       pixKey,
-      dataAdmissao: targetUser?.dataAdmissao || undefined,
+      startDate: effectiveStartDate || undefined,
+      dataAdmissao: effectiveStartDate || undefined,
       unjustifiedAbsencesCount: financials.unjustifiedAbsencesCount,
       unjustifiedAbsencesDiscount: financials.unjustifiedAbsencesDiscount,
       missingMinutesTotal: financials.totalMissingMinutes,
@@ -1673,7 +1694,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       companyName,
       institutionName,
       pixKey,
-      dataAdmissao: targetUser?.dataAdmissao || undefined,
+      startDate: effectiveStartDate || undefined,
+      dataAdmissao: effectiveStartDate || undefined,
       unjustifiedAbsencesCount: financials.unjustifiedAbsencesCount,
       unjustifiedAbsencesDiscount: financials.unjustifiedAbsencesDiscount,
       missingMinutesTotal: financials.totalMissingMinutes,
@@ -1749,7 +1771,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       companyName,
       institutionName,
       pixKey,
-      dataAdmissao: targetUser?.dataAdmissao || undefined,
+      startDate: effectiveStartDate || undefined,
+      dataAdmissao: effectiveStartDate || undefined,
       unjustifiedAbsencesCount: financials.unjustifiedAbsencesCount,
       unjustifiedAbsencesDiscount: financials.unjustifiedAbsencesDiscount,
       extraMinutesTotal: financials.totalExtraMinutes,
@@ -1801,6 +1824,15 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
    * 5. Para jornada contínua (como a do Danyel), preenche entrada em entry1 e saída em exit2 (com exit1 e entry2 vazios).
    */
   const handleOpenEditModal = (item: (typeof monthDaysGrid)[0], existingRec?: PontoRecord) => {
+    if (item.isBeforeStartDate || (effectiveStartDate && item.dateStr < effectiveStartDate)) {
+      setPunchFeedback({
+        text: `Dia anterior à data de início contratual (${effectiveStartDateBR || 'Pré-Admissão'}). Caso precise liberar este dia, ajuste a Data de Início / Admissão em "Editar Dados Contratuais".`,
+        type: 'info',
+      });
+      setTimeout(() => setPunchFeedback(null), 4500);
+      return;
+    }
+
     if (existingRec) {
       setShowEditDayModal(existingRec);
       return;
@@ -1923,7 +1955,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           (r) => r.userId === usr.id && r.date && r.date.startsWith(monthKey)
         );
         const closing = pontoClosings.find((c) => c.userId === usr.id && c.monthKey === monthKey);
-        const userAdmission = usr.dataAdmissao ? usr.dataAdmissao.trim() : '';
+        const userAdmission = getEffectiveStartDate(usr);
 
         // Monta o grid dos dias para este usuário
         const userGrid = [];
@@ -1939,7 +1971,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
 
           let defaultStatus: PontoStatus = 'normal';
           if (isBeforeAdmission) {
-            defaultStatus = 'nao_admitido';
+            defaultStatus = 'pre_admissao';
           } else if (isSun) {
             defaultStatus = 'domingo';
           } else if (isSat) {
@@ -1958,9 +1990,10 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             isWk,
             isSat,
             isSun,
+            isBeforeStartDate: isBeforeAdmission,
             holidayItem,
             record: existingRecord,
-            defaultStatus: isBeforeAdmission ? 'nao_admitido' : (existingRecord?.status || defaultStatus),
+            defaultStatus: isBeforeAdmission ? 'pre_admissao' : (existingRecord?.status || defaultStatus),
           });
         }
 
@@ -1993,19 +2026,21 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           contractSchedule: usrSchedule,
           manualAddition: closing?.manualAddition || 0,
           manualDiscount: closing?.manualDiscount || 0,
-          dataAdmissao: usr.dataAdmissao,
+          startDate: userAdmission || undefined,
+          dataAdmissao: userAdmission || undefined,
         });
 
         return {
           user: {
             ...usr,
+            startDate: userAdmission || undefined,
             dataAdmissao: userAdmission || undefined,
           },
           month: selectedMonth,
           year: selectedYear,
           monthDaysGrid: userGrid,
           financials: usrFinancials,
-          closingRecord: closing ? { ...closing, dataAdmissao: userAdmission || closing.dataAdmissao } : closing,
+          closingRecord: closing ? { ...closing, startDate: userAdmission || closing.startDate, dataAdmissao: userAdmission || closing.dataAdmissao } : closing,
           companyName: usr.company || 'GADAL - Gestão e Apoio',
           institutionName: 'Instituto Educacional Crescer',
           pixKey: usr.pixKey || usr.phone || 'Pendente',
@@ -2074,7 +2109,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           (r) => r.userId === usr.id && r.date && r.date.startsWith(monthKey)
         );
         const closing = pontoClosings.find((c) => c.userId === usr.id && c.monthKey === monthKey);
-        const userAdmission = usr.dataAdmissao ? usr.dataAdmissao.trim() : '';
+        const userAdmission = getEffectiveStartDate(usr);
 
         const usrSchedule = closing?.contractSchedule || usr.contractSchedule || '11:40 - 17:40';
         const usrHoursFmt = closing?.contractDailyHoursFormatted || usr.contractDailyHoursFormatted || '6h 00min';
@@ -2105,18 +2140,20 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           contractSchedule: usrSchedule,
           manualAddition: closing?.manualAddition || 0,
           manualDiscount: closing?.manualDiscount || 0,
-          dataAdmissao: usr.dataAdmissao,
+          startDate: userAdmission || undefined,
+          dataAdmissao: userAdmission || undefined,
         });
 
         return {
           user: {
             ...usr,
+            startDate: userAdmission || undefined,
             dataAdmissao: userAdmission || undefined,
           },
           month: selectedMonth,
           year: selectedYear,
           financials: usrFinancials,
-          closingRecord: closing ? { ...closing, dataAdmissao: userAdmission || closing.dataAdmissao } : closing,
+          closingRecord: closing ? { ...closing, startDate: userAdmission || closing.startDate, dataAdmissao: userAdmission || closing.dataAdmissao } : closing,
           companyName: usr.company || 'GADAL - Gestão e Apoio',
           institutionName: 'Instituto Educacional Crescer',
           pixKey: usr.pixKey || usr.phone || 'Pendente',
@@ -2208,8 +2245,21 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     try {
       const rows = monthDaysGrid.map((item) => {
         const rec = item.record;
+        if (item.isBeforeStartDate) {
+          return {
+            Dia: item.dateStr,
+            'Dia da Semana': item.dayOfWeekName || '',
+            Entrada: '',
+            'Saída Intervalo': '',
+            'Retorno Intervalo': '',
+            Saída: '',
+            'Horas Trabalhadas': '0h00min',
+            Status: 'Não Iniciado / Pré-Admissão',
+            Observações: effectiveStartDateBR ? `Anterior ao início (${effectiveStartDateBR})` : 'Anterior ao início',
+          };
+        }
         const isDiaDescanso = item.isWk || Boolean(item.holidayItem) || rec?.status === 'sabado' || rec?.status === 'domingo' || rec?.status === 'feriado' || rec?.status === 'recesso';
-        const dayCalc = rec ? calculateDayWorkedMinutes(rec, contractSchedule, 5, contractDailyMinutes, isDiaDescanso, holidays) : null;
+        const dayCalc = rec ? calculateDayWorkedMinutes(rec, contractSchedule, 5, contractDailyMinutes, isDiaDescanso, holidays, targetUser, effectiveStartDate) : null;
         const workedFmt = dayCalc ? formatMinutesToHoursAndMinutes(dayCalc.workedMinutes) : '0h00min';
 
         return {
@@ -2497,19 +2547,33 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             <button
               type="button"
               onClick={handleQuickPunch}
-              disabled={isRegisteringPunch}
-              className={`aspect-square w-20 h-20 sm:w-24 sm:h-24 rounded-2xl flex flex-col items-center justify-center p-2 text-center transition-all cursor-pointer relative group ${
-                isRegisteringPunch
+              disabled={isRegisteringPunch || isTodayBeforeStartDate}
+              className={`aspect-square w-20 h-20 sm:w-24 sm:h-24 rounded-2xl flex flex-col items-center justify-center p-2 text-center transition-all relative group ${
+                isTodayBeforeStartDate
+                  ? 'bg-slate-800 border-2 border-slate-700 text-slate-400 cursor-not-allowed opacity-75'
+                  : isRegisteringPunch
                   ? 'bg-emerald-950 border-2 border-emerald-500/70 text-emerald-300 cursor-not-allowed shadow-inner'
-                  : 'bg-gradient-to-br from-emerald-400 via-emerald-500 to-teal-500 hover:from-emerald-300 hover:to-teal-400 text-slate-950 border-2 border-emerald-200 shadow-xl shadow-emerald-500/40 ring-4 ring-emerald-400/30 active:scale-95 hover:shadow-2xl hover:scale-[1.03]'
+                  : 'cursor-pointer bg-gradient-to-br from-emerald-400 via-emerald-500 to-teal-500 hover:from-emerald-300 hover:to-teal-400 text-slate-950 border-2 border-emerald-200 shadow-xl shadow-emerald-500/40 ring-4 ring-emerald-400/30 active:scale-95 hover:shadow-2xl hover:scale-[1.03]'
               }`}
               title={
-                isRegisteringPunch
+                isTodayBeforeStartDate
+                  ? `Colaborador(a) inicia em ${effectiveStartDateBR} — ponto não exigido antes do início`
+                  : isRegisteringPunch
                   ? 'Registrando batida...'
                   : 'Registrar batida de ponto agora'
               }
             >
-              {isRegisteringPunch ? (
+              {isTodayBeforeStartDate ? (
+                <>
+                  <CalendarOff className="w-6 h-6 sm:w-7 sm:h-7 text-slate-400 mb-1" />
+                  <span className="text-[10px] font-black uppercase tracking-tight text-slate-300 leading-tight">
+                    Pré-Admissão
+                  </span>
+                  <span className="text-[9px] font-semibold text-slate-400 leading-tight mt-0.5">
+                    Início {effectiveStartDateBR}
+                  </span>
+                </>
+              ) : isRegisteringPunch ? (
                 <>
                   <Loader2 className="w-7 h-7 sm:w-8 sm:h-8 animate-spin text-emerald-300 mb-1" />
                   <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-wider text-emerald-300 leading-tight">
@@ -2661,6 +2725,12 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
               <span className="text-slate-400 block font-medium">Horário Contratual:</span>
               <strong className="text-slate-800 font-bold">{contractSchedule} ({contractDailyHoursFormatted}/dia)</strong>
             </div>
+            {effectiveStartDateBR && (
+              <div className="bg-indigo-50/70 px-3 py-1.5 rounded-lg border border-indigo-200">
+                <span className="text-indigo-700 block font-medium">Início / Admissão:</span>
+                <strong className="text-indigo-950 font-bold">{effectiveStartDateBR}</strong>
+              </div>
+            )}
             {regimeTrabalho === 'prestador_aula_efetiva' ? (
               <div className="bg-emerald-50/70 px-3 py-1.5 rounded-lg border border-emerald-200">
                 <span className="text-emerald-700 block font-medium">Hora-Aula (Efetiva):</span>
@@ -2859,6 +2929,96 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           </div>
         </div>
 
+        {/* Resumo Proporcional de Frequência do Mês (Exclusivamente a partir de startDate) */}
+        <div className="px-4 py-3 bg-white border-b border-slate-200 flex flex-col gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                  Dias Trabalhados
+                </span>
+                <span className="text-sm font-black text-slate-900">
+                  {financials.workedDaysCount} dia(s)
+                </span>
+              </div>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            </div>
+
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                  Dias Úteis Previstos
+                </span>
+                <span className="text-sm font-black text-slate-900">
+                  {financials.expectedWorkDaysCount} dia(s)
+                </span>
+              </div>
+              <CalendarDays className="w-4 h-4 text-indigo-600 shrink-0" />
+            </div>
+
+            <div className="p-2.5 bg-indigo-50/60 border border-indigo-200 rounded-xl flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">
+                  Horas Previstas
+                </span>
+                <span className="text-sm font-black font-mono text-indigo-950">
+                  {financials.expectedWorkedFormatted}
+                </span>
+              </div>
+              <Clock className="w-4 h-4 text-indigo-600 shrink-0" />
+            </div>
+
+            <div
+              className={`p-2.5 border rounded-xl flex items-center justify-between ${
+                financials.saldoMinutes < 0
+                  ? 'bg-rose-50/70 border-rose-200'
+                  : 'bg-emerald-50/70 border-emerald-200'
+              }`}
+            >
+              <div>
+                <span
+                  className={`text-[10px] font-bold uppercase tracking-wider block ${
+                    financials.saldoMinutes < 0 ? 'text-rose-700' : 'text-emerald-700'
+                  }`}
+                >
+                  Saldo do Mês
+                </span>
+                <span
+                  className={`text-sm font-black font-mono ${
+                    financials.saldoMinutes < 0 ? 'text-rose-900' : 'text-emerald-900'
+                  }`}
+                >
+                  {financials.saldoFormatted}
+                </span>
+              </div>
+              <Sparkles
+                className={`w-4 h-4 shrink-0 ${
+                  financials.saldoMinutes < 0 ? 'text-rose-500' : 'text-emerald-600'
+                }`}
+              />
+            </div>
+          </div>
+
+          {effectiveStartDateBR && !financials.isFullMonthBeforeStartDate && (
+            <div className="flex items-center gap-1.5 text-[11px] text-indigo-700 font-medium">
+              <Info className="w-3.5 h-3.5 shrink-0 text-indigo-500" />
+              <span>
+                Contabilização proporcional considerando exclusivamente dias a partir de{' '}
+                <strong>{effectiveStartDateBR}</strong>.
+              </span>
+            </div>
+          )}
+
+          {financials.isFullMonthBeforeStartDate && effectiveStartDateBR && (
+            <div className="p-3 bg-slate-100 border border-slate-300 rounded-xl flex items-center gap-2.5 text-xs text-slate-700 font-semibold">
+              <CalendarOff className="w-4 h-4 text-slate-500 shrink-0" />
+              <span>
+                Colaborador iniciou em <strong>{effectiveStartDateBR}</strong> — sem registros exigidos neste mês.
+              </span>
+            </div>
+          )}
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
@@ -2889,13 +3049,18 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 const isToday = toISODateString(new Date()) === item.dateStr;
                 const rec = item.record;
                 const status = rec?.status || item.defaultStatus;
+                const isBeforeStart =
+                  item.isBeforeStartDate ||
+                  status === 'pre_admissao' ||
+                  status === 'nao_admitido' ||
+                  Boolean(effectiveStartDate && item.dateStr < effectiveStartDate);
 
                 // Row background style
                 let rowBg = 'hover:bg-slate-50/70 transition';
-                if (isToday) rowBg = 'bg-indigo-50/50 hover:bg-indigo-50 font-medium';
+                if (isBeforeStart) rowBg = 'bg-slate-50/70 text-slate-400';
+                else if (isToday) rowBg = 'bg-indigo-50/50 hover:bg-indigo-50 font-medium';
                 else if (item.isSun) rowBg = 'bg-slate-50 text-slate-400';
                 else if (item.isSat) rowBg = 'bg-slate-50/70 text-slate-400';
-                else if (status === 'nao_admitido' || (targetUser?.dataAdmissao && item.dateStr < targetUser.dataAdmissao)) rowBg = 'bg-slate-50/60 text-slate-400';
                 else if (status === 'feriado' || status === 'recesso') rowBg = 'bg-emerald-50/40 text-emerald-900';
                 else if (status === 'falta_injustificada' || status === 'Falta Não Abonada (Descontar 1 Diária)' || status === 'falta_nao_abonada') rowBg = 'bg-rose-50/80 text-rose-950 border-l-4 border-l-rose-500';
 
@@ -2905,7 +3070,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                     <td className="py-2 px-3 text-center font-bold font-mono">
                       <span
                         className={`inline-block px-1.5 py-0.5 rounded ${
-                          isToday ? 'bg-indigo-600 text-white' : 'text-slate-700'
+                          isToday && !isBeforeStart ? 'bg-indigo-600 text-white' : 'text-slate-700'
                         }`}
                       >
                         {String(item.dayNumber).padStart(2, '0')}
@@ -2918,12 +3083,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                     </td>
 
                     {/* Time Punches & Worked Hours */}
-                    {status === 'nao_admitido' || (targetUser?.dataAdmissao && item.dateStr < targetUser.dataAdmissao) ? (
+                    {isBeforeStart ? (
                       <>
-                        <td colSpan={isUserContinuous ? 2 : 4} className="py-2 px-3 text-center text-slate-400 font-semibold italic bg-slate-50/70">
-                          NÃO ADMITIDO / FORA DO CONTRATO
+                        <td colSpan={isUserContinuous ? 2 : 4} className="py-2 px-3 text-center bg-slate-50/80">
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-500 border border-slate-200">
+                            — Anterior ao início{effectiveStartDateBR ? ` (${effectiveStartDateBR})` : ''}
+                          </span>
                         </td>
-                        <td className="py-2 px-3 text-center text-slate-400 font-mono font-medium">
+                        <td className="py-2 px-3 text-center text-slate-400 font-mono font-medium" title="0h00min previstos (Pré-Admissão)">
                           —
                         </td>
                       </>
@@ -3003,7 +3170,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                               return <span className="text-slate-400 font-normal">{item.isWk ? '—' : '0h00min'}</span>;
                             }
                             const isDiaDescanso = item.isWk || Boolean(item.holidayItem) || rec?.status === 'sabado' || rec?.status === 'domingo' || rec?.status === 'feriado' || rec?.status === 'recesso';
-                            const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, contractDailyMinutes, isDiaDescanso, holidays);
+                            const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, contractDailyMinutes, isDiaDescanso, holidays, targetUser, effectiveStartDate);
                             const shiftComplete = isDayShiftComplete(rec, isUserContinuous);
                             const showNegativeDebt = !isDiaDescanso && dayCalc.missingMinutes > 0 && (
                               shiftComplete || (!isToday && (rec?.entry1 || rec?.entry2 || rec?.exit1 || rec?.exit2))
@@ -3064,7 +3231,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                           isWeekend: item.isWk,
                           holidayName: item.holidayItem?.name,
                           isDiaDescanso,
-                          dataAdmissao: targetUser?.dataAdmissao,
+                          startDate: effectiveStartDate,
+                          dataAdmissao: effectiveStartDate,
                         });
 
                         let icon = null;
@@ -3112,9 +3280,19 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                     {isAdmin && !isMonthClosed && (
                       <td className="py-2 px-3 text-center">
                         <button
+                          type="button"
+                          disabled={isBeforeStart}
                           onClick={() => handleOpenEditModal(item, rec)}
-                          className="p-1 text-slate-400 hover:text-indigo-600 hover:bg-slate-100 rounded transition"
-                          title="Ajustar horários ou status deste dia"
+                          className={`p-1 rounded transition ${
+                            isBeforeStart
+                              ? 'text-slate-300 opacity-40 cursor-not-allowed'
+                              : 'text-slate-400 hover:text-indigo-600 hover:bg-slate-100 cursor-pointer'
+                          }`}
+                          title={
+                            isBeforeStart
+                              ? `Dia anterior ao início contratual (${effectiveStartDateBR}) — ajuste a Data de Início / Admissão se necessário`
+                              : 'Ajustar horários ou status deste dia'
+                          }
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
@@ -3528,14 +3706,28 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5 text-xs">
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl overflow-hidden min-w-0 flex flex-col justify-between">
+              <div className={`p-3 rounded-xl overflow-hidden min-w-0 flex flex-col justify-between border ${financials.isProportionalStartMonth ? 'bg-indigo-50/70 border-indigo-200' : 'bg-slate-50 border-slate-200'}`}>
                 <div>
-                  <span className="text-slate-500 font-medium block truncate text-[11px]">Salário Base (220h):</span>
-                  <span className="text-xs text-slate-400 block truncate text-[10px]">{formatCurrencyBR(financials.hourlyRate)}/hora</span>
+                  <span className="text-slate-600 font-semibold block truncate text-[11px]">
+                    {financials.isProportionalStartMonth ? 'Salário / Bolsa Base:' : `Salário / Bolsa Base (${financials.divisorHours}h):`}
+                  </span>
+                  <span className="text-slate-400 block truncate text-[10px]">{formatCurrencyBR(financials.hourlyRate)}/hora</span>
                 </div>
-                <span className="text-sm sm:text-base font-black text-slate-800 truncate mt-1">
-                  {formatCurrencyBR(financials.baseSalary)}
-                </span>
+                <div className="mt-1">
+                  <span className="text-sm sm:text-base font-black text-slate-800 block truncate">
+                    {formatCurrencyBR(financials.baseSalary)}
+                  </span>
+                  {financials.isProportionalStartMonth && effectiveStartDateBR && (
+                    <span className="text-[10px] font-semibold text-indigo-700 leading-tight block mt-0.5 break-words">
+                      Proporcional: {financials.eligibleCalendarDays}/{financials.totalDaysInMonth} dias (Início {effectiveStartDateBR}) • Base Integral {formatCurrencyBR(financials.fullBaseSalary)}
+                    </span>
+                  )}
+                  {financials.isFullMonthBeforeStartDate && effectiveStartDateBR && (
+                    <span className="text-[10px] font-semibold text-slate-500 leading-tight block mt-0.5 break-words">
+                      Anterior ao início ({effectiveStartDateBR}) • Base Integral {formatCurrencyBR(financials.fullBaseSalary)}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="p-3 bg-emerald-50 border border-emerald-300 rounded-xl overflow-hidden min-w-0 flex flex-col justify-between shadow-xs">
@@ -3929,7 +4121,31 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                   <span className="text-[10px] text-slate-500 uppercase font-semibold block">Ajuda de Custo:</span>
                   <strong className="text-xs text-emerald-700">{formatCurrencyBR(financials.ajudaDeCusto)} (100% líquida)</strong>
                 </div>
+                {effectiveStartDateBR && (
+                  <div>
+                    <span className="text-[10px] text-slate-500 uppercase font-semibold block">Início / Admissão:</span>
+                    <strong className="text-xs text-slate-900">{effectiveStartDateBR}</strong>
+                  </div>
+                )}
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase font-semibold block">Dias Trabalhados / Previstos:</span>
+                  <strong className="text-xs text-slate-900">
+                    {financials.workedDaysCount} / {financials.expectedWorkDaysCount} dia(s)
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase font-semibold block">Horas Previstas / Saldo do Mês:</span>
+                  <strong className={`text-xs font-mono ${financials.saldoMinutes < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                    {financials.expectedWorkedFormatted} (Saldo: {financials.saldoFormatted})
+                  </strong>
+                </div>
               </div>
+
+              {financials.isFullMonthBeforeStartDate && effectiveStartDateBR && (
+                <div className="p-3 bg-slate-100 border border-slate-300 rounded-xl text-xs text-slate-700 font-semibold">
+                  Colaborador iniciou em <strong>{effectiveStartDateBR}</strong> — sem registros exigidos neste mês.
+                </div>
+              )}
 
               {/* Discriminative Table */}
               <div className="border border-slate-300 rounded-xl overflow-hidden">
@@ -3974,8 +4190,30 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                       </>
                     ) : (
                       <tr>
-                        <td className="p-2.5 font-semibold">Salário / Bolsa Auxílio Integral ({financials.divisorHours}h)</td>
-                        <td className="p-2.5 text-center">{financials.divisorHours}h</td>
+                        <td className="p-2.5">
+                          <span className="font-semibold block">
+                            {financials.isProportionalStartMonth
+                              ? `Salário / Bolsa Auxílio Proporcional (${financials.divisorHours}h)`
+                              : `Salário / Bolsa Auxílio Integral (${financials.divisorHours}h)`}
+                          </span>
+                          {financials.isProportionalStartMonth && effectiveStartDateBR && (
+                            <span className="text-[10px] text-indigo-700 font-semibold block mt-0.5">
+                              Proporcional: {financials.eligibleCalendarDays}/{financials.totalDaysInMonth} dias (Início {effectiveStartDateBR}) • Base Integral {formatCurrencyBR(financials.fullBaseSalary)}
+                            </span>
+                          )}
+                          {financials.isFullMonthBeforeStartDate && effectiveStartDateBR && (
+                            <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
+                              Anterior ao início ({effectiveStartDateBR}) • Base Integral {formatCurrencyBR(financials.fullBaseSalary)}
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2.5 text-center">
+                          {financials.isProportionalStartMonth
+                            ? `${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias`
+                            : financials.isFullMonthBeforeStartDate
+                            ? `0/${financials.totalDaysInMonth} dias`
+                            : `${financials.divisorHours}h`}
+                        </td>
                         <td className="p-2.5 text-right font-bold text-slate-900">{formatCurrencyBR(financials.baseSalary)}</td>
                         <td className="p-2.5 text-right text-slate-400">—</td>
                       </tr>
@@ -4208,7 +4446,26 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                     {financials.unjustifiedAbsencesCount}
                   </strong>
                 </div>
+                {effectiveStartDateBR && (
+                  <div>
+                    <span className="text-slate-500">Início / Admissão:</span> <strong>{effectiveStartDateBR}</strong>
+                  </div>
+                )}
+                <div>
+                  <span className="text-slate-500">Dias Trab. / Previstos:</span>{' '}
+                  <strong>{financials.workedDaysCount} / {financials.expectedWorkDaysCount} dia(s)</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Horas Previstas / Saldo:</span>{' '}
+                  <strong className="font-mono">{financials.expectedWorkedFormatted} ({financials.saldoFormatted})</strong>
+                </div>
               </div>
+
+              {financials.isFullMonthBeforeStartDate && effectiveStartDateBR && (
+                <div className="p-2.5 bg-slate-100 border border-slate-300 rounded-lg text-[11px] text-slate-700 font-semibold">
+                  Colaborador iniciou em <strong>{effectiveStartDateBR}</strong> — sem registros exigidos neste mês.
+                </div>
+              )}
 
               {/* Full Timesheet Table */}
               <div className="border border-slate-300 rounded-lg overflow-hidden">
@@ -4240,14 +4497,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                       const status = rec?.status || item.defaultStatus;
                       const hasPunches = Boolean(rec?.entry1 || rec?.entry2 || rec?.exit1 || rec?.exit2);
                       const isDiaDescanso = item.isWk || Boolean(item.holidayItem) || status === 'sabado' || status === 'domingo' || status === 'feriado' || status === 'recesso';
-                      const isBeforeAdmission = Boolean(targetUser?.dataAdmissao && item.dateStr < targetUser.dataAdmissao) || status === 'nao_admitido';
+                      const isBeforeAdmission = item.isBeforeStartDate || Boolean(effectiveStartDate && item.dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido';
                       return (
                         <tr key={`print-row-${selectedUserId}-${item.dateStr}`} className={item.isWk || isBeforeAdmission ? 'bg-slate-50 text-slate-400' : ''}>
                           <td className="p-1 text-center font-bold font-mono">{item.dayNumber}</td>
                           <td className="p-1 text-center">{item.dayOfWeekShort}</td>
-                          {!hasPunches && isBeforeAdmission ? (
-                            <td colSpan={isUserContinuous ? 2 : 4} className="p-1 text-center font-bold text-slate-500 bg-slate-100/70 italic">
-                              NÃO ADMITIDO / FORA DO CONTRATO
+                          {isBeforeAdmission ? (
+                            <td colSpan={isUserContinuous ? 2 : 4} className="p-1 text-center font-medium text-slate-500 bg-slate-100/70">
+                              — Anterior ao início{effectiveStartDateBR ? ` (${effectiveStartDateBR})` : ''}
                             </td>
                           ) : !hasPunches && item.isWk ? (
                             <td colSpan={isUserContinuous ? 2 : 4} className="p-1 text-center italic font-semibold">
@@ -4284,6 +4541,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                                 isWeekend: item.isWk,
                                 holidayName: item.holidayItem?.name,
                                 isDiaDescanso,
+                                startDate: effectiveStartDate,
+                                dataAdmissao: effectiveStartDate,
                               });
                               return res.label;
                             })()}
@@ -4562,8 +4821,17 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             {/* Financial Summary Box */}
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
               <div>
-                <span className="text-slate-500 block text-[10px]">Salário Base ({financials.divisorHours}h):</span>
+                <span className="text-slate-500 block text-[10px]">
+                  {financials.isProportionalStartMonth
+                    ? `Salário / Bolsa Base (${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias):`
+                    : `Salário Base (${financials.divisorHours}h):`}
+                </span>
                 <strong className="text-slate-900">{formatCurrencyBR(financials.baseSalary)}</strong>
+                {financials.isProportionalStartMonth && effectiveStartDateBR && (
+                  <span className="text-[9px] text-indigo-700 font-semibold block leading-tight mt-0.5">
+                    Proporcional: {financials.eligibleCalendarDays}/{financials.totalDaysInMonth} dias (Início {effectiveStartDateBR}) • Base Integral {formatCurrencyBR(financials.fullBaseSalary)}
+                  </span>
+                )}
               </div>
               <div>
                 <span className="text-emerald-700 block text-[10px]">(+) Ajuda de Custo:</span>
@@ -4680,42 +4948,31 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-slate-300 font-semibold block mb-1">Data de Admissão</label>
+                  <label className="text-slate-300 font-semibold block mb-1">Empresa Conveniada</label>
                   <input
-                    type="date"
-                    value={userEditDataAdmissao}
-                    onChange={(e) => setUserEditDataAdmissao(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-medium focus:border-indigo-500 focus:outline-none cursor-pointer"
+                    type="text"
+                    value={userEditCompany}
+                    onChange={(e) => setUserEditCompany(e.target.value)}
+                    placeholder="Ex: GADAL - Gestão e Apoio"
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-medium focus:border-indigo-500 focus:outline-none"
                   />
-                  <span className="text-[10px] text-slate-400 mt-0.5 block">Dias anteriores não geram faltas</span>
                 </div>
               </div>
 
-              <div>
-                <label className="text-slate-300 font-semibold block mb-1">Empresa Conveniada</label>
-                <input
-                  type="text"
-                  value={userEditCompany}
-                  onChange={(e) => setUserEditCompany(e.target.value)}
-                  placeholder="Ex: GADAL - Gestão e Apoio"
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-medium focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="text-slate-300 font-semibold block mb-1">Horário Contratual (Entrada - Saída)</label>
+                  <label className="text-slate-300 font-semibold block mb-1">Horário Contratual</label>
                   <input
                     type="text"
                     value={userEditContractSchedule}
                     onChange={(e) => handleUserEditScheduleChange(e.target.value)}
-                    placeholder="Ex: 11:40 - 17:40 ou 07:30 - 11:30 / 13:00 - 17:42"
+                    placeholder="Ex: 11:40 - 17:40"
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-mono focus:border-indigo-500 focus:outline-none"
                   />
-                  <span className="text-[10px] text-slate-400 mt-0.5 block">Ex: 11:40 - 17:40 ou 07:30 - 11:30 / 13:00 - 17:42</span>
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">Ex: 07:30 - 11:30 / 13:00 - 17:42</span>
                 </div>
                 <div>
-                  <label className="text-slate-300 font-semibold block mb-1">Carga Horária Diária (Modelo: 8h40min)</label>
+                  <label className="text-slate-300 font-semibold block mb-1">Carga Horária Diária</label>
                   <input
                     type="text"
                     value={userEditContractDailyHoursFormatted}
@@ -4724,7 +4981,17 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                     placeholder="Ex: 8h40min ou 6h00min"
                     className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-indigo-300 font-mono font-bold focus:border-indigo-500 focus:outline-none"
                   />
-                  <span className="text-[10px] text-indigo-400 mt-0.5 block">Modelo oficial: 8h40min, 6h00min</span>
+                  <span className="text-[10px] text-indigo-400 mt-0.5 block">Modelo: 8h40min, 6h00min</span>
+                </div>
+                <div>
+                  <label className="text-slate-300 font-semibold block mb-1">Data de Início / Admissão</label>
+                  <input
+                    type="date"
+                    value={userEditStartDate}
+                    onChange={(e) => setUserEditStartDate(e.target.value)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg p-2.5 text-white font-medium focus:border-indigo-500 focus:outline-none cursor-pointer"
+                  />
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">Dias anteriores não exigem ponto</span>
                 </div>
               </div>
 

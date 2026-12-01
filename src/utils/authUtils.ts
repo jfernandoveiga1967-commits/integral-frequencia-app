@@ -647,7 +647,18 @@ export function normalizeAndDeduplicateUsers(rawUsers: UserProfile[]): UserProfi
         pixKey: raw.pixKey || existing.pixKey || '',
         baseSalary: raw.baseSalary ?? existing.baseSalary,
         status: raw.status || existing.status || ('ATIVO' as UserStatus),
-        dataAdmissao: raw.dataAdmissao || existing.dataAdmissao || undefined,
+        startDate:
+          raw.startDate !== undefined
+            ? (raw.startDate.trim() || undefined)
+            : (raw.dataAdmissao !== undefined
+                ? (raw.dataAdmissao.trim() || undefined)
+                : ((existing.startDate || existing.dataAdmissao || '').trim() || undefined)),
+        dataAdmissao:
+          raw.startDate !== undefined
+            ? (raw.startDate.trim() || undefined)
+            : (raw.dataAdmissao !== undefined
+                ? (raw.dataAdmissao.trim() || undefined)
+                : ((existing.startDate || existing.dataAdmissao || '').trim() || undefined)),
         assignedActivities: Array.isArray(raw.assignedActivities)
           ? raw.assignedActivities
           : (existing.assignedActivities || []),

@@ -161,6 +161,7 @@ import {
   subscribeUserNotifications,
   markUserNotificationAsRead,
 } from './services/notificationService';
+import { recordQuadroSnapshot } from './services/quadroHistoryService';
 import {
   deduplicateSemanarioPlans,
   upsertSemanarioPlans,
@@ -2245,12 +2246,40 @@ export default function App() {
     });
   }, []);
 
+  // Quadro de Atribuições estritamente alinhado às turmas ativas de Alunos e Turmas
+  const effectiveQuadroAtribuicoes = useMemo(() => {
+    return reconcileAtribuicoesWithTurmas(quadroAtribuicoes, turmas);
+  }, [quadroAtribuicoes, turmas]);
+
+  const effectiveQuadroAtribuicoesRef = useRef<TurmaAtribuicao[]>(effectiveQuadroAtribuicoes);
+  effectiveQuadroAtribuicoesRef.current = effectiveQuadroAtribuicoes;
+
+  const turmasRef = useRef<string[]>(turmas);
+  turmasRef.current = turmas;
+
+  const getQuadroSnapshotActorLabel = useCallback(() => {
+    const actor = currentUserRef.current;
+    if (!actor) return 'Coordenação';
+    if (actor.name && actor.email) return `${actor.name} (${actor.email})`;
+    return actor.name || actor.email || 'Coordenação';
+  }, []);
+
   const handleSaveTurmaAtribuicao = useCallback((item: TurmaAtribuicao) => {
     const safeId = generateTurmaAtribuicaoId(item.turma);
     const normalizedItem: TurmaAtribuicao = {
       ...item,
       id: safeId,
     };
+    const baseSnapshotList = effectiveQuadroAtribuicoesRef.current;
+    const existingIdx = baseSnapshotList.findIndex(
+      (a) => a.turma === normalizedItem.turma || a.id === safeId
+    );
+    const snapshotNext =
+      existingIdx >= 0
+        ? baseSnapshotList.map((entry, idx) => (idx === existingIdx ? normalizedItem : entry))
+        : [...baseSnapshotList, normalizedItem];
+    const reconciledSnapshotNext = reconcileAtribuicoesWithTurmas(snapshotNext, turmasRef.current);
+
     setQuadroAtribuicoes((prev) => {
       const idx = prev.findIndex((a) => a.turma === normalizedItem.turma || a.id === safeId);
       let next: TurmaAtribuicao[];
@@ -2265,19 +2294,21 @@ export default function App() {
       return next;
     });
     saveTurmaAtribuicaoToFirestore(normalizedItem).catch((err) => console.warn('Falha na gravação remota:', err));
-  }, []);
+    recordQuadroSnapshot(reconciledSnapshotNext, getQuadroSnapshotActorLabel()).catch((err) =>
+      console.warn('Falha ao gravar snapshot histórico do Quadro:', err)
+    );
+  }, [getQuadroSnapshotActorLabel]);
 
   const handleBatchSaveQuadroAtribuicoes = useCallback((items: TurmaAtribuicao[]) => {
     setQuadroAtribuicoes(items);
     saveLocalQuadroAtribuicoes(items);
     broadcastSyncEvent('SYNC_QUADRO_ATRIBUICOES', items);
     batchSaveQuadroAtribuicoesToFirestore(items).catch((err) => console.warn('Falha na gravação remota:', err));
-  }, []);
-
-  // Quadro de Atribuições estritamente alinhado às turmas ativas de Alunos e Turmas
-  const effectiveQuadroAtribuicoes = useMemo(() => {
-    return reconcileAtribuicoesWithTurmas(quadroAtribuicoes, turmas);
-  }, [quadroAtribuicoes, turmas]);
+    const reconciledSnapshotNext = reconcileAtribuicoesWithTurmas(items, turmasRef.current);
+    recordQuadroSnapshot(reconciledSnapshotNext, getQuadroSnapshotActorLabel()).catch((err) =>
+      console.warn('Falha ao gravar snapshot histórico em lote do Quadro:', err)
+    );
+  }, [getQuadroSnapshotActorLabel]);
 
   // Configuração global de avisos de saída antecipada
   const [departureAlertSettings, setDepartureAlertSettings] = useState<DepartureAlertSettings>(() => {

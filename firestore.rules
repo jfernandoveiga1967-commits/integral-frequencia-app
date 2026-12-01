@@ -77,6 +77,10 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    match /quadroAtribuicoesHistory/{snapshotId} {
+      allow read, write: if true;
+    }
+
     match /manual_normas/{normaId} {
       allow read, write: if true;
     }

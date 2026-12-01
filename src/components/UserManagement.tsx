@@ -220,6 +220,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
   const [formBirthDate, setFormBirthDate] = useState('1990-01-01');
   const [formRole, setFormRole] = useState<UserRole>('professor');
   const [formStatus, setFormStatus] = useState<UserStatus>('ATIVO');
+  const [formStartDate, setFormStartDate] = useState('');
   const [formDataDesligamento, setFormDataDesligamento] = useState('');
   const [formMotivoDesligamento, setFormMotivoDesligamento] = useState('');
   const [formPin, setFormPin] = useState('1234');
@@ -730,6 +731,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     setFormCargoLabel(user.cargoLabel || '');
 
     setFormStatus(getUserStatus(user));
+    setFormStartDate((user.startDate || user.dataAdmissao || '').trim());
     setFormDataDesligamento(user.dataDesligamento || '');
     setFormMotivoDesligamento(user.motivoDesligamento || '');
     setFormPin(user.pin || '1234');
@@ -839,6 +841,7 @@ export const UserManagement: React.FC<UserManagementProps> = ({
     setFormCargoLabel('Monitor(a)');
     setFormRole('professor');
     setFormStatus('ATIVO');
+    setFormStartDate('');
     setFormDataDesligamento('');
     setFormMotivoDesligamento('');
     setFormPin('1234');
@@ -1046,6 +1049,8 @@ export const UserManagement: React.FC<UserManagementProps> = ({
       }
     }
 
+    const effectiveStartDate = formStartDate.trim() || undefined;
+
     const updatedUser: UserProfile = {
       id: targetId,
       name: isMasterAdmin ? (cleanName || 'Fernando Veiga') : cleanName,
@@ -1053,6 +1058,8 @@ export const UserManagement: React.FC<UserManagementProps> = ({
       phone: formPhone.trim() || undefined,
       role: effectiveRole,
       status: effectiveStatus,
+      startDate: effectiveStartDate,
+      dataAdmissao: effectiveStartDate,
       dataDesligamento: effectiveDataDesligamento,
       motivoDesligamento: effectiveMotivoDesligamento,
       cargoLabel: formCargoLabel || (editingUser?.cargoLabel) || roleLabels[effectiveRole],
@@ -3543,9 +3550,9 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                   </div>
                 </div>
 
-                {/* Grid Horário Contratual e Carga Horária */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
+                {/* Grid Horário Contratual, Carga Horária e Data de Início / Admissão */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-5">
                     <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1 text-[11px] flex items-center gap-1">
                       <Clock className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                       <span>Horário Contratual (Preenchimento Livre):</span>
@@ -3554,15 +3561,15 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                       type="text"
                       value={formContractSchedule}
                       onChange={(e) => handleScheduleInputChange(e.target.value)}
-                      placeholder="Ex: 07:00 - 12:00 / 13:00 - 16:48 (livre preenchimento pelo gestor)"
+                      placeholder="Ex: 07:00 - 12:00 / 13:00 - 16:48"
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-slate-900 font-semibold text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <span className="text-[10px] text-slate-500 mt-1 block">
-                      Preenchimento flexível pelo gestor. Detecta automaticamente 1 ou 2 turnos com intervalo de almoço.
+                      Detecta automaticamente 1 ou 2 turnos com intervalo.
                     </span>
                   </div>
 
-                  <div>
+                  <div className="sm:col-span-3">
                     <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1 text-[11px] flex items-center justify-between">
                       <span>Carga Diária:</span>
                       <span className="text-[10px] font-mono text-indigo-600 font-extrabold">
@@ -3573,11 +3580,27 @@ export const UserManagement: React.FC<UserManagementProps> = ({
                       type="text"
                       value={formContractDailyHoursFormatted}
                       onChange={(e) => handleDailyHoursChange(e.target.value)}
-                      placeholder="Ex: 8h 48min ou 6h 00min"
+                      placeholder="Ex: 8h 48min"
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-slate-900 font-bold text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <span className="text-[10px] text-slate-500 mt-1 block">
                       Formato Xh YYmin ou horas
+                    </span>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1 text-[11px] flex items-center gap-1">
+                      <Calendar className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      <span>Data de Início / Admissão:</span>
+                    </label>
+                    <input
+                      type="date"
+                      value={formStartDate}
+                      onChange={(e) => setFormStartDate(e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-slate-900 font-semibold text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                    />
+                    <span className="text-[10px] text-slate-500 mt-1 block">
+                      Ponto apurado somente a partir desta data.
                     </span>
                   </div>
                 </div>

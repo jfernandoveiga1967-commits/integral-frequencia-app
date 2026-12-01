@@ -1739,6 +1739,17 @@ export interface GenerateLivroPontoPDFOptions {
     manualDiscount: number;
     manualDiscountNote?: string;
     netTotal: number;
+    isFullMonthBeforeStartDate?: boolean;
+    effectiveStartDate?: string;
+    expectedWorkDaysCount?: number;
+    expectedWorkedMinutes?: number;
+    expectedWorkedFormatted?: string;
+    saldoMinutes?: number;
+    saldoFormatted?: string;
+    fullBaseSalary?: number;
+    isProportionalStartMonth?: boolean;
+    eligibleCalendarDays?: number;
+    totalDaysInMonth?: number;
   };
   closingRecord?: PontoMonthClosing | null;
   companyName?: string;
@@ -1802,7 +1813,9 @@ export function drawSingleTimecardPage(
   doc.setFontSize(7.6);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(71, 85, 105);
-  const admissaoStr = user?.dataAdmissao ? `Admissão: ${formatDateBR(user.dataAdmissao)}   |   ` : '';
+  const effectiveStartDate = (user?.startDate || user?.dataAdmissao || '').trim();
+  const effectiveStartDateBR = effectiveStartDate ? formatDateBR(effectiveStartDate) : '';
+  const admissaoStr = effectiveStartDateBR ? `Início: ${effectiveStartDateBR}   |   ` : '';
   doc.text(
     `Empresa: ${companyName}   |   ${admissaoStr}Jornada: ${contractSchedule} (${contractDailyHoursFormatted})   |   PIX: ${pixKey}   |   Status: ${
       closingRecord?.isClosed ? 'FECHADO / PAGO' : 'ABERTO'
@@ -1813,9 +1826,45 @@ export function drawSingleTimecardPage(
 
   startY += 13.2;
 
+  if (financials.isFullMonthBeforeStartDate && effectiveStartDateBR) {
+    doc.setFillColor(241, 245, 249);
+    doc.setDrawColor(203, 213, 225);
+    doc.roundedRect(8, startY - 1.0, 194, 6.0, 1, 1, 'FD');
+    doc.setFontSize(7.4);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(71, 85, 105);
+    doc.text(
+      `Colaborador iniciou em ${effectiveStartDateBR} — sem registros exigidos neste mês.`,
+      105,
+      startY + 2.8,
+      { align: 'center' }
+    );
+    startY += 6.5;
+  } else if (financials.isProportionalStartMonth && effectiveStartDateBR && financials.eligibleCalendarDays && financials.totalDaysInMonth) {
+    doc.setFillColor(238, 242, 255);
+    doc.setDrawColor(199, 210, 254);
+    doc.roundedRect(8, startY - 1.0, 194, 5.5, 1, 1, 'FD');
+    doc.setFontSize(7.2);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(67, 56, 202);
+    doc.text(
+      `Proporcional: ${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias (Início ${effectiveStartDateBR}) • Base Integral ${formatCurrencyBR(financials.fullBaseSalary ?? financials.baseSalary)}`,
+      105,
+      startY + 2.6,
+      { align: 'center' }
+    );
+    startY += 6.0;
+  }
+
   // 3. Financial & Performance Summary Metrics (Height: 10.2mm, 6 cards fitting 194mm width)
   const metrics = [
-    { label: 'Bolsa Base', value: formatCurrencyBR(financials.baseSalary), color: [15, 23, 42] as [number, number, number] },
+    {
+      label: financials.isProportionalStartMonth && financials.eligibleCalendarDays && financials.totalDaysInMonth
+        ? `Bolsa Base (${financials.eligibleCalendarDays}/${financials.totalDaysInMonth}d)`
+        : 'Bolsa Base',
+      value: formatCurrencyBR(financials.baseSalary),
+      color: [15, 23, 42] as [number, number, number],
+    },
     {
       label: 'Feriados/Recessos',
       value: `${financials.paidHolidaysCount + financials.paidRecessDaysCount} dias`,
@@ -1859,8 +1908,8 @@ export function drawSingleTimecardPage(
     const holidayName = item.holidayItem?.name || item.holidayRecessName || '';
     const hasPunches = Boolean(rec?.entry1 || rec?.entry2 || rec?.exit1 || rec?.exit2);
     const isDiaDescanso = item.isWk || Boolean(item.holidayItem) || status === 'sabado' || status === 'domingo' || status === 'feriado' || status === 'recesso';
-    const isBeforeAdmission = Boolean(user?.dataAdmissao && item.dateStr < user.dataAdmissao) || status === 'nao_admitido';
-    const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, undefined, isDiaDescanso);
+    const isBeforeAdmission = Boolean(effectiveStartDate && item.dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido';
+    const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, undefined, isDiaDescanso, undefined, user, effectiveStartDate);
 
     const statusResult = getDayPontoStatus({
       record: rec,
@@ -1870,7 +1919,8 @@ export function drawSingleTimecardPage(
       isWeekend: item.isWk,
       holidayName,
       isDiaDescanso,
-      dataAdmissao: user?.dataAdmissao,
+      startDate: effectiveStartDate,
+      dataAdmissao: effectiveStartDate,
     });
     const statusText = statusResult.label;
 
@@ -1892,8 +1942,9 @@ export function drawSingleTimecardPage(
     const dayStr = String(item.dayNumber).padStart(2, '0');
     const dayLabel = item.dayOfWeekLabel || item.dayOfWeekName || item.dayOfWeekShort || '';
     const dayName = dayLabel.split('-')[0];
+    const preStartBadge = effectiveStartDateBR ? `— Anterior ao início (${effectiveStartDateBR})` : '— Anterior ao início';
 
-    if (isBeforeAdmission && !hasPunches) {
+    if (isBeforeAdmission) {
       if (isContinuous) {
         return [
           dayStr,
@@ -1901,7 +1952,7 @@ export function drawSingleTimecardPage(
           '—',
           '—',
           '—',
-          'NÃO ADMITIDO / FORA DO CONTRATO',
+          preStartBadge,
           rec?.note || '-',
         ];
       }
@@ -1913,7 +1964,7 @@ export function drawSingleTimecardPage(
         '—',
         '—',
         '—',
-        'NÃO ADMITIDO / FORA DO CONTRATO',
+        preStartBadge,
         rec?.note || '-',
       ];
     }
@@ -2010,7 +2061,7 @@ export function drawSingleTimecardPage(
         const rawRow = monthDaysGrid[data.row.index];
         if (rawRow) {
           const status = rawRow.record?.status || rawRow.defaultStatus;
-          const isBeforeAdmissao = (user?.dataAdmissao && rawRow.dateStr < user.dataAdmissao) || status === 'nao_admitido';
+          const isBeforeAdmissao = (effectiveStartDate && rawRow.dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido';
 
           if (isBeforeAdmissao) {
             data.cell.styles.fillColor = [241, 245, 249]; // light slate neutro
@@ -2221,20 +2272,24 @@ export function drawSingleReceiptPage(
     startY + 11
   );
 
+  const effectiveReceiptStartDate = (user?.startDate || user?.dataAdmissao || '').trim();
+  const receiptStartStr = effectiveReceiptStartDate ? `Início: ${formatDateBR(effectiveReceiptStartDate)}   |   ` : '';
+  const freqStr = `Dias Trab.: ${financials.workedDaysCount}/${financials.expectedWorkDaysCount}   |   Previstas: ${financials.expectedWorkedFormatted}   |   Saldo: ${financials.saldoFormatted}`;
+
   if (isProfessor) {
     const horaAulaVal = financials.valorHoraAula || 0;
     const durAula = financials.duracaoAulaMinutos || 50;
     const aulasTotal = financials.totalAulas || 0;
     doc.text(
-      `Regime: Professor Horista   |   Hora-Aula: ${formatCurrencyBR(horaAulaVal)} (${durAula}min)   |   Aulas no Mês: ${aulasTotal}   |   Chave PIX: ${pixKey}`,
+      `${receiptStartStr}Regime: Professor Horista   |   Hora-Aula: ${formatCurrencyBR(horaAulaVal)} (${durAula}min)   |   Aulas no Mês: ${aulasTotal}   |   PIX: ${pixKey}`,
       18,
-      startY + 16.5
+      startY + 15.8
     );
   } else {
     doc.text(
-      `Jornada: ${contractSchedule} (${contractDailyHoursFormatted}/dia)   |   Divisor: ${financials.divisorHours || 220}h (${formatCurrencyBR(financials.hourlyRate || (financials.baseSalary / 220))}/h)   |   Chave PIX: ${pixKey}`,
+      `${receiptStartStr}Jornada: ${contractSchedule} (${contractDailyHoursFormatted}/dia)   |   ${freqStr}   |   PIX: ${pixKey}`,
       18,
-      startY + 16.5
+      startY + 15.8
     );
   }
 
@@ -2270,8 +2325,16 @@ export function drawSingleReceiptPage(
       ]
     : [
         [
-          `Bolsa Auxílio Contratual (Divisor Mensal ${financials.divisorHours || 220}h)`,
-          `${financials.divisorHours || 220}h`,
+          financials.isProportionalStartMonth && effectiveReceiptStartDate
+            ? `Bolsa Auxílio Contratual Proporcional (Divisor Mensal ${financials.divisorHours || 220}h)\nProporcional: ${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias (Início ${formatDateBR(effectiveReceiptStartDate)}) • Base Integral ${formatCurrencyBR(financials.fullBaseSalary ?? financials.baseSalary)}`
+            : financials.isFullMonthBeforeStartDate && effectiveReceiptStartDate
+            ? `Bolsa Auxílio Contratual (Divisor Mensal ${financials.divisorHours || 220}h)\nAnterior ao início (${formatDateBR(effectiveReceiptStartDate)}) • Base Integral ${formatCurrencyBR(financials.fullBaseSalary ?? financials.baseSalary)}`
+            : `Bolsa Auxílio Contratual (Divisor Mensal ${financials.divisorHours || 220}h)`,
+          financials.isProportionalStartMonth && financials.eligibleCalendarDays && financials.totalDaysInMonth
+            ? `${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias`
+            : financials.isFullMonthBeforeStartDate && financials.totalDaysInMonth
+            ? `0/${financials.totalDaysInMonth} dias`
+            : `${financials.divisorHours || 220}h`,
           formatCurrencyBR(financials.baseSalary),
           '-',
         ],
@@ -4235,7 +4298,8 @@ export function generateReceitasCulinariaPDF(
  */
 export function generateQuadroAtribuicoesPDF(
   atribuicoes: TurmaAtribuicao[],
-  saveImmediately: boolean = true
+  saveImmediately: boolean = true,
+  historicalDateBR?: string
 ): PDFGenerationResult {
   const doc = new jsPDF({
     orientation: 'landscape',
@@ -4250,10 +4314,12 @@ export function generateQuadroAtribuicoesPDF(
   drawCompactOfficialHeader(
     doc,
     'QUADRO GERAL DE ATRIBUIÇÕES',
-    'Distribuição de Turmas, Monitoras, Monitoras Assistentes e ADIs',
+    historicalDateBR
+      ? `Consulta Histórica • Atribuições vigentes em ${historicalDateBR}`
+      : 'Distribuição de Turmas, Monitoras, Monitoras Assistentes e ADIs',
     [
       `Total de Turmas: ${atribuicoes.length}`,
-      'Ano Letivo: 2026',
+      historicalDateBR ? `Vigência Consultada: ${historicalDateBR}` : 'Ano Letivo: 2026',
       'Turnos: Conforme Atribuição (10:20 / 11:30 / 11:40 às 17:20-17:40)',
     ],
     'landscape'
@@ -4353,8 +4419,12 @@ export function generateQuadroAtribuicoesPDF(
   });
 
   const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
-  const filename = `Quadro_Geral_Atribuicoes_Integral_${dateStr}.pdf`;
+  const dateStr = historicalDateBR
+    ? historicalDateBR.split('/').reverse().join('-')
+    : now.toISOString().split('T')[0];
+  const filename = historicalDateBR
+    ? `Quadro_Geral_Atribuicoes_Historico_${dateStr}.pdf`
+    : `Quadro_Geral_Atribuicoes_Integral_${dateStr}.pdf`;
   const blob = doc.output('blob');
   const blobUrl = URL.createObjectURL(blob);
   const dataUri = doc.output('datauristring');
@@ -5475,11 +5545,11 @@ export function generateUsersReportPDF(
   };
 
   const getDataCadastro = (user: User) => {
-    if (user.dataAdmissao) {
-      const clean = user.dataAdmissao.trim();
-      if (clean.includes('/')) return clean;
-      if (clean.includes('-')) {
-        const parts = clean.split('T')[0].split('-');
+    const rawStart = (user.startDate || user.dataAdmissao || '').trim();
+    if (rawStart) {
+      if (rawStart.includes('/')) return rawStart;
+      if (rawStart.includes('-')) {
+        const parts = rawStart.split('T')[0].split('-');
         if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
       }
     }
