@@ -277,7 +277,9 @@ export default function App() {
   const [pendingFeedbacksCount, setPendingFeedbacksCount] = useState<number>(0);
 
   // Alerta administrativo exclusivo para coordenação/admin sobre status/créditos da IA Sofia
-  const [sofiaAdminAlert, setSofiaAdminAlert] = useState<SofiaAdminAiAlert | null>(() => getStoredSofiaAdminAlert());
+  const [sofiaAdminAlert, setSofiaAdminAlert] = useState<SofiaAdminAiAlert | null>(() =>
+    currentUser && isAdmin(currentUser) ? getStoredSofiaAdminAlert() : null
+  );
 
   useEffect(() => {
     if (!currentUser || !isAdmin(currentUser)) {
@@ -2590,6 +2592,7 @@ export default function App() {
   };
 
   const handleDismissSofiaAdminAlert = () => {
+    if (!currentUser || !isAdmin(currentUser)) return;
     clearStoredSofiaAdminAlert();
     setSofiaAdminAlert(null);
     void resolvePersistentSofiaAdminAlert();

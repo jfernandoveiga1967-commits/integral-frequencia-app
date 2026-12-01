@@ -22,7 +22,7 @@ export type SofiaAssistantProps = SofiaAgentProps & {
 };
 
 export const SofiaAssistant: React.FC<SofiaAssistantProps> = (props) => {
-  const effectiveUser = props.currentUser || getStoredUser();
+  const effectiveUser = props.currentUser !== undefined ? props.currentUser : getStoredUser();
   if (!effectiveUser || !isAdmin(effectiveUser)) {
     return null;
   }

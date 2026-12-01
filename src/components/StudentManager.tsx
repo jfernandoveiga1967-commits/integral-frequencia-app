@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Student, ActivityType, TurmaType, AttendanceRecord, WeekInfo, UserProfile, ActivityItem, DayOfWeek, StudentStatus, ContractType, PlanoContratualType, PLANOS_CONTRATUAIS_TABELA, PLANOS_CONTRATUAIS_2026, PLANOS_CONTRATUAIS_2027, getTabelaPlanosPorAno, ScheduleBlock, SemanarioPlan, DaySwapRecord } from '../types';
 import { TURMAS_LIST, ACTIVITIES_LIST, OFFICIAL_ROLL_CALL_MODALITIES } from '../data/initialData';
 import { ActivityBadge } from './ActivityBadge';
-import { generateStudentPDFReport, generateTurmaPDFReport, generateFichaMatriculaPDF, generateTermoSaidaAvulsaPDF } from '../utils/pdfGenerator';
+import { generateStudentPDFReport, generateTurmaPDFReport, generateFichaMatriculaPDF, generateTermoSaidaAvulsaPDF, generateConsolidatedStudentsPDFReport, ConsolidatedStudentExportRow } from '../utils/pdfGenerator';
 import { PdfViewerModal } from './PdfViewerModal';
 import { RosterReportModal } from './RosterReportModal';
 import { SaidaAvulsaModal } from './SaidaAvulsaModal';
@@ -1513,6 +1513,158 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     currentUser,
     allowedTurmas,
   ]);
+
+  const appliedFilterLabel = React.useMemo(() => {
+    const parts: string[] = [];
+    if (statusFilter === 'ativos') parts.push('Situação: Apenas Ativos');
+    else if (statusFilter === 'inativos') parts.push('Situação: Inativos / Cancelados');
+    else parts.push('Situação: Todos');
+
+    if (selectedTurma === 'TODAS') parts.push('Turma: Todas');
+    else parts.push(`Turma: ${selectedTurma}`);
+
+    if (selectedAnoLetivo === 2027 && originFilter !== 'todos') {
+      const originMap: Record<string, string> = {
+        rematriculados: 'Origem: Rematriculados',
+        novos: 'Origem: Novos Alunos',
+        novos_mini: 'Origem: Novos Mini Maternal',
+        novos_outros: 'Origem: Novos Maternal ao 6º Ano',
+      };
+      parts.push(originMap[originFilter] || `Origem: ${originFilter}`);
+    }
+
+    if (selectedActivity !== 'TODAS') {
+      parts.push(`Atividade: ${selectedActivity}`);
+    }
+
+    if (searchTerm.trim()) {
+      parts.push(`Busca: "${searchTerm.trim()}"`);
+    }
+
+    return parts.join(' • ');
+  }, [statusFilter, selectedTurma, selectedAnoLetivo, originFilter, selectedActivity, searchTerm]);
+
+  const buildConsolidatedExportRows = React.useCallback((): ConsolidatedStudentExportRow[] => {
+    return filteredStudents.map((student, idx) => {
+      const stStatus = getEffectiveStudentStatus(student);
+      const situacaoLabel: 'Ativo' | 'Inativo' | 'Cancelado' =
+        stStatus === 'cancelado' ? 'Cancelado' : stStatus === 'inativo' ? 'Inativo' : 'Ativo';
+      const dataInativacaoCancelamento =
+        stStatus !== 'ativo' && student.inactivationDate
+          ? formatDateBR(student.inactivationDate)
+          : '—';
+
+      const diasLabel = formatDiasFrequencia(student.diasFrequencia || student.diasContratados);
+      const planoLabel = student.planoContratual
+        ? student.planoContratual
+        : student.tipoContrato === 'avulso'
+        ? `Avulso${
+            student.dataInicioContrato || student.dataTerminoContrato
+              ? ` (${student.dataInicioContrato ? formatDateBR(student.dataInicioContrato) : '...'} a ${
+                  student.dataTerminoContrato ? formatDateBR(student.dataTerminoContrato) : '...'
+                })`
+              : ''
+          }`
+        : 'Regular';
+
+      const motivo =
+        stStatus !== 'ativo'
+          ? (student.inactivationReason || '').trim() || '—'
+          : '—';
+
+      return {
+        numero: idx + 1,
+        nome: student.name || '',
+        turma: student.turma || '-',
+        situacao: situacaoLabel,
+        dataInativacaoCancelamento,
+        diasPlanoContratado: `${diasLabel} • ${planoLabel}`,
+        motivo,
+      };
+    });
+  }, [filteredStudents, getEffectiveStudentStatus]);
+
+  const handleExportFilteredStudentsPDF = () => {
+    const rows = buildConsolidatedExportRows();
+    const result = generateConsolidatedStudentsPDFReport({
+      rows,
+      schoolYear: selectedAnoLetivo,
+      appliedFilterLabel,
+      totalCount: rows.length,
+      totalYearCount: studentsForSelectedYear.length,
+      saveImmediately: false,
+    });
+    setPdfPreviewState({
+      isOpen: true,
+      doc: result.doc,
+      dataUrl: result.dataUrl || result.dataUri,
+      blobUrl: result.blobUrl,
+      filename: result.filename,
+      title: `Relação Consolidada de Alunos — Exercício ${selectedAnoLetivo} (${rows.length} registros)`,
+      onDownload: result.download,
+    });
+  };
+
+  const handleExportFilteredStudentsExcel = () => {
+    const rows = buildConsolidatedExportRows();
+    const headerRows: any[][] = [
+      ['INSTITUTO EDUCACIONAL CRESCER • PROGRAMA INTEGRAL'],
+      [`RELAÇÃO CONSOLIDADA DE ALUNOS — EXERCÍCIO ${selectedAnoLetivo}`],
+      [
+        'Exercício:',
+        String(selectedAnoLetivo),
+        'Filtro Aplicado:',
+        appliedFilterLabel,
+        'Total de Registros:',
+        `${rows.length} (de ${studentsForSelectedYear.length} alunos)`,
+      ],
+      ['Emitido em:', new Date().toLocaleString('pt-BR')],
+      [],
+      [
+        'Nº',
+        'Nome do Aluno',
+        'Turma',
+        'Situação',
+        'Data da Inativação/Cancelamento',
+        'Dias/Plano Contratado',
+        'Motivo',
+      ],
+    ];
+
+    const dataRows = rows.map((r) => [
+      r.numero,
+      r.nome,
+      r.turma,
+      r.situacao,
+      r.dataInativacaoCancelamento,
+      r.diasPlanoContratado,
+      r.motivo,
+    ]);
+
+    const ws = XLSX.utils.aoa_to_sheet([...headerRows, ...dataRows]);
+    ws['!cols'] = [
+      { wch: 8 },
+      { wch: 38 },
+      { wch: 20 },
+      { wch: 14 },
+      { wch: 28 },
+      { wch: 44 },
+      { wch: 36 },
+    ];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Relacao_Alunos');
+
+    const safeFilterSlug = appliedFilterLabel
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 40);
+    const dateSlug = toISODateString(new Date());
+    const filename = `Relacao_Alunos_${selectedAnoLetivo}_${safeFilterSlug || 'Filtrada'}_${dateSlug}.xlsx`;
+    XLSX.writeFile(wb, filename);
+  };
 
   const handleQuickReactivate = async (student: Student) => {
     try {
@@ -5073,16 +5225,36 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       )}
 
       <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
-        <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+        <div className="px-5 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center space-x-2">
             <Users className="w-5 h-5 text-indigo-400" />
             <h3 className="font-bold text-sm md:text-base">
               Relação de Alunos Cadastrados
             </h3>
           </div>
-          <span className="text-xs font-semibold bg-indigo-950 text-indigo-300 border border-indigo-800 px-3 py-1 rounded-full">
-            {filteredStudents.length} de {studentsForSelectedYear.length} alunos (Exercício {selectedAnoLetivo})
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold bg-indigo-950 text-indigo-300 border border-indigo-800 px-3 py-1 rounded-full">
+              {filteredStudents.length} de {studentsForSelectedYear.length} alunos (Exercício {selectedAnoLetivo})
+            </span>
+            <button
+              type="button"
+              onClick={handleExportFilteredStudentsPDF}
+              disabled={filteredStudents.length === 0}
+              className="px-2.5 py-1 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/40 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs"
+              title="Exportar a lista filtrada atual em PDF consolidado"
+            >
+              📄 Exportar Lista PDF
+            </button>
+            <button
+              type="button"
+              onClick={handleExportFilteredStudentsExcel}
+              disabled={filteredStudents.length === 0}
+              className="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs"
+              title="Exportar a lista filtrada atual em planilha Excel (.xlsx)"
+            >
+              📊 Exportar Excel
+            </button>
+          </div>
         </div>
 
         {filteredStudents.length === 0 ? (

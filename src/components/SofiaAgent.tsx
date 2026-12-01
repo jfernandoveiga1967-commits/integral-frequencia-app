@@ -50,7 +50,11 @@ import {
 } from '../services/sofiaService';
 import { subscribeSofiaAuditLogs } from '../services/sofiaSecurityService';
 import { SofiaToolExecutionContext } from '../services/sofiaTools';
-import { formatHourPTBR, SOFIA_DEFAULT_MODEL } from '../utils/sofiaPromptBuilder';
+import {
+  formatHourPTBR,
+  SOFIA_DEFAULT_MODEL,
+  SOFIA_ADMIN_ONLY_MESSAGE,
+} from '../utils/sofiaPromptBuilder';
 import { TextToSpeechManager } from '../services/voiceAiService';
 import { clearSofiaClientMemoryAndStorage, getSofiaAuthHeaders } from '../services/authSessionService';
 
@@ -143,7 +147,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   sofiaAdminAlert = null,
   onDismissSofiaAdminAlert,
 }) => {
-  const effectiveUser = currentUser || getStoredUser();
+  const effectiveUser = currentUser !== undefined ? currentUser : getStoredUser();
 
   const [isOpen, setIsOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -163,20 +167,38 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
     fallbackUsed: false,
     lastError: null,
   });
+  const isDeprecatedModelAlert = (alert?: SofiaAdminAiAlert | null): boolean => {
+    if (!alert) return false;
+    const combined = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
+    return combined.includes('gemini-2.0-flash');
+  };
+
+  const sanitizeDisplayModel = (model?: string | null): string => {
+    const value = String(model || '').trim();
+    if (!value || value.toLowerCase().includes('gemini-2.0-flash')) {
+      return SOFIA_DEFAULT_MODEL;
+    }
+    return value;
+  };
+
   const [modalAdminAlert, setModalAdminAlert] = useState<SofiaAdminAiAlert | null>(
-    sofiaAdminAlert?.active ? sofiaAdminAlert : null
+    sofiaAdminAlert?.active && !isDeprecatedModelAlert(sofiaAdminAlert) ? sofiaAdminAlert : null
   );
 
   const userIsAdmin = isAdmin(effectiveUser);
 
   useEffect(() => {
-    setModalAdminAlert(sofiaAdminAlert?.active ? sofiaAdminAlert : null);
+    setModalAdminAlert(
+      sofiaAdminAlert?.active && !isDeprecatedModelAlert(sofiaAdminAlert) ? sofiaAdminAlert : null
+    );
   }, [sofiaAdminAlert]);
 
   useEffect(() => {
     const handleAlertEvent = (evt: Event) => {
       const detail = (evt as CustomEvent<SofiaAdminAiAlert | null>).detail;
-      setModalAdminAlert(detail && detail.active ? detail : null);
+      setModalAdminAlert(
+        detail && detail.active && !isDeprecatedModelAlert(detail) ? detail : null
+      );
     };
     window.addEventListener(SOFIA_ADMIN_ALERT_EVENT, handleAlertEvent);
     return () => {
@@ -223,12 +245,18 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data) return;
+        const activeAlert =
+          data.alert?.active && !isDeprecatedModelAlert(data.alert) ? data.alert : null;
         setRuntimeStatus({
-          model: data.model || SOFIA_DEFAULT_MODEL,
+          model: sanitizeDisplayModel(data.model),
           fallbackUsed: Boolean(data.fallbackUsed),
-          lastError: data.lastError || (data.alert?.active ? { code: data.alert.code, message: data.alert.lastError || data.alert.message, model: data.alert.model } : null),
+          lastError: activeAlert
+            ? { code: activeAlert.code, message: activeAlert.lastError || activeAlert.message, model: sanitizeDisplayModel(activeAlert.model) }
+            : data.lastError && !String(data.lastError.model || '').toLowerCase().includes('gemini-2.0-flash')
+            ? data.lastError
+            : null,
         });
-        setModalAdminAlert(data.alert?.active ? data.alert : null);
+        setModalAdminAlert(activeAlert);
       })
       .catch(() => {});
     return () => {
@@ -237,6 +265,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   }, [effectiveUser?.id, userIsAdmin, isOpen, showAuditLogPanel]);
 
   const handleDismissModalAlert = () => {
+    if (!effectiveUser || !userIsAdmin) return;
     setModalAdminAlert(null);
     setRuntimeStatus((prev) => ({ ...prev, lastError: null }));
     if (onDismissSofiaAdminAlert) {
@@ -397,8 +426,22 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
     return () => clearInterval(intervalTimer);
   }, [students, records, isMuted, userIsAdmin, effectiveUser?.id]);
 
-  // Envio de Mensagem
+  // Envio de Mensagem (bloqueio imediato caso usuário não seja administrador)
   const handleSendMessage = async (customPrompt?: string) => {
+    if (!effectiveUser || !userIsAdmin) {
+      setIsOpen(false);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `denied_${Date.now()}`,
+          sender: 'sofia',
+          text: SOFIA_ADMIN_ONLY_MESSAGE,
+          timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
+      return;
+    }
+
     const textToSend = (customPrompt || inputText).trim();
     if (!textToSend || isProcessing) return;
 
@@ -477,6 +520,11 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
 
   // Reconhecimento de Voz
   const toggleListening = () => {
+    if (!effectiveUser || !userIsAdmin) {
+      setIsOpen(false);
+      setIsListening(false);
+      return;
+    }
     if (messages.length === 0) {
       setMessages([
         {
@@ -533,6 +581,10 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   };
 
   const handleOpenSofia = () => {
+    if (!effectiveUser || !userIsAdmin) {
+      setIsOpen(false);
+      return;
+    }
     if (messages.length === 0) {
       setMessages([
         {
@@ -546,7 +598,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
     setIsOpen(true);
   };
 
-  // Exclusivo para Administrador: nenhum vestígio para demais perfis
+  // Exclusivo para Administrador: oculta completamente botão flutuante e modal para demais perfis
   if (!effectiveUser || !userIsAdmin) return null;
 
   const quickSuggestions = [
@@ -693,7 +745,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                       Status IA • Código {modalAdminAlert.code}
                     </span>
                     <span className="font-mono text-amber-800/80">
-                      {modalAdminAlert.model || runtimeStatus.model}
+                      {sanitizeDisplayModel(modalAdminAlert.model || runtimeStatus.model)}
                     </span>
                   </div>
                   <p className="text-[11px] font-bold text-amber-950 leading-snug mt-0.5">
@@ -742,7 +794,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                   </p>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-500 font-mono">
                     <span>
-                      Modelo em uso: <strong className="text-slate-700">{runtimeStatus.model}</strong>
+                      Modelo em uso: <strong className="text-slate-700">{sanitizeDisplayModel(runtimeStatus.model)}</strong>
                       {runtimeStatus.fallbackUsed ? ' (fallback)' : ''}
                     </span>
                     {runtimeStatus.lastError && (

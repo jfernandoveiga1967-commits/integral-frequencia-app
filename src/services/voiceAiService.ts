@@ -11,6 +11,7 @@ import { NORMAS_DATA } from '../data/normasData';
 import { DEFAULT_SEPTEMBER_2026_MENU } from '../data/defaultCardapioData';
 import { formatDateBR, getDayOfWeekFromDate, toISODateString } from '../utils/dateUtils';
 import { isAdmin, getStoredUser, ADMIN_EMAIL } from '../utils/authUtils';
+import { SOFIA_ADMIN_ONLY_MESSAGE } from '../utils/sofiaPromptBuilder';
 import { getSofiaAuthHeaders } from './authSessionService';
 
 export type VoiceAgentState = 'Aguardando' | 'Ouvindo...' | 'Processando...' | 'Falando...';
@@ -538,13 +539,13 @@ export async function processVoiceAgentQuery(
   const normInput = normalizeVoiceText(rawPrompt);
 
   // Verificação de segurança: Sofia é exclusiva para Administrador
-  const effectiveUser = context.currentUser || getStoredUser();
-  const isAuthorizedAdmin = isAdmin(effectiveUser);
+  const effectiveUser = context.currentUser !== undefined ? context.currentUser : getStoredUser();
+  const isAuthorizedAdmin = Boolean(effectiveUser && isAdmin(effectiveUser));
 
   if (!isAuthorizedAdmin) {
     return {
-      spokenText: 'Acesso negado. A assistente de voz Sofia é permitida apenas para o perfil Administrador.',
-      displayText: 'Acesso restrito ao perfil Administrador.',
+      spokenText: SOFIA_ADMIN_ONLY_MESSAGE,
+      displayText: SOFIA_ADMIN_ONLY_MESSAGE,
     };
   }
 
@@ -596,9 +597,11 @@ export async function processVoiceAgentQuery(
     clearTimeout(timeoutId);
 
     if (res.status === 403) {
+      const errData = await res.json().catch(() => null);
+      const deniedMsg = errData?.error || SOFIA_ADMIN_ONLY_MESSAGE;
       return {
-        spokenText: 'Acesso negado. A assistente de voz Sofia é permitida apenas para o perfil Administrador.',
-        displayText: 'Acesso restrito ao perfil Administrador.',
+        spokenText: deniedMsg,
+        displayText: deniedMsg,
       };
     }
 

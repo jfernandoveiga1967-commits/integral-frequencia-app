@@ -63,7 +63,7 @@ export const VoiceWidget: React.FC<VoiceWidgetProps> = ({
   onSelectTurma,
   onSelectDate,
 }) => {
-  const effectiveUser = currentUser || getStoredUser();
+  const effectiveUser = currentUser !== undefined ? currentUser : getStoredUser();
   const isUserAdmin = isAdmin(effectiveUser);
 
   const [isOpen, setIsOpen] = useState(false);

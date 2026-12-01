@@ -25,6 +25,7 @@ import {
   UserProfile,
 } from '../types';
 import { isAdmin } from '../utils/authUtils';
+import { SOFIA_ADMIN_ONLY_MESSAGE } from '../utils/sofiaPromptBuilder';
 
 export const SOFIA_ADMIN_ALERT_STORAGE_KEY = 'crescer_sofia_admin_ai_alert_v1';
 export const SOFIA_ADMIN_ALERT_EVENT = 'crescer-sofia-admin-alert-updated';
@@ -88,7 +89,7 @@ export function checkSofiaToolPermission(params: {
       profile,
       rule: 'deny',
       motivo: 'sem_permissao',
-      reason: 'Acesso negado.',
+      reason: SOFIA_ADMIN_ONLY_MESSAGE,
     };
   }
 
@@ -279,12 +280,22 @@ export function subscribeSofiaAuditLogs(
 // ALERTA PERSISTENTE DE IA (402 / 429 / 404) + NOTIFICAÇÃO NO SINO DO APP
 // ===========================================================================
 
+function isStaleDeprecatedModelAlert(alert?: Partial<SofiaAdminAiAlert> | null): boolean {
+  if (!alert) return false;
+  const combined = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
+  return combined.includes('gemini-2.0-flash');
+}
+
 export function getStoredSofiaAdminAlert(): SofiaAdminAiAlert | null {
   try {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(SOFIA_ADMIN_ALERT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
+    if (isStaleDeprecatedModelAlert(parsed)) {
+      localStorage.removeItem(SOFIA_ADMIN_ALERT_STORAGE_KEY);
+      return null;
+    }
     return parsed?.active ? (parsed as SofiaAdminAiAlert) : null;
   } catch {
     return null;
@@ -457,6 +468,11 @@ export function subscribeSofiaPersistentAdminAlert(
       (snap) => {
         if (!snap.exists()) return;
         const data = snap.data() as SofiaAdminAiAlert;
+        if (isStaleDeprecatedModelAlert(data)) {
+          resolvePersistentSofiaAdminAlert().catch(() => {});
+          onData(null);
+          return;
+        }
         if (data?.active) {
           saveSofiaAdminAlert(data);
           onData(data);

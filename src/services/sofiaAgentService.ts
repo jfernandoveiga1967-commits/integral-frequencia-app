@@ -26,6 +26,7 @@ import {
   buildSofiaSystemPrompt,
   SOFIA_DEFAULT_TEMPERATURE,
   SOFIA_DEFAULT_MODEL,
+  SOFIA_ADMIN_ONLY_MESSAGE,
 } from '../utils/sofiaPromptBuilder';
 
 export interface SofiaAgentContext {
@@ -387,16 +388,16 @@ export async function querySofiaAgent(
   const normPrompt = normalizeText(rawPrompt);
   const appContext = buildCurrentAppContext(context);
 
-  // 1. Verificação de usuário autenticado (permissões específicas são tratadas por função)
-  const effectiveUser = context.currentUser || getStoredUser();
-  if (!effectiveUser) {
+  // 1. Verificação estrita de Administrador (Sofia exclusiva para administradores)
+  const effectiveUser = context.currentUser !== undefined ? context.currentUser : getStoredUser();
+  if (!effectiveUser || !isAdmin(effectiveUser)) {
     return {
-      spokenText: 'Preciso que você entre no aplicativo primeiro para acessar os dados da escola.',
-      displayText: 'Entre com seu login do Colégio Crescer para falar com a Sofia.',
+      spokenText: SOFIA_ADMIN_ONLY_MESSAGE,
+      displayText: SOFIA_ADMIN_ONLY_MESSAGE,
       action: {
         type: 'info',
-        title: 'Acesso necessário',
-        details: 'Faça login para continuar',
+        title: 'Acesso restrito',
+        details: SOFIA_ADMIN_ONLY_MESSAGE,
       },
     };
   }
@@ -434,6 +435,20 @@ export async function querySofiaAgent(
     });
 
     clearTimeout(timeoutId);
+
+    if (res.status === 401 || res.status === 403) {
+      const errData = await res.json().catch(() => null);
+      const deniedMsg = errData?.error || SOFIA_ADMIN_ONLY_MESSAGE;
+      return {
+        spokenText: deniedMsg,
+        displayText: deniedMsg,
+        action: {
+          type: 'info',
+          title: 'Acesso restrito',
+          details: deniedMsg,
+        },
+      };
+    }
 
     if (res.ok) {
       const data = await res.json();

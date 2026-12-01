@@ -8081,6 +8081,207 @@ export function generateSofiaFrequenciaPDFReport({
   };
 }
 
+// ---------------------------------------------------------------------------
+// 45. RELAÇÃO CONSOLIDADA DE ALUNOS FILTRADOS (ABA ALUNOS E TURMAS - LANDSCAPE)
+// ---------------------------------------------------------------------------
+
+export interface ConsolidatedStudentExportRow {
+  numero: number;
+  nome: string;
+  turma: string;
+  situacao: 'Ativo' | 'Inativo' | 'Cancelado';
+  dataInativacaoCancelamento: string;
+  diasPlanoContratado: string;
+  motivo: string;
+}
+
+export interface GenerateConsolidatedStudentsPDFOptions {
+  rows: ConsolidatedStudentExportRow[];
+  schoolYear: number | string;
+  appliedFilterLabel: string;
+  totalCount: number;
+  totalYearCount?: number;
+  saveImmediately?: boolean;
+}
+
+export function generateConsolidatedStudentsPDFReport({
+  rows,
+  schoolYear,
+  appliedFilterLabel,
+  totalCount,
+  totalYearCount,
+  saveImmediately = false,
+}: GenerateConsolidatedStudentsPDFOptions): PDFGenerationResult {
+  const JsPDFCtor: any = (jsPDF as any)?.jsPDF || (jsPDF as any)?.default || jsPDF;
+  const doc = new JsPDFCtor({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const totalAtivos = rows.filter((r) => r.situacao === 'Ativo').length;
+  const totalInativos = rows.filter((r) => r.situacao === 'Inativo').length;
+  const totalCancelados = rows.filter((r) => r.situacao === 'Cancelado').length;
+
+  drawOfficialHeader(
+    doc,
+    `RELAÇÃO CONSOLIDADA DE ALUNOS — EXERCÍCIO ${schoolYear}`,
+    'Programa Integral • Controle de Matrículas, Situação e Planos Contratados',
+    [
+      `Exercício: ${schoolYear}`,
+      `Filtro Aplicado: ${appliedFilterLabel}`,
+      `Total de Registros: ${totalCount}${totalYearCount !== undefined ? ` de ${totalYearCount}` : ''}`,
+    ],
+    'landscape'
+  );
+
+  // Faixa de resumo informativo abaixo do cabeçalho oficial
+  let startY = 36;
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.roundedRect(14, startY, 269, 13, 1.5, 1.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(15, 23, 42);
+  const filterDisplay = `Exercício: ${schoolYear}   |   Filtro Aplicado: ${appliedFilterLabel}   |   Total de Registros: ${totalCount}`;
+  doc.text(filterDisplay, 18, startY + 5.2, { maxWidth: 261 });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(71, 85, 105);
+  doc.text(
+    `Resumo por Situação:   Ativos: ${totalAtivos}   •   Inativos: ${totalInativos}   •   Cancelados: ${totalCancelados}   •   Emitido em ${getCurrentDateTimeString()}`,
+    18,
+    startY + 10.2
+  );
+
+  startY += 16;
+
+  const tableBody =
+    rows.length > 0
+      ? rows.map((r) => [
+          String(r.numero),
+          r.nome,
+          r.turma,
+          r.situacao,
+          r.dataInativacaoCancelamento,
+          r.diasPlanoContratado,
+          r.motivo,
+        ])
+      : [['-', 'Nenhum aluno encontrado para os filtros aplicados.', '-', '-', '-', '-', '-']];
+
+  const runAutoTable: any = (autoTable as any)?.default || autoTable;
+  runAutoTable(doc, {
+    startY,
+    head: [
+      [
+        'Nº',
+        'Nome do Aluno',
+        'Turma',
+        'Situação',
+        'Data da Inativação/Cancelamento',
+        'Dias/Plano Contratado',
+        'Motivo',
+      ],
+    ],
+    body: tableBody,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 7.8,
+      halign: 'center',
+      valign: 'middle',
+      cellPadding: 2.2,
+    },
+    bodyStyles: {
+      fontSize: 7.4,
+      textColor: [51, 65, 85],
+      valign: 'middle',
+      cellPadding: 2.0,
+    },
+    alternateRowStyles: {
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 58, halign: 'left', fontStyle: 'bold' },
+      2: { cellWidth: 28, halign: 'center' },
+      3: { cellWidth: 22, halign: 'center', fontStyle: 'bold' },
+      4: { cellWidth: 32, halign: 'center' },
+      5: { cellWidth: 64, halign: 'left' },
+      6: { cellWidth: 54, halign: 'left' },
+    },
+    didParseCell: (data: any) => {
+      if (data.section === 'body' && rows.length > 0) {
+        const rowItem = rows[data.row.index];
+        if (rowItem) {
+          if (rowItem.situacao === 'Cancelado') {
+            data.cell.styles.fillColor = [254, 242, 242];
+          } else if (rowItem.situacao === 'Inativo') {
+            data.cell.styles.fillColor = [241, 245, 249];
+          }
+          if (data.column.index === 3) {
+            if (rowItem.situacao === 'Ativo') {
+              data.cell.styles.textColor = [22, 163, 74];
+            } else if (rowItem.situacao === 'Inativo') {
+              data.cell.styles.textColor = [71, 85, 105];
+            } else if (rowItem.situacao === 'Cancelado') {
+              data.cell.styles.textColor = [220, 38, 38];
+            }
+          }
+        }
+      }
+    },
+    margin: { top: 18, left: 14, right: 14, bottom: 18 },
+  });
+
+  applyPageNumbersAndFooters(doc, 'landscape');
+
+  const safeFilterSlug = appliedFilterLabel
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 40);
+  const dateSlug = new Date().toISOString().slice(0, 10);
+  const filename = `Relacao_Alunos_${schoolYear}_${safeFilterSlug || 'Filtrada'}_${dateSlug}.pdf`;
+
+  const dataUri = doc.output('datauristring');
+  const dataUrl = dataUri;
+  let blob: any = null;
+  try {
+    blob = doc.output('blob');
+  } catch {
+    blob = null;
+  }
+  let blobUrl = '';
+  if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    try {
+      blobUrl = URL.createObjectURL(blob);
+    } catch {
+      blobUrl = '';
+    }
+  }
+  const download = () => {
+    if (typeof document !== 'undefined') {
+      doc.save(filename);
+    }
+  };
+
+  if (saveImmediately && typeof document !== 'undefined') {
+    try {
+      doc.save(filename);
+    } catch (e) {
+      console.warn('Não foi possível disparar download automático do PDF:', e);
+    }
+  }
+
+  return { doc, blob, blobUrl, dataUri, dataUrl, filename, download };
+}
+
 
 
 

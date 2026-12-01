@@ -37,6 +37,7 @@ import {
   getDayOfWeekFullPTBR,
   SOFIA_CORE_TRAINING_PROMPT,
   SOFIA_DEFAULT_MODEL,
+  SOFIA_ADMIN_ONLY_MESSAGE,
 } from '../utils/sofiaPromptBuilder';
 import {
   executeSofiaTool,
@@ -416,7 +417,9 @@ async function postSofiaChatWithRetry(
       }
 
       if (res.status === 401 || res.status === 403) {
-        const authErr = new Error('Acesso restrito ao administrador.');
+        const authErr = new Error(
+          res.status === 403 ? (parsed?.error || SOFIA_ADMIN_ONLY_MESSAGE) : 'Sessão administrativa expirada.'
+        );
         (authErr as any).status = res.status;
         throw authErr;
       }
@@ -540,8 +543,9 @@ export async function sendSofiaMessage(params: {
 
   if (!context.currentUser || !isAdmin(context.currentUser)) {
     return {
-      text: 'Recurso exclusivo para administradores.',
-      error: 'sem_permissao',
+      text: SOFIA_ADMIN_ONLY_MESSAGE,
+      error: SOFIA_ADMIN_ONLY_MESSAGE,
+      errorCode: 403,
     };
   }
 
@@ -703,13 +707,15 @@ export async function sendSofiaMessage(params: {
     console.error('[Sofia Service] Erro ao processar conversa com a Sofia:', err);
     if (err?.status === 401 || err?.status === 403) {
       return {
-        text: 'Sua sessão administrativa precisa ser confirmada novamente. Saia e entre de novo com seu e-mail e senha para usar a Sofia.',
+        text: err?.status === 403
+          ? (err?.message || SOFIA_ADMIN_ONLY_MESSAGE)
+          : 'Sua sessão administrativa precisa ser confirmada novamente. Saia e entre de novo com seu e-mail e senha para usar a Sofia.',
         model: err?.model || lastModelUsed,
         toolCall: firstToolCall,
         toolResult: executedToolResults[executedToolResults.length - 1],
         toolResults: executedToolResults,
         toolTurns: pendingToolTurns,
-        error: 'sessao_nao_autorizada',
+        error: err?.status === 403 ? SOFIA_ADMIN_ONLY_MESSAGE : 'sessao_nao_autorizada',
         errorCode: err?.status,
       };
     }

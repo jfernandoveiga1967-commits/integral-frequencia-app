@@ -54,6 +54,7 @@ import {
   SOFIA_DEFAULT_MODEL,
   SOFIA_FALLBACK_MODEL,
   SOFIA_DEFAULT_TEMPERATURE,
+  SOFIA_ADMIN_ONLY_MESSAGE,
 } from './src/utils/sofiaPromptBuilder';
 import { SOFIA_FUNCTION_DECLARATIONS } from './src/services/sofiaToolDeclarations';
 import type { SofiaAdminAiAlert } from './src/types';
@@ -98,11 +99,21 @@ function getAIClient(): GoogleGenAI | null {
 
 const SOFIA_ADMIN_ALERT_FILE = path.join(process.cwd(), '.sofia-admin-alert.json');
 
+function isStaleDeprecatedGemini20Alert(alert: any): boolean {
+  if (!alert) return false;
+  const text = `${alert.model || ''} ${alert.message || ''} ${alert.lastError || ''}`.toLowerCase();
+  return text.includes('gemini-2.0-flash');
+}
+
 function readSofiaAdminAlertFromDisk(): SofiaAdminAiAlert | null {
   try {
     if (!fs.existsSync(SOFIA_ADMIN_ALERT_FILE)) return null;
     const raw = fs.readFileSync(SOFIA_ADMIN_ALERT_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
+    if (isStaleDeprecatedGemini20Alert(parsed)) {
+      fs.unlinkSync(SOFIA_ADMIN_ALERT_FILE);
+      return null;
+    }
     return parsed?.active ? (parsed as SofiaAdminAiAlert) : null;
   } catch {
     return null;
@@ -440,7 +451,13 @@ function requireAdminSession(
   }
 
   if (!session || session.isAdmin !== true) {
-    return res.status(403).end();
+    return res.status(403).json({
+      success: false,
+      code: 'SOFIA_ADMIN_ONLY',
+      error: SOFIA_ADMIN_ONLY_MESSAGE,
+      spokenText: SOFIA_ADMIN_ONLY_MESSAGE,
+      displayText: SOFIA_ADMIN_ONLY_MESSAGE,
+    });
   }
 
   (req as any).verifiedAdminSession = session;
@@ -515,9 +532,18 @@ app.use('/api/sofia', requireAdminSession);
 
 // Status administrativo da Sofia (cota/créditos/modelo/último erro para banner/painel admin)
 app.get('/api/sofia/admin-status', (req, res) => {
+  if (isStaleDeprecatedGemini20Alert(currentSofiaAdminAlert)) {
+    currentSofiaAdminAlert = null;
+    currentSofiaLastError = null;
+    writeSofiaAdminAlertToDisk(null);
+  }
+  const safeModel =
+    currentSofiaLastModelUsed && !String(currentSofiaLastModelUsed).includes('gemini-2.0-flash')
+      ? currentSofiaLastModelUsed
+      : SOFIA_DEFAULT_MODEL;
   res.json({
     success: true,
-    model: currentSofiaLastModelUsed || SOFIA_DEFAULT_MODEL,
+    model: safeModel,
     defaultModel: SOFIA_DEFAULT_MODEL,
     fallbackModel: SOFIA_FALLBACK_MODEL,
     fallbackUsed: currentSofiaLastFallbackUsed,
@@ -1527,7 +1553,14 @@ app.post('/api/sofia/chat', async (req, res) => {
       forceFinalAnswer = false,
     } = req.body;
 
-    const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload;
+    const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload | undefined;
+    if (!verifiedSession || verifiedSession.isAdmin !== true) {
+      return res.status(403).json({
+        success: false,
+        code: 'SOFIA_ADMIN_ONLY',
+        error: SOFIA_ADMIN_ONLY_MESSAGE,
+      });
+    }
     const verifiedAppState = appState
       ? {
           ...appState,
@@ -1715,6 +1748,17 @@ app.post('/api/sofia/chat', async (req, res) => {
 // API Route: Agente de Voz Sofia — Restrito exclusivamente à Administração
 app.post('/api/gemini/voice-agent', requireAdminSession, async (req, res) => {
   try {
+    const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload | undefined;
+    if (!verifiedSession || verifiedSession.isAdmin !== true) {
+      return res.status(403).json({
+        success: false,
+        code: 'SOFIA_ADMIN_ONLY',
+        error: SOFIA_ADMIN_ONLY_MESSAGE,
+        spokenText: SOFIA_ADMIN_ONLY_MESSAGE,
+        displayText: SOFIA_ADMIN_ONLY_MESSAGE,
+      });
+    }
+
     const { prompt, context } = req.body;
     if (!prompt || typeof prompt !== 'string') {
       return res.status(400).json({ error: 'Comando não fornecido.' });

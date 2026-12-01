@@ -231,11 +231,17 @@ Se não houver ação de tela/sistema, omita "action".`;
 export const SOFIA_DEFAULT_TEMPERATURE = 0.6;
 
 /**
- * Modelo oficial padrão do Gemini para o agente Sofia (nível gratuito).
+ * Modelo oficial padrão do Gemini para o agente Sofia.
  */
 export const SOFIA_DEFAULT_MODEL = 'gemini-2.5-flash';
 
 /**
- * Modelo de fallback automático em caso de indisponibilidade (404/503) ou limite (429) no principal.
+ * Modelo de fallback configurado para o agente Sofia (sem modelos descontinuados).
  */
-export const SOFIA_FALLBACK_MODEL = 'gemini-2.0-flash';
+export const SOFIA_FALLBACK_MODEL = 'gemini-2.5-flash';
+
+/**
+ * Mensagem padrão de bloqueio de acesso à assistente Sofia para perfis não-administradores.
+ */
+export const SOFIA_ADMIN_ONLY_MESSAGE =
+  'Acesso restrito: a assistente Sofia é habilitada exclusivamente para administradores.';
