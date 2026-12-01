@@ -308,6 +308,32 @@ export function isContinuousShift(
   user?: Partial<UserProfile> | null,
   contractSchedule?: string
 ): boolean {
+  const sched = (contractSchedule || user?.contractSchedule || '').trim();
+  const timeMatches = sched
+    ? Array.from(sched.matchAll(/\b([0-1]?[0-9]|2[0-3]):([0-5][0-9])\b/g))
+    : [];
+  const hasFourContractTimes = timeMatches.length >= 4;
+  let spanMinutes = 0;
+  if (timeMatches.length >= 2) {
+    const firstM = parseInt(timeMatches[0][1], 10) * 60 + parseInt(timeMatches[0][2], 10);
+    const lastIdx = hasFourContractTimes ? 3 : 1;
+    const lastM = parseInt(timeMatches[lastIdx][1], 10) * 60 + parseInt(timeMatches[lastIdx][2], 10);
+    if (lastM > firstM) spanMinutes = lastM - firstM;
+  }
+
+  // Contratos com 4 horários explícitos ou jornada total superior a 6h exigem 4 batidas com intervalo intrajornada
+  if (
+    hasFourContractTimes ||
+    spanMinutes > 360 ||
+    (sched &&
+      (sched.includes('/') ||
+        sched.includes(';') ||
+        sched.toLowerCase().includes('alm') ||
+        sched.toLowerCase().includes('intervalo')))
+  ) {
+    return false;
+  }
+
   // 1. Identificação prioritária dos perfis com 2 batidas simplificadas
   if (isSimplifiedTwoPunchUser(user)) {
     return true;
@@ -316,19 +342,6 @@ export function isContinuousShift(
   // 2. Se explicitamente configurado no perfil como 'continua_6h'
   if (user?.workShiftType === 'continua_6h') {
     return true;
-  }
-
-  // 3. Fallback inteligente apenas se o horário contratual for estritamente turno único de até 6h
-  // e o colaborador NÃO tiver a jornada padrão 8h ou personalizada
-  if (user?.workShiftType === 'padrao_8h' || user?.workShiftType === 'personalizada') {
-    return false;
-  }
-
-  const sched = (contractSchedule || user?.contractSchedule || '').trim();
-  if (sched) {
-    if (sched.includes('/') || sched.includes(';') || sched.toLowerCase().includes('alm') || sched.toLowerCase().includes('intervalo')) {
-      return false;
-    }
   }
 
   // Regra padrão da instituição para os demais colaboradores: 4 batidas diárias

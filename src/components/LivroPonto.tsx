@@ -302,41 +302,107 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
   const [status, setStatus] = useState<PontoStatus>(record.status || 'normal');
   const [note, setNote] = useState(record.note || '');
 
+  const normalizeHHMM = (val?: string): string => {
+    if (!val) return '';
+    const m = val.trim().match(/\b([0-1]?[0-9]|2[0-3]):([0-5][0-9])\b/);
+    return m ? `${m[1].padStart(2, '0')}:${m[2]}` : val.trim();
+  };
+
+  const contractTimes = useMemo(() => {
+    const timeRegex = /\b([0-1]?[0-9]|2[0-3]):([0-5][0-9])\b/g;
+    return Array.from((contractSchedule || '').matchAll(timeRegex)).map(
+      (m) => `${m[1].padStart(2, '0')}:${m[2]}`
+    );
+  }, [contractSchedule]);
+
+  const { start: parsedSchedStart, end: parsedSchedEnd } = parseContractSchedule(contractSchedule);
+  const schedStart =
+    (contractTimes.length >= 4 ? contractTimes[0] : '') ||
+    normalizeHHMM(targetUser?.horarioInicio) ||
+    normalizeHHMM(parsedSchedStart);
+  const schedEnd =
+    (contractTimes.length >= 4 ? contractTimes[3] : '') ||
+    normalizeHHMM(targetUser?.horarioFim) ||
+    normalizeHHMM(parsedSchedEnd);
+
+  const startMin = parseTimeToMinutes(schedStart);
+  const endMin = parseTimeToMinutes(schedEnd);
+  const totalWindowMinutes =
+    startMin !== null && endMin !== null && endMin > startMin ? endMin - startMin : 0;
+
+  const hasExplicitFourTimes = contractTimes.length >= 4;
+  const hasFourPunchValues = Boolean(
+    entry2.trim() || (exit1.trim() && exit2.trim() && exit1.trim() !== exit2.trim())
+  );
+  const effectiveModalContinuous =
+    isUserContinuous && !hasExplicitFourTimes && totalWindowMinutes <= 360 && !hasFourPunchValues;
+
   useEffect(() => {
+    const useTwoPunchInit =
+      isUserContinuous &&
+      !hasExplicitFourTimes &&
+      totalWindowMinutes <= 360 &&
+      !record.entry2 &&
+      !(record.exit1 && record.exit2 && record.exit1 !== record.exit2);
     setEntry1(record.entry1 || '');
-    setExit1(record.exit1 || (isUserContinuous ? record.exit2 || '' : ''));
+    setExit1(record.exit1 || (useTwoPunchInit ? record.exit2 || '' : ''));
     setEntry2(record.entry2 || '');
     setExit2(record.exit2 || '');
     setStatus(record.status || 'normal');
     setNote(record.note || '');
-  }, [record.id, record.date, isUserContinuous]);
-
-  const { start: parsedSchedStart, end: parsedSchedEnd } = parseContractSchedule(contractSchedule);
-  const schedStart = (targetUser?.horarioInicio || '').trim() || parsedSchedStart;
-  const schedEnd = (targetUser?.horarioFim || '').trim() || parsedSchedEnd;
+  }, [record.id, record.date, isUserContinuous, hasExplicitFourTimes, totalWindowMinutes]);
 
   const handleFillContractual = () => {
-    setEntry1(schedStart);
-    setExit1(isUserContinuous ? schedEnd : '');
-    setEntry2('');
-    setExit2(schedEnd);
+    if (contractTimes.length >= 4) {
+      // 1. Contrato com 4 horários explícitos: preenche rigorosamente os 4 campos
+      setEntry1(contractTimes[0]);
+      setExit1(contractTimes[1]);
+      setEntry2(contractTimes[2]);
+      setExit2(contractTimes[3]);
+    } else if (startMin !== null && endMin !== null && totalWindowMinutes > 360) {
+      // 2. Contrato apenas início/fim com janela > 6h: calcula intervalo intrajornada e preenche os 4 campos
+      const diffFromContract =
+        contractDailyMinutes > 0 && contractDailyMinutes < totalWindowMinutes
+          ? totalWindowMinutes - contractDailyMinutes
+          : 0;
+      const lunchDuration =
+        diffFromContract >= 30 && diffFromContract <= 120 ? diffFromContract : 60;
+      const midMin = startMin + Math.floor(totalWindowMinutes / 2);
+      const rawLunchStart = midMin - Math.floor(lunchDuration / 2);
+      const minLunchStart = startMin + 60;
+      const maxLunchStart = Math.max(minLunchStart, endMin - lunchDuration - 60);
+      const roundedLunchStart = Math.round(rawLunchStart / 30) * 30;
+      const lunchStartMin = Math.min(maxLunchStart, Math.max(minLunchStart, roundedLunchStart));
+      const lunchEndMin = lunchStartMin + lunchDuration;
+
+      setEntry1(schedStart);
+      setExit1(formatMinutesToTime(lunchStartMin));
+      setEntry2(formatMinutesToTime(lunchEndMin));
+      setExit2(schedEnd);
+    } else {
+      // 3. Turno único <= 6h sem intervalo
+      setEntry1(schedStart);
+      setExit1(effectiveModalContinuous ? schedEnd : '');
+      setEntry2('');
+      setExit2(schedEnd);
+    }
     setStatus('normal');
   };
 
   const handleMoveEntryToExit = () => {
     const timeToMove = entry1.trim() || schedEnd;
     setEntry1(schedStart);
-    setExit1(isUserContinuous ? timeToMove : '');
+    setExit1(effectiveModalContinuous ? timeToMove : '');
     setEntry2('');
     setExit2(timeToMove);
     setStatus('normal');
   };
 
   const handleSwapTimes = () => {
-    const curExit = (isUserContinuous ? exit1 : exit2) || schedEnd;
+    const curExit = (effectiveModalContinuous ? exit1 : exit2) || schedEnd;
     const curE1 = entry1 || schedStart;
     setEntry1(curExit);
-    if (isUserContinuous) {
+    if (effectiveModalContinuous) {
       setExit1(curE1);
       setExit2(curE1);
     } else {
@@ -354,18 +420,18 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
 
   // Preview local do registro modificado
   const localRecord: PontoRecord = useMemo(() => {
-    const finalExit1 = isUserContinuous ? exit1 : exit1;
-    const finalExit2 = isUserContinuous ? exit1 : exit2;
+    const finalExit1 = exit1;
+    const finalExit2 = effectiveModalContinuous ? exit1 : exit2;
     return {
       ...record,
       entry1: entry1.trim(),
       exit1: finalExit1.trim(),
-      entry2: isUserContinuous ? '' : entry2.trim(),
+      entry2: effectiveModalContinuous ? '' : entry2.trim(),
       exit2: finalExit2.trim(),
       status,
       note: note.trim(),
     };
-  }, [record, entry1, exit1, entry2, exit2, status, note, isUserContinuous]);
+  }, [record, entry1, exit1, entry2, exit2, status, note, effectiveModalContinuous]);
 
   const isDiaDescansoModal = checkIsDiaDescanso(localRecord.date, localRecord.status, holidays);
   const previewDayCalc = calculateDayWorkedMinutes(
@@ -377,7 +443,7 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
     holidays
   );
   const hasPunches = Boolean(localRecord.entry1 || localRecord.entry2 || localRecord.exit1 || localRecord.exit2);
-  const hasCompletePair = isDayShiftComplete(localRecord, isUserContinuous);
+  const hasCompletePair = isDayShiftComplete(localRecord, effectiveModalContinuous);
 
   const handleSave = () => {
     onSave(localRecord);
@@ -413,11 +479,11 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
               type="button"
               onClick={handleFillContractual}
               className="px-2.5 py-1 bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 rounded-lg text-[11px] font-semibold transition cursor-pointer"
-              title="Preencher automaticamente com o horário oficial do contrato"
+              title="Preencher integralmente todas as batidas do dia com o horário oficial do contrato"
             >
-              ✓ Preencher Contrato ({schedStart} às {schedEnd})
+              ✓ Preencher Ponto ({schedStart} às {schedEnd})
             </button>
-            {entry1 && !(isUserContinuous ? exit1 : exit2) && (
+            {entry1 && !(effectiveModalContinuous ? exit1 : exit2) && (
               <button
                 type="button"
                 onClick={handleMoveEntryToExit}
@@ -427,7 +493,7 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
                 ↳ Mover Entrada p/ Saída ({entry1})
               </button>
             )}
-            {entry1 && (isUserContinuous ? exit1 : exit2) && (
+            {entry1 && (effectiveModalContinuous ? exit1 : exit2) && (
               <button
                 type="button"
                 onClick={handleSwapTimes}
@@ -450,7 +516,7 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
 
         <div className="space-y-3 text-xs">
           {/* Punches Grid */}
-          {isUserContinuous ? (
+          {effectiveModalContinuous ? (
             <div className="grid grid-cols-2 gap-3">
               <div className="col-span-2 p-2.5 bg-indigo-950/50 border border-indigo-500/40 rounded-xl text-indigo-200 text-[11px] flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -554,7 +620,7 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
               <div className="flex items-center space-x-1.5 text-[11px] text-amber-300 font-semibold">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>
-                  {!isUserContinuous && entry1 && exit1 && (!entry2 || !exit2)
+                  {!effectiveModalContinuous && entry1 && exit1 && (!entry2 || !exit2)
                     ? '1º turno concluído, 2º turno ainda em aberto (Em Andamento).'
                     : 'Batida incompleta (pendente registro de saída).'}
                 </span>
