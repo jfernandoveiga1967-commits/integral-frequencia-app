@@ -231,15 +231,19 @@ export function parseContractSchedule(scheduleStr = '11:40 - 17:40'): {
   };
 }
 
+export const ENTRY_TOLERANCE_MINUTES = 5;
+export const EXIT_TOLERANCE_MINUTES = 15;
+
 /**
- * Applies 5-minute tolerance rule:
+ * Applies tolerance rule:
+ * - Default entry/break tolerance: +/- 5 minutes; exit tolerance: +/- 15 minutes.
  * - If punch is within +/- tolerance of expected time, it is considered EXACTLY the scheduled time.
- * - No deductions or overtime are applied for variations up to 5 minutes.
+ * - No deductions or overtime are applied for variations within the configured tolerance.
  */
 export function applyTolerance(
   actualTime: string,
   expectedTime: string,
-  toleranceMinutes = 5
+  toleranceMinutes = ENTRY_TOLERANCE_MINUTES
 ): {
   effectiveTime: string;
   isWithinTolerance: boolean;
@@ -756,12 +760,13 @@ export interface DayWorkedMinutesResult {
 export function calculateDayWorkedMinutes(
   record?: Partial<PontoRecord> | null,
   contractSchedule = '11:40 - 17:40',
-  toleranceMinutes = 5,
+  toleranceMinutes = ENTRY_TOLERANCE_MINUTES,
   explicitDailyMinutes?: number,
   isDiaDescansoParam?: boolean,
   holidays?: HolidayItem[],
   user?: Partial<UserProfile> | null,
-  explicitStartDate?: string
+  explicitStartDate?: string,
+  exitToleranceMinutes = EXIT_TOLERANCE_MINUTES
 ): DayWorkedMinutesResult {
   if (!record) {
     return {
@@ -945,7 +950,7 @@ export function calculateDayWorkedMinutes(
         const effectiveStart = Math.abs(startDiff) <= toleranceMinutes ? expStart : e1;
 
         const endDiff = punchOut - expEnd;
-        const effectiveEnd = Math.abs(endDiff) <= toleranceMinutes ? expEnd : punchOut;
+        const effectiveEnd = Math.abs(endDiff) <= exitToleranceMinutes ? expEnd : punchOut;
 
         period1 = Math.max(0, effectiveEnd - effectiveStart);
       }
@@ -977,7 +982,7 @@ export function calculateDayWorkedMinutes(
       const startDiff2 = e2 - t2Start;
       const effE2 = Math.abs(startDiff2) <= toleranceMinutes ? t2Start : e2;
       const endDiff2 = s2 - t2End;
-      const effS2 = Math.abs(endDiff2) <= toleranceMinutes ? t2End : s2;
+      const effS2 = Math.abs(endDiff2) <= exitToleranceMinutes ? t2End : s2;
       period2 = Math.max(0, effS2 - effE2);
     }
 
@@ -985,7 +990,7 @@ export function calculateDayWorkedMinutes(
       const startDiff = e1 - expStart;
       const effStart = Math.abs(startDiff) <= toleranceMinutes ? expStart : e1;
       const endDiff = s2 - expEnd;
-      const effEnd = Math.abs(endDiff) <= toleranceMinutes ? expEnd : s2;
+      const effEnd = Math.abs(endDiff) <= exitToleranceMinutes ? expEnd : s2;
       period1 = Math.max(0, effEnd - effStart);
     }
   }
@@ -1031,12 +1036,25 @@ export function calculateDayWorkedMinutes(
 export function calcularHorasDia(
   record?: Partial<PontoRecord> | null,
   contractSchedule = '11:40 - 17:40',
-  toleranceMinutes = 5,
+  toleranceMinutes = ENTRY_TOLERANCE_MINUTES,
   explicitDailyMinutes?: number,
   isDiaDescansoParam?: boolean,
-  holidays?: HolidayItem[]
+  holidays?: HolidayItem[],
+  user?: Partial<UserProfile> | null,
+  explicitStartDate?: string,
+  exitToleranceMinutes = EXIT_TOLERANCE_MINUTES
 ): DayWorkedMinutesResult {
-  return calculateDayWorkedMinutes(record, contractSchedule, toleranceMinutes, explicitDailyMinutes, isDiaDescansoParam, holidays);
+  return calculateDayWorkedMinutes(
+    record,
+    contractSchedule,
+    toleranceMinutes,
+    explicitDailyMinutes,
+    isDiaDescansoParam,
+    holidays,
+    user,
+    explicitStartDate,
+    exitToleranceMinutes
+  );
 }
 
 /**
@@ -1064,7 +1082,8 @@ export function processSequentialPunch({
   currentTime,
   isContinuousShift,
   contractSchedule = '11:40 - 17:40',
-  toleranceMinutes = 5,
+  toleranceMinutes = ENTRY_TOLERANCE_MINUTES,
+  exitToleranceMinutes = EXIT_TOLERANCE_MINUTES,
   updatedByName = 'Sistema',
 }: {
   existingRecord?: PontoRecord | null;
@@ -1077,6 +1096,7 @@ export function processSequentialPunch({
   isContinuousShift: boolean;
   contractSchedule?: string;
   toleranceMinutes?: number;
+  exitToleranceMinutes?: number;
   updatedByName?: string;
 }): {
   success: boolean;
@@ -1089,7 +1109,7 @@ export function processSequentialPunch({
   const nowIso = new Date().toISOString();
   const { start, end } = parseContractSchedule(contractSchedule);
   const startTol = applyTolerance(currentTime, start, toleranceMinutes);
-  const endTol = applyTolerance(currentTime, end, toleranceMinutes);
+  const endTol = applyTolerance(currentTime, end, exitToleranceMinutes);
 
   let updatedRecord: PontoRecord;
   let slotName = '';
@@ -1220,7 +1240,7 @@ export function processSequentialPunch({
   }
 
   // Recalculate daily worked hours immediately
-  const calculatedHours = calcularHorasDia(updatedRecord, contractSchedule, toleranceMinutes);
+  const calculatedHours = calcularHorasDia(updatedRecord, contractSchedule, toleranceMinutes, undefined, undefined, undefined, undefined, undefined, exitToleranceMinutes);
 
   return {
     success: true,

@@ -620,7 +620,7 @@ export const EditDayModal = React.memo<EditDayModalProps>(({
             {hasCompletePair && (
               <div className="flex items-center space-x-1.5 text-[11px] text-emerald-400 font-bold">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>Presença normal completa com todos os turnos encerrados (tolerância de 5 min aplicada).</span>
+                <span>Presença normal completa com todos os turnos encerrados (tolerância de 5 min entrada / 15 min saída aplicada).</span>
               </div>
             )}
 
@@ -2466,7 +2466,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 <p className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
                   <span>Horário Oficial: <strong className="text-emerald-400 font-mono">{liveClock}</strong></span>
                   <span>•</span>
-                  <span>Tolerância de 5 min</span>
+                  <span>Tolerância: 5 min entrada • 15 min saída</span>
                   <span>•</span>
                   <span
                     className="inline-flex items-center gap-1 text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-800/60"
@@ -2924,7 +2924,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
               <span>ESPELHO DE PONTO</span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Tolerância de 5 minutos aplicada. Sábados, Domingos, Feriados e Recessos são garantidos integralmente.
+              Tolerância de 5 minutos na entrada/intervalo e 15 minutos na saída. Sábados, Domingos, Feriados e Recessos são garantidos integralmente.
             </p>
           </div>
 
