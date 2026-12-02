@@ -1013,38 +1013,29 @@ export interface SofiaResponsePayload {
 }
 
 // ----------------------------------------------------
-// Novas tipagens do Agente Autônomo e Resolutivo Sofia (Function Calling)
+// Tipagens do Agente Autônomo e Resolutivo Sofia (Function Calling)
 // ----------------------------------------------------
-export type SofiaAgentToolName =
-  | 'gerar_pdf_frequencia'
-  | 'gerarEspelhoPontoPDF'
-  | 'gerarAutorizacaoEntradaSaidaPDF'
-  | 'registrarFaltaFrequencia'
-  | 'registrarSaidaAntecipada'
-  | 'confirmarSaidaAluno'
-  | 'dispararAlertaWhatsApp'
-  | 'analisarDesarranjosDoDia'
-  | 'obterResumoFrequenciaPorData'
-  | 'consultarFrequenciaHoje'
-  | 'consultarAlertasSaidaHoje'
-  | 'consultarAtividadesMomento'
-  | 'consultarGradeHoraria'
-  | 'consultarCardapio'
-  | 'consultarManualNormas'
+export type SofiaReadToolName =
+  | 'buscarAluno'
+  | 'listarAlunosPorTurma'
+  | 'listarAlunosInativos'
+  | 'consultarChamada'
+  | 'consultarPontoColaborador'
+  | 'listarColaboradores'
+  | 'consultarSaidasAntecipadas'
+  | 'consultarFinanceiro'
   | 'consultarSemanario'
-  | 'consultarAlunosOuTurma'
-  | 'consultarQuadroAtribuicoes'
-  | 'consultarLivroPonto'
-  | 'navegarModulo'
-  | 'gerarTermoSaidaAvulsa'
-  | 'alterarAnoLetivoAluno'
-  | 'consultarResumoFinanceiro'
-  | 'cadastrarAluno'
-  | 'editarAluno'
-  | 'cadastrarUsuario'
-  | 'gerarListaChamadaPDF'
-  | 'lancarFrequenciaTurma'
-  | 'cadastrarRefeicaoCardapio';
+  | 'consultarAtribuicoes'
+  | 'consultarCardapio'
+  | 'consultarEscala';
+
+export type SofiaWriteToolName =
+  | 'registrarPresencaAluno'
+  | 'registrarPontoColaborador'
+  | 'registrarSaidaAntecipada'
+  | 'navegarParaTela';
+
+export type SofiaAgentToolName = SofiaReadToolName | SofiaWriteToolName;
 
 export interface SofiaToolCall {
   id?: string;
@@ -1086,12 +1077,51 @@ export interface SofiaChatMessage {
   action?: SofiaActionPayload;
 }
 
+export interface SofiaPontoBatidaResumo {
+  nome: string;
+  cargo: string;
+  entrada: string | null;
+  saida: string | null;
+  saldo: string;
+}
+
+export interface SofiaPontoSemBatidaResumo {
+  nome: string;
+  cargo: string;
+  horarioContratual: string;
+  status: string;
+}
+
+export interface SofiaChamadaTurmaResumo {
+  turma: string;
+  ativos: number;
+  presentes: number;
+  ausentes: number;
+  justificados: number;
+  pendentes: number;
+}
+
+export interface SofiaAusenteHojeResumo {
+  nome: string;
+  turma: string;
+  justificado: boolean;
+  observacao?: string;
+}
+
+export interface SofiaSaidaAntecipadaHojeResumo {
+  aluno: string;
+  turma: string;
+  horario: string;
+  responsavel: string;
+}
+
 export interface AppStateSummary {
   currentTime: string;
   currentDate: string; // YYYY-MM-DD (America/Sao_Paulo)
   dayOfWeek: string;
   dayOfWeekFull?: string; // ex: "quarta-feira"
   formattedDate: string;
+  formattedDateExtended?: string; // ex: "quarta-feira, 2 de dezembro de 2026"
   atualizadoEm?: string;
   activeTab?: string;
   selectedTurma?: string;
@@ -1104,8 +1134,18 @@ export interface AppStateSummary {
   totalAlunosPendentesHoje?: number;
   totalChamadasPendentesBlocoAtual: number;
   turmasComChamadaPendenteHoje: string[];
-  atividadesAgoraResumo?: string[];
-  cardapioHojeResumo?: string;
+  livroPontoHoje: {
+    totalColaboradoresAtivos: number;
+    comBatidaHoje: SofiaPontoBatidaResumo[];
+    semBatidaHoje: SofiaPontoSemBatidaResumo[];
+  };
+  chamadaHojePorTurma: SofiaChamadaTurmaResumo[];
+  ausentesHoje: SofiaAusenteHojeResumo[];
+  saidasAntecipadasHoje: SofiaSaidaAntecipadaHojeResumo[];
+  catalogoTurmas: Array<{ id: string; nome: string }>;
+  catalogoModulos: Array<{ id: string; nome: string }>;
+  resumoTruncado?: boolean;
+  resumoTruncadoMotivo?: string;
   currentUser: {
     id?: string;
     name: string;
@@ -1155,12 +1195,17 @@ export type SofiaAuditOutcome =
 
 export interface SofiaAuditLogEntry {
   id: string;
+  origem: 'Sofia';
   userId: string;
   userName: string;
   userRole: string;
   userProfile: SofiaSecurityProfile | string;
   toolName: SofiaAgentToolName;
   argsSummary: Record<string, any>;
+  valorAnterior?: any;
+  valorNovo?: any;
+  colecao?: string;
+  documentoId?: string;
   timestamp: string;
   formattedDateTime: string;
   outcome: SofiaAuditOutcome;

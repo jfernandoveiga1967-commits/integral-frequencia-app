@@ -56,6 +56,11 @@ import {
 import { calculateApuracaoAulasEfetivasPrestador } from '../utils/frequenciaUtils';
 import { calculateFolhaProfessorHorista, FolhaApuracaoProfessorHoristaResult } from '../services/FolhaService';
 import {
+  consumePendingSofiaScreenFilter,
+  SOFIA_SCREEN_FILTER_EVENT,
+  SofiaScreenFilterPayload,
+} from '../services/sofiaTools';
+import {
   isCoordenador,
   getRoleBadgeStyle,
   isUserActive,
@@ -811,6 +816,57 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
 
   // Search filter for user dropdown (admin)
   const [userSearchTerm, setUserSearchTerm] = useState('');
+
+  useEffect(() => {
+    const normalize = (v: string) =>
+      v.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+    const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
+      if (!filtros) return;
+      if (typeof filtros.data === 'string' && /^\d{4}-\d{2}/.test(filtros.data)) {
+        const y = Number(filtros.data.slice(0, 4));
+        const m = Number(filtros.data.slice(5, 7));
+        if (!Number.isNaN(y) && !Number.isNaN(m) && m >= 1 && m <= 12) {
+          setSelectedYear(y);
+          setSelectedMonth(m);
+        }
+      }
+      if (typeof filtros.situacao === 'string' && filtros.situacao) {
+        const sit = filtros.situacao.toLowerCase();
+        if (sit.includes('inativ') || sit.includes('desligad') || sit.includes('tod')) {
+          setShowInactiveUsers(true);
+        } else if (sit.includes('ativ')) {
+          setShowInactiveUsers(false);
+        }
+      }
+      if (typeof filtros.nome === 'string' && filtros.nome.trim()) {
+        setUserSearchTerm(filtros.nome);
+        if (isAdmin) {
+          const qNorm = normalize(filtros.nome);
+          const match = users.find((u) => {
+            const uNorm = normalize(u.name || '');
+            return u.id === filtros.nome || uNorm === qNorm || uNorm.includes(qNorm);
+          });
+          if (match) {
+            if (!isUserActive(match)) setShowInactiveUsers(true);
+            setSelectedUserId(match.id);
+          }
+        }
+      }
+    };
+
+    applySofiaFilters(consumePendingSofiaScreenFilter('ponto'));
+
+    const onSofiaFilter = (evt: Event) => {
+      const detail = (evt as CustomEvent<SofiaScreenFilterPayload>).detail;
+      if (detail?.tab === 'ponto') {
+        applySofiaFilters(detail.filtros);
+        consumePendingSofiaScreenFilter('ponto');
+      }
+    };
+    window.addEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+    return () => window.removeEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+  }, [isAdmin, users]);
 
   // Modals state
   const [showReceiptModal, setShowReceiptModal] = useState(false);

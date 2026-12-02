@@ -1,566 +1,418 @@
 /**
  * sofiaToolDeclarations.ts
  * Catálogo Único (Single Source of Truth) das Declarações de Funções da Assistente Sofia.
+ * Exatamente 12 ferramentas de LEITURA e 4 ferramentas de ESCRITA/AÇÃO.
  * Compartilhado entre server.ts (Gemini Function Calling) e o cliente.
  * IMPORTANTE: Não importar bibliotecas de DOM/navegador neste arquivo para manter compatibilidade Node/Browser.
  */
 
 export const SOFIA_FUNCTION_DECLARATIONS = [
+  // =========================================================================
+  // FERRAMENTAS DE LEITURA (12)
+  // =========================================================================
   {
-    name: 'consultarFrequenciaHoje',
+    name: 'buscarAluno',
     description:
-      'Use quando perguntarem quantos alunos estão presentes, faltaram, são esperados ou se ainda há chamada pendente hoje (no Integral inteiro ou em uma turma específica), ou quando pedirem os nomes de quem veio ou faltou hoje.',
+      'Busca alunos pelo nome (completo ou parcial), com filtros opcionais de turma e situação cadastral. Use sempre antes de responder sobre um aluno ou para resolver alunoId antes de ações de escrita.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        turma: {
-          type: 'STRING',
-          description:
-            'Nome opcional da turma (ex: "Infantil 1 Azul", "Maternal Azul", "1º Ano Laranja"). Omita para ver todas as turmas.',
-        },
-        listarNomes: {
-          type: 'BOOLEAN',
-          description:
-            'Defina como true quando a pessoa pedir quem veio, quem faltou ou quem está pendente.',
-        },
-      },
-    },
-  },
-  {
-    name: 'obterResumoFrequenciaPorData',
-    description:
-      'Use quando perguntarem sobre a chamada, presenças ou faltas de uma data específica (ontem, anteontem, dia 28 ou qualquer data passada). Se a data for omitida, usa a data de hoje.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        data: {
-          type: 'STRING',
-          description: 'Data opcional no formato YYYY-MM-DD ou DD/MM/YYYY. Padrão: hoje.',
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional para filtrar a frequência dessa data.',
-        },
-      },
-    },
-  },
-  {
-    name: 'gerar_pdf_frequencia',
-    description:
-      'Use sempre que a pessoa pedir para gerar, baixar ou imprimir um PDF ou relatório da chamada ou frequência do dia (de presentes, de faltas ou de todos, do Integral todo ou de uma turma específica).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        data: {
-          type: 'STRING',
-          description: 'Data opcional no formato YYYY-MM-DD ou DD/MM/YYYY. Se omitida, usa hoje.',
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional para filtrar o PDF (ex: "Infantil 1 Azul"). Se omitida, inclui todas as turmas.',
-        },
-        tipo: {
-          type: 'STRING',
-          description: 'Quais alunos incluir no PDF: "presentes", "faltas" ou "todos". Padrão: "todos".',
-          enum: ['presentes', 'faltas', 'todos'],
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarAtividadesMomento',
-    description:
-      'Use quando perguntarem o que uma turma ou todas as turmas estão fazendo agora ou em um determinado horário (ex: se o Maternal Azul está na natação, quem está no almoço, o que acontece às 15h30).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        turma: {
-          type: 'STRING',
-          description: 'Nome opcional da turma. Se omitido, retorna todas as turmas no horário.',
-        },
-        horarioSimulado: {
-          type: 'STRING',
-          description: 'Horário opcional HH:mm (ex: "15:30"). Se omitido, usa a hora atual.',
-        },
-        data: {
-          type: 'STRING',
-          description: 'Data opcional YYYY-MM-DD. Se omitida, usa hoje.',
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarGradeHoraria',
-    description:
-      'Use quando perguntarem toda a rotina/grade de horários do dia ou da semana de uma turma ou de uma oficina (ex: "que horas tem natação hoje?", "qual a grade do 1º Ano na sexta?").',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        turma: {
-          type: 'STRING',
-          description: 'Nome opcional da turma.',
-        },
-        dia: {
-          type: 'STRING',
-          description: 'Dia da semana opcional ("segunda", "terca", "quarta", "quinta", "sexta") ou data YYYY-MM-DD. Padrão: hoje.',
-        },
-        atividade: {
-          type: 'STRING',
-          description: 'Nome opcional de uma modalidade/oficina (ex: "Natação", "Judô", "Balé", "Flauta").',
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarLivroPonto',
-    description:
-      'Use quando perguntarem sobre batidas do Livro Ponto da equipe, quem bateu ponto, se há pendências de ponto (intervalo sem retorno, sem saída, só entrada) ou se algum colaborador deixou de registrar o ponto hoje ou em outra data.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        colaborador: {
-          type: 'STRING',
-          description: 'Nome opcional de um colaborador específico.',
-        },
-        data: {
-          type: 'STRING',
-          description: 'Data opcional YYYY-MM-DD ou DD/MM/YYYY. Se omitida, usa hoje.',
-        },
-      },
-    },
-  },
-  {
-    name: 'analisarDesarranjosDoDia',
-    description:
-      'Use quando pedirem um resumo geral do dia para a coordenação/direção, panorama completo ou verificação de pendências gerais (chamadas pendentes por turma, presença total, saídas e livro ponto).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        foco: {
-          type: 'STRING',
-          description: 'Foco opcional: "geral", "frequencia" ou "ponto". Padrão: "geral".',
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarAlertasSaidaHoje',
-    description:
-      'Use quando perguntarem quem vai embora de van/transporte escolar, quais saídas antecipadas estão previstas hoje ou quem já foi liberado pela portaria.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        tipo: {
-          type: 'STRING',
-          description: 'Tipo opcional: "van", "antecipada" ou "geral". Padrão: "geral".',
-          enum: ['van', 'antecipada', 'geral'],
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional para filtrar.',
-        },
-        detalhesVan: {
-          type: 'BOOLEAN',
-          description: 'Se true, lista os nomes dos alunos e do condutor.',
-        },
-      },
-    },
-  },
-  {
-    name: 'registrarSaidaAntecipada',
-    description:
-      'Use quando avisarem que um aluno vai sair mais cedo hoje (ex: "o Pedro vai sair 16h", "Maria do Infantil 1 sai antes às 15h30").',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: {
-          type: 'STRING',
-          description: 'Nome do aluno.',
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional, caso informada ou conhecida.',
-        },
-        horario: {
-          type: 'STRING',
-          description: 'Horário previsto da saída (ex: "16:00"). Se omitido, usa a hora atual.',
-        },
-        justificativa: {
-          type: 'STRING',
-          description: 'Motivo ou quem vem buscar, se informado.',
-        },
-      },
-      required: ['alunoId'],
-    },
-  },
-  {
-    name: 'confirmarSaidaAluno',
-    description:
-      'Use quando informarem que um aluno já foi entregue/retirado ou acabou de sair do colégio (dar baixa de saída na portaria/rotina).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: {
-          type: 'STRING',
-          description: 'Nome do aluno.',
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional.',
-        },
-        horario: {
-          type: 'STRING',
-          description: 'Horário opcional da saída. Padrão: hora atual.',
-        },
-        observacao: {
-          type: 'STRING',
-          description: 'Observação opcional (ex: quem buscou).',
-        },
-      },
-      required: ['alunoId'],
-    },
-  },
-  {
-    name: 'consultarCardapio',
-    description:
-      'Use quando perguntarem o almoço, lanche, sobremesa ou cardápio de hoje, de amanhã ou de outra data, e também para verificar alunos com alergias ou restrições alimentares.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        data: {
-          type: 'STRING',
-          description: 'Data opcional ("hoje", "amanha", YYYY-MM-DD ou DD/MM/YYYY). Padrão: hoje.',
-        },
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional para checar restrições alimentares.',
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarSemanario',
-    description:
-      'Use quando perguntarem o planejamento do Semanário de uma turma ou dia: atividades propostas, tema da semana, objetivos e materiais.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        turma: {
-          type: 'STRING',
-          description: 'Turma opcional.',
-        },
-        data: {
-          type: 'STRING',
-          description: 'Data opcional (YYYY-MM-DD ou DD/MM/YYYY). Padrão: hoje.',
-        },
-      },
-    },
-  },
-  {
-    name: 'consultarManualNormas',
-    description:
-      'Use quando tiverem dúvidas sobre regras, procedimentos ou protocolos do Colégio Crescer (uso de celular, rádio, saída, acidentes, alergias, acolhimento, normas internas).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        termoOuTema: {
-          type: 'STRING',
-          description: 'Assunto ou palavra-chave da dúvida.',
-        },
-      },
-      required: ['termoOuTema'],
-    },
-  },
-  {
-    name: 'consultarAlunosOuTurma',
-    description:
-      'Use quando quiserem localizar um aluno específico (turma, horário de saída, contrato, transporte, alergias/observações) ou listar quantos/quais alunos fazem parte de uma turma.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        busca: {
+        nome: {
           type: 'STRING',
           description: 'Nome completo ou parcial do aluno.',
         },
         turma: {
           type: 'STRING',
-          description: 'Nome opcional da turma.',
+          description: 'Nome opcional da turma para restringir a busca.',
+        },
+        situacao: {
+          type: 'STRING',
+          description: 'Situação cadastral opcional: ativo, inativo, cancelado ou todos (padrão: todos).',
+          enum: ['ativo', 'inativo', 'cancelado', 'todos'],
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
         },
       },
+      required: ['nome'],
     },
   },
   {
-    name: 'consultarQuadroAtribuicoes',
+    name: 'listarAlunosPorTurma',
     description:
-      'Use quando perguntarem quem é a monitora titular, assistente ou ADI de uma turma, ou em qual turma determinada colaboradora trabalha.',
+      'Lista todos os alunos de uma turma específica, com filtro opcional de situação cadastral e paginação.',
     parameters: {
       type: 'OBJECT',
       properties: {
         turma: {
           type: 'STRING',
-          description: 'Nome opcional da turma.',
+          description: 'Nome da turma (ex: "Mini Maternal", "Maternal", "1º Ano Azul").',
         },
-        colaborador: {
+        situacao: {
           type: 'STRING',
-          description: 'Nome opcional da monitora ou ADI.',
+          description: 'Situação cadastral opcional: ativo, inativo, cancelado ou todos (padrão: ativo).',
+          enum: ['ativo', 'inativo', 'cancelado', 'todos'],
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
         },
       },
+      required: ['turma'],
     },
   },
   {
-    name: 'navegarModulo',
+    name: 'listarAlunosInativos',
     description:
-      'Use quando pedirem para abrir ou ir para uma tela/aba do aplicativo.',
+      'Lista alunos inativos ou cancelados com data da inativação/cancelamento, turma, plano contratado e motivo (ex: Contrato Concluído, desistência, transferência).',
     parameters: {
       type: 'OBJECT',
       properties: {
-        modulo: {
+        periodo: {
           type: 'STRING',
-          description:
-            'Tela de destino: momento, frequencia, semanario, ponto, cardapio, alunos, financeiro, relatorio, manual.',
-          enum: ['momento', 'frequencia', 'semanario', 'ponto', 'cardapio', 'alunos', 'financeiro', 'relatorio', 'manual'],
+          description: 'Filtro opcional de período (ex: "2026-12", "2026", "mes_atual", ou YYYY-MM-DD..YYYY-MM-DD).',
+        },
+        turma: {
+          type: 'STRING',
+          description: 'Nome opcional da turma.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
         },
       },
-      required: ['modulo'],
     },
   },
   {
-    name: 'gerarEspelhoPontoPDF',
+    name: 'consultarChamada',
     description:
-      'Use quando pedirem para gerar ou baixar o espelho/folha de ponto mensal em PDF de um colaborador.',
+      'Consulta os registros reais da chamada de frequência para qualquer data (YYYY-MM-DD), detalhando presentes, faltas, faltas justificadas, saídas antecipadas e pendentes por turma e nomes.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        data: {
+          type: 'STRING',
+          description: 'Data da chamada no formato obrigatório YYYY-MM-DD.',
+        },
+        turma: {
+          type: 'STRING',
+          description: 'Nome opcional da turma para filtrar.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para listagens grandes (padrão: 1).',
+        },
+      },
+      required: ['data'],
+    },
+  },
+  {
+    name: 'consultarPontoColaborador',
+    description:
+      'Consulta batidas do Livro Ponto, horas trabalhadas, intervalo e saldo de horas por período (dataInicio a dataFim em YYYY-MM-DD) de um colaborador específico ou de toda a equipe.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        colaborador: {
+          type: 'STRING',
+          description: 'Nome parcial/completo, e-mail ou ID do colaborador. Omita para consultar toda a equipe.',
+        },
+        dataInicio: {
+          type: 'STRING',
+          description: 'Data inicial no formato obrigatório YYYY-MM-DD.',
+        },
+        dataFim: {
+          type: 'STRING',
+          description: 'Data final no formato obrigatório YYYY-MM-DD.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
+        },
+      },
+      required: ['dataInicio', 'dataFim'],
+    },
+  },
+  {
+    name: 'listarColaboradores',
+    description:
+      'Lista todos os colaboradores cadastrados (ativos, inativos/desligados ou todos) com ID, cargo, horário contratual, data de início/admissão (startDate), dias de escala e status. Use para resolver colaboradorId antes de registrar ponto.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        situacao: {
+          type: 'STRING',
+          description: 'Filtro opcional: ativo, inativo, desligado ou todos (padrão: ativo).',
+          enum: ['ativo', 'inativo', 'desligado', 'todos'],
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
+        },
+      },
+    },
+  },
+  {
+    name: 'consultarSaidasAntecipadas',
+    description:
+      'Consulta saídas antecipadas registradas ou programadas em um intervalo de datas (YYYY-MM-DD a YYYY-MM-DD), com filtro opcional por turma.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        dataInicio: {
+          type: 'STRING',
+          description: 'Data inicial no formato obrigatório YYYY-MM-DD.',
+        },
+        dataFim: {
+          type: 'STRING',
+          description: 'Data final no formato obrigatório YYYY-MM-DD.',
+        },
+        turma: {
+          type: 'STRING',
+          description: 'Turma opcional.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para paginação (padrão: 1).',
+        },
+      },
+      required: ['dataInicio', 'dataFim'],
+    },
+  },
+  {
+    name: 'consultarFinanceiro',
+    description:
+      'Consulta o resumo financeiro do mês informado (receitas confirmadas, previstas, inadimplência, despesas operacionais e folha), com filtro opcional.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        mes: {
+          type: 'STRING',
+          description: 'Mês de referência em YYYY-MM (ex: "2026-12") ou nome do mês.',
+        },
+        filtro: {
+          type: 'STRING',
+          description: 'Filtro opcional: resumo, inadimplentes, em_dia, pendentes, despesas ou nome de aluno/categoria.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para listas detalhadas (padrão: 1).',
+        },
+      },
+      required: ['mes'],
+    },
+  },
+  {
+    name: 'consultarSemanario',
+    description:
+      'Consulta o planejamento do Semanário por data (YYYY-MM-DD) ou semana, com filtro opcional por turma.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        data: {
+          type: 'STRING',
+          description: 'Data opcional no formato YYYY-MM-DD.',
+        },
+        semana: {
+          type: 'STRING',
+          description: 'Identificador opcional da semana (ex: "2026-W49" ou segunda-feira YYYY-MM-DD da semana).',
+        },
+        turma: {
+          type: 'STRING',
+          description: 'Turma opcional.',
+        },
+        pagina: {
+          type: 'INTEGER',
+          description: 'Página opcional para listagens grandes (padrão: 1).',
+        },
+      },
+    },
+  },
+  {
+    name: 'consultarAtribuicoes',
+    description:
+      'Consulta o Quadro de Atribuições (monitora titular, assistente, ADI e turno de cada turma). Se a data (YYYY-MM-DD) for informada, consulta o snapshot histórico vigente naquela data.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        data: {
+          type: 'STRING',
+          description: 'Data opcional YYYY-MM-DD para consultar o snapshot histórico vigente naquela data.',
+        },
+      },
+    },
+  },
+  {
+    name: 'consultarCardapio',
+    description:
+      'Consulta o cardápio real cadastrado para uma data (YYYY-MM-DD) ou semana, retornando vazio explícito caso não exista cardápio cadastrado.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        data: {
+          type: 'STRING',
+          description: 'Data opcional no formato YYYY-MM-DD.',
+        },
+        semana: {
+          type: 'STRING',
+          description: 'Semana opcional (ex: "2026-W49" ou data inicial YYYY-MM-DD da semana).',
+        },
+      },
+    },
+  },
+  {
+    name: 'consultarEscala',
+    description:
+      'Consulta a escala prevista de colaboradores para uma data (YYYY-MM-DD), verificando dias autorizados, grade de oficinas e horário contratual, respeitando a startDate.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        data: {
+          type: 'STRING',
+          description: 'Data obrigatória no formato YYYY-MM-DD.',
+        },
+        colaborador: {
+          type: 'STRING',
+          description: 'Nome opcional ou ID do colaborador.',
+        },
+      },
+      required: ['data'],
+    },
+  },
+
+  // =========================================================================
+  // FERRAMENTAS DE ESCRITA / AÇÃO (4)
+  // =========================================================================
+  {
+    name: 'registrarPresencaAluno',
+    description:
+      'Registra ou atualiza presença, falta ou falta justificada de um aluno na chamada da data informada. SEMPRE resolva antes o alunoId exato via buscarAluno. Se já houver registro diferente na data, mostra valorAnterior vs valorNovo e exige confirmado: true.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        alunoId: {
+          type: 'STRING',
+          description: 'ID exato do aluno obtido via buscarAluno ou listarAlunosPorTurma.',
+        },
+        data: {
+          type: 'STRING',
+          description: 'Data no formato obrigatório YYYY-MM-DD.',
+        },
+        status: {
+          type: 'STRING',
+          description: 'Novo status na chamada.',
+          enum: ['presente', 'falta', 'falta_justificada'],
+        },
+        observacao: {
+          type: 'STRING',
+          description: 'Observação ou justificativa opcional.',
+        },
+        confirmado: {
+          type: 'BOOLEAN',
+          description: 'Envie true somente após confirmação explícita do administrador (obrigatório em sobrescrita).',
+        },
+      },
+      required: ['alunoId', 'data', 'status'],
+    },
+  },
+  {
+    name: 'registrarPontoColaborador',
+    description:
+      'Lança ou corrige marcações do Livro Ponto de um colaborador (entrada, saida, entrada2, saida2) recalculando horas trabalhadas e saldo. SEMPRE resolva antes o colaboradorId exato via listarColaboradores. Exige confirmado: true quando sobrescrever registro existente.',
     parameters: {
       type: 'OBJECT',
       properties: {
         colaboradorId: {
           type: 'STRING',
-          description: 'Nome completo, parcial ou e-mail do colaborador. Se omitido, usa o usuário atual.',
+          description: 'ID exato do colaborador obtido via listarColaboradores.',
         },
-        mesAno: {
+        data: {
           type: 'STRING',
-          description: 'Mês e ano opcionais (MM/AAAA ou YYYY-MM). Padrão: mês atual.',
+          description: 'Data no formato obrigatório YYYY-MM-DD.',
         },
-      },
-    },
-  },
-  {
-    name: 'gerarAutorizacaoEntradaSaidaPDF',
-    description:
-      'Use quando pedirem autorização em PDF para entrada com atraso ou saída antecipada de um aluno na portaria.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: { type: 'STRING', description: 'Nome do aluno.' },
-        motivo: {
+        entrada: {
           type: 'STRING',
-          description: '"atraso" ou "saida_antecipada".',
-          enum: ['atraso', 'saida_antecipada'],
+          description: 'Horário de entrada 1 (HH:mm).',
         },
-        horario: { type: 'STRING', description: 'Horário opcional (HH:mm). Padrão: hora atual.' },
-        justificativa: { type: 'STRING', description: 'Motivo ou observação opcional.' },
-      },
-      required: ['alunoId', 'motivo'],
-    },
-  },
-  {
-    name: 'gerarTermoSaidaAvulsa',
-    description:
-      'Use quando alguém autorizado vier retirar um aluno antes do horário na portaria e precisarem registrar a liberação com o documento do retirante e gerar o Termo de Saída Avulsa em PDF.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: { type: 'STRING', description: 'Nome do aluno.' },
-        nomeRetirante: { type: 'STRING', description: 'Nome de quem está retirando o aluno.' },
-        documentoRetirante: { type: 'STRING', description: 'RG ou CPF de quem retira (opcional).' },
-        parentesco: { type: 'STRING', description: 'Vínculo ou parentesco (opcional).' },
-        motivoSaida: { type: 'STRING', description: 'Motivo da saída (opcional).' },
-        horarioSaida: { type: 'STRING', description: 'Horário da retirada (opcional; padrão: agora).' },
-      },
-      required: ['alunoId', 'nomeRetirante'],
-    },
-  },
-  {
-    name: 'registrarFaltaFrequencia',
-    description:
-      'Use quando pedirem para lançar falta de um aluno específico na chamada de hoje ou de uma data. Só grava quando confirmado: true; sem isso devolve um resumo para pedir confirmação ao usuário.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: { type: 'STRING', description: 'Nome do aluno.' },
-        data: { type: 'STRING', description: 'Data opcional YYYY-MM-DD. Padrão: hoje.' },
-        justificativa: { type: 'STRING', description: 'Motivo opcional da falta.' },
+        saida: {
+          type: 'STRING',
+          description: 'Horário de saída 1 / intervalo (HH:mm).',
+        },
+        entrada2: {
+          type: 'STRING',
+          description: 'Horário de retorno do intervalo (HH:mm).',
+        },
+        saida2: {
+          type: 'STRING',
+          description: 'Horário de saída final (HH:mm).',
+        },
+        justificativa: {
+          type: 'STRING',
+          description: 'Justificativa/observação opcional.',
+        },
         confirmado: {
           type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para conferir o resumo com o usuário. Só envie true após confirmação explícita do usuário.',
+          description: 'Envie true somente após confirmação explícita do administrador quando houver sobrescrita.',
         },
       },
-      required: ['alunoId'],
+      required: ['colaboradorId', 'data'],
     },
   },
   {
-    name: 'lancarFrequenciaTurma',
+    name: 'registrarSaidaAntecipada',
     description:
-      'Use quando pedirem para lançar a chamada completa de uma turma em uma data (marcando todos presentes ou informando quem faltou). Só grava quando confirmado: true; sem isso devolve um resumo para pedir confirmação.',
+      'Registra uma saída antecipada autorizada para um aluno na data e horário informados. SEMPRE resolva antes o alunoId exato via buscarAluno. Se já houver registro prévio na data, pede confirmação mostrando valorAnterior vs valorNovo.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        turmaId: { type: 'STRING', description: 'Nome da turma.' },
-        data: { type: 'STRING', description: 'Data opcional YYYY-MM-DD. Padrão: hoje.' },
-        chamadas: {
-          type: 'ARRAY',
-          description: 'Lista opcional de alunos com status presente (true/false). Se omitida, marca os alunos esperados como presentes.',
-          items: {
-            type: 'OBJECT',
-            properties: {
-              alunoId: { type: 'STRING', description: 'Nome ou identificador do aluno' },
-              presente: { type: 'BOOLEAN', description: 'true para presente, false para falta' },
-              observation: { type: 'STRING', description: 'Observação opcional' },
-            },
-            required: ['alunoId', 'presente'],
+        alunoId: {
+          type: 'STRING',
+          description: 'ID exato do aluno obtido via buscarAluno.',
+        },
+        data: {
+          type: 'STRING',
+          description: 'Data no formato obrigatório YYYY-MM-DD.',
+        },
+        horario: {
+          type: 'STRING',
+          description: 'Horário autorizado da saída (HH:mm).',
+        },
+        responsavelAutorizado: {
+          type: 'STRING',
+          description: 'Nome do responsável autorizado pela retirada.',
+        },
+        confirmado: {
+          type: 'BOOLEAN',
+          description: 'Envie true somente após confirmação explícita do administrador em caso de sobrescrita.',
+        },
+      },
+      required: ['alunoId', 'data', 'horario', 'responsavelAutorizado'],
+    },
+  },
+  {
+    name: 'navegarParaTela',
+    description:
+      'Abre imediatamente uma tela/aba do sistema e aplica filtros opcionais (nome, turma, situacao, data) sem recarregar a página.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        tela: {
+          type: 'STRING',
+          description: 'Nome da tela de destino: "Alunos e Turmas", "Livro Ponto", "Chamada de Frequência", "Semanário", "Financeiro", "Cardápio", "Atividades do Momento", "Relatórios", "Usuários" ou "Manual".',
+        },
+        filtros: {
+          type: 'OBJECT',
+          description: 'Filtros opcionais aplicados à tela aberta (ex: { nome, turma, situacao, data }).',
+          properties: {
+            nome: { type: 'STRING', description: 'Filtro textual por nome de aluno ou colaborador.' },
+            turma: { type: 'STRING', description: 'Filtro por turma.' },
+            situacao: { type: 'STRING', description: 'Filtro por situação (ex: ativos, inativos, todos, atrasados).' },
+            data: { type: 'STRING', description: 'Filtro de data YYYY-MM-DD.' },
           },
         },
-        confirmado: {
-          type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para conferir o resumo com o usuário. Só envie true após confirmação explícita do usuário.',
-        },
       },
-      required: ['turmaId'],
-    },
-  },
-  {
-    name: 'gerarListaChamadaPDF',
-    description:
-      'Use quando pedirem a lista nominal cadastral em PDF para impressão em branco (folha de chamada com nomes dos alunos da turma). Para PDF com presenças/faltas já lançadas hoje, prefira gerar_pdf_frequencia.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        turmaId: {
-          type: 'STRING',
-          description: 'Nome opcional da turma. Se omitido, usa a turma selecionada ou todas.',
-        },
-      },
-    },
-  },
-  {
-    name: 'dispararAlertaWhatsApp',
-    description:
-      'Use quando pedirem para preparar ou enviar um recado rápido via WhatsApp para a coordenação ou para um contato específico (envio em massa é exclusivo da coordenação). Só prepara o envio quando confirmado: true.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        destinatario: { type: 'STRING', description: 'Nome, telefone ou "coordenacao".' },
-        mensagem: { type: 'STRING', description: 'Texto do recado.' },
-        confirmado: {
-          type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para revisar destinatário e texto com o usuário. Só envie true após confirmação explícita.',
-        },
-      },
-      required: ['destinatario', 'mensagem'],
-    },
-  },
-  {
-    name: 'cadastrarAluno',
-    description:
-      'Use quando pedirem para cadastrar um novo aluno no Integral (requer permissão de secretaria/coordenação).',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        nome: { type: 'STRING', description: 'Nome completo do aluno' },
-        turmaId: { type: 'STRING', description: 'Nome da turma' },
-        responsavel: { type: 'STRING', description: 'Nome do responsável (opcional)' },
-        telefone: { type: 'STRING', description: 'Telefone de contato (opcional)' },
-        horarioEntradaSaida: { type: 'STRING', description: 'Horário contratual (opcional)' },
-      },
-      required: ['nome', 'turmaId'],
-    },
-  },
-  {
-    name: 'editarAluno',
-    description:
-      'Use quando pedirem para atualizar dados do cadastro de um aluno (horário, turma, observações, alergias). Só grava quando confirmado: true.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: { type: 'STRING', description: 'Nome do aluno' },
-        dadosAtualizados: {
-          type: 'OBJECT',
-          description: 'Campos que devem ser atualizados',
-        },
-        confirmado: {
-          type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para confirmar as alterações com o usuário. Só envie true após confirmação explícita.',
-        },
-      },
-      required: ['alunoId', 'dadosAtualizados'],
-    },
-  },
-  {
-    name: 'alterarAnoLetivoAluno',
-    description:
-      'Use quando a coordenação pedir para fazer rematrícula ou alterar o ano letivo de um aluno para 2026 ou 2027. Só grava quando confirmado: true.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        alunoId: { type: 'STRING', description: 'Nome do aluno' },
-        novoAnoLetivo: { type: 'INTEGER', description: 'Ano letivo de destino (2026 ou 2027)' },
-        confirmado: {
-          type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para confirmar com o usuário. Só envie true após confirmação explícita.',
-        },
-      },
-      required: ['alunoId', 'novoAnoLetivo'],
-    },
-  },
-  {
-    name: 'cadastrarUsuario',
-    description:
-      'Use quando a coordenação pedir para cadastrar uma nova monitora, professora ou ADI no sistema. Só grava quando confirmado: true.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        nome: { type: 'STRING', description: 'Nome completo do colaborador' },
-        email: { type: 'STRING', description: 'E-mail do colaborador' },
-        funcao: { type: 'STRING', description: 'Função opcional no Integral' },
-        cargo: { type: 'STRING', description: 'Cargo opcional' },
-        perfil: {
-          type: 'STRING',
-          description: 'Perfil opcional: ADMIN, MONITOR ou ADI (padrão: MONITOR)',
-          enum: ['ADMIN', 'MONITOR', 'ADI'],
-        },
-        confirmado: {
-          type: 'BOOLEAN',
-          description: 'Defina false na primeira chamada para confirmar os dados com o usuário. Só envie true após confirmação explícita.',
-        },
-      },
-      required: ['nome', 'email'],
-    },
-  },
-  {
-    name: 'cadastrarRefeicaoCardapio',
-    description:
-      'Use quando a nutrição ou coordenação pedir para cadastrar ou atualizar o almoço ou lanche no cardápio de uma data.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        data: { type: 'STRING', description: 'Data opcional YYYY-MM-DD ou DD/MM/YYYY. Padrão: hoje.' },
-        tipo: {
-          type: 'STRING',
-          description: 'Almoço ou Lanche (padrão: Almoço).',
-          enum: ['Almoço', 'Lanche'],
-        },
-        descricao: { type: 'STRING', description: 'Descrição da refeição' },
-      },
-      required: ['descricao'],
-    },
-  },
-  {
-    name: 'consultarResumoFinanceiro',
-    description:
-      'Use quando a coordenação ou direção perguntar sobre receitas, despesas ou inadimplência do Programa Integral.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        anoLetivo: { type: 'INTEGER', description: 'Ano letivo opcional (padrão: ano atual).' },
-      },
+      required: ['tela'],
     },
   },
 ] as const;

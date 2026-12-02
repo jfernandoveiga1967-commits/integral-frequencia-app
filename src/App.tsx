@@ -3206,6 +3206,7 @@ export default function App() {
           pontoRecords={pontoRecords}
           activeTurmas={turmas}
           onSaveRecord={handleSaveRecord}
+          onSavePontoRecord={handleSavePontoRecord}
           onNavigateTab={(tab) => setActiveTab(tab)}
           onSelectTurma={(turma) => setSelectedClass(turma)}
           onSelectDate={(date) => setSelectedDate(date)}

@@ -57,6 +57,10 @@ import {
   SOFIA_ADMIN_ONLY_MESSAGE,
 } from './src/utils/sofiaPromptBuilder';
 import { SOFIA_FUNCTION_DECLARATIONS } from './src/services/sofiaToolDeclarations';
+import {
+  validateSofiaToolCallParams,
+  WRITE_SOFIA_TOOLS,
+} from './src/services/sofiaToolValidation';
 import type { SofiaAdminAiAlert } from './src/types';
 
 dotenv.config();
@@ -576,6 +580,220 @@ app.delete('/api/sofia/admin-status', (req, res) => {
   currentSofiaLastError = null;
   writeSofiaAdminAlertToDisk(null);
   res.json({ success: true });
+});
+
+// Rate limiter deslizante por usuário administrador para rotas da Sofia
+const SOFIA_RATE_LIMIT_WINDOW_MS = 60_000;
+const SOFIA_RATE_LIMIT_MAX_REQUESTS = 30;
+const sofiaUserRateLimitMap = new Map<string, number[]>();
+
+function sofiaRateLimitMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload | undefined;
+  const key = verifiedSession?.sub || req.ip || 'anonymous';
+  const now = Date.now();
+  const windowStart = now - SOFIA_RATE_LIMIT_WINDOW_MS;
+  const timestamps = (sofiaUserRateLimitMap.get(key) || []).filter((ts) => ts > windowStart);
+
+  if (timestamps.length >= SOFIA_RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = timestamps[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + SOFIA_RATE_LIMIT_WINDOW_MS - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      success: false,
+      rateLimited: true,
+      code: 'SOFIA_RATE_LIMITED',
+      error: `Limite de requisições da Sofia atingido (${SOFIA_RATE_LIMIT_MAX_REQUESTS}/min). Aguarde ${retryAfterSec}s para continuar.`,
+    });
+  }
+
+  timestamps.push(now);
+  sofiaUserRateLimitMap.set(key, timestamps);
+  return next();
+}
+
+function normalizeServerText(value?: string): string {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+async function verifyFirestoreEntityExistsForWrite(
+  toolName: string,
+  sanitizedArgs: Record<string, any>
+): Promise<{ exists: boolean; status?: number; error?: string }> {
+  if (
+    toolName !== 'registrarPresencaAluno' &&
+    toolName !== 'registrarSaidaAntecipada' &&
+    toolName !== 'registrarPontoColaborador'
+  ) {
+    return { exists: true };
+  }
+
+  const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+    setTimeout(() => resolve('TIMEOUT'), 3500);
+  });
+
+  if (toolName === 'registrarPresencaAluno' || toolName === 'registrarSaidaAntecipada') {
+    const rawQuery = String(sanitizedArgs.alunoId || '').trim();
+    if (!rawQuery) {
+      return { exists: false, status: 400, error: 'Identificador do aluno não informado.' };
+    }
+    const qNorm = normalizeServerText(rawQuery);
+
+    const lookup = (async (): Promise<{ exists: boolean; status?: number; error?: string }> => {
+      try {
+        const db = getServerFirestoreDb();
+        const directSnap = await getDoc(doc(db, 'students', rawQuery));
+        if (directSnap.exists()) {
+          return { exists: true };
+        }
+
+        const listSnap = await getDocs(query(collection(db, 'students'), limit(400)));
+        if (listSnap.empty) {
+          // Ambiente localStorage/sandbox sem alunos sincronizados no Firestore: permite validação do cliente
+          return { exists: true };
+        }
+
+        const found = listSnap.docs.some((d) => {
+          const data = d.data() as any;
+          if (d.id === rawQuery || String(data?.matricula || '').trim() === rawQuery) return true;
+          const nameNorm = normalizeServerText(data?.name || data?.nome);
+          if (!nameNorm) return false;
+          if (nameNorm === qNorm || nameNorm.includes(qNorm)) return true;
+          const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
+          if (tokens.length > 0) {
+            const nameTokens = nameNorm.split(/\s+/);
+            return tokens.every((qt) => nameTokens.some((nt) => nt.startsWith(qt) || nt.includes(qt)));
+          }
+          return false;
+        });
+
+        if (!found) {
+          return {
+            exists: false,
+            status: 404,
+            error: `Aluno "${rawQuery}" não encontrado no banco de dados.`,
+          };
+        }
+        return { exists: true };
+      } catch {
+        return { exists: true };
+      }
+    })();
+
+    const race = await Promise.race([lookup, timeoutPromise]);
+    return race === 'TIMEOUT' ? { exists: true } : race;
+  }
+
+  // registrarPontoColaborador
+  const rawColab = String(sanitizedArgs.colaboradorId || '').trim();
+  if (!rawColab) {
+    return { exists: false, status: 400, error: 'Identificador do colaborador não informado.' };
+  }
+  const cNorm = normalizeServerText(rawColab);
+
+  const presetMatch = PRESET_USERS.some((u) => {
+    if (u.id === rawColab || u.uid === rawColab || normalizeServerText(u.email) === cNorm) return true;
+    const uName = normalizeServerText(u.name);
+    return Boolean(uName && (uName === cNorm || uName.includes(cNorm)));
+  });
+  if (presetMatch) {
+    return { exists: true };
+  }
+
+  const colabLookup = (async (): Promise<{ exists: boolean; status?: number; error?: string }> => {
+    try {
+      const db = getServerFirestoreDb();
+      let sawNonEmptyCollection = false;
+
+      for (const colName of ['users', 'usuarios']) {
+        const directSnap = await getDoc(doc(db, colName, rawColab));
+        if (directSnap.exists()) {
+          return { exists: true };
+        }
+        const snap = await getDocs(query(collection(db, colName), limit(250)));
+        if (!snap.empty) {
+          sawNonEmptyCollection = true;
+          const found = snap.docs.some((d) => {
+            const data = d.data() as any;
+            if (d.id === rawColab || data?.uid === rawColab || normalizeServerText(data?.email) === cNorm) return true;
+            const uName = normalizeServerText(data?.name || data?.nome);
+            if (!uName) return false;
+            return uName === cNorm || uName.includes(cNorm);
+          });
+          if (found) return { exists: true };
+        }
+      }
+
+      if (sawNonEmptyCollection) {
+        return {
+          exists: false,
+          status: 404,
+          error: `Colaborador "${rawColab}" não encontrado no banco de dados.`,
+        };
+      }
+      return { exists: true };
+    } catch {
+      return { exists: true };
+    }
+  })();
+
+  const colabRace = await Promise.race([colabLookup, timeoutPromise]);
+  return colabRace === 'TIMEOUT' ? { exists: true } : colabRace;
+}
+
+// Validação estrita no servidor para ferramentas de escrita da Sofia
+app.post('/api/sofia/validate-tool', sofiaRateLimitMiddleware, async (req, res) => {
+  try {
+    const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload | undefined;
+    if (!verifiedSession || verifiedSession.isAdmin !== true) {
+      return res.status(403).json({
+        success: false,
+        code: 'SOFIA_ADMIN_ONLY',
+        error: SOFIA_ADMIN_ONLY_MESSAGE,
+      });
+    }
+
+    const { toolName, args } = req.body || {};
+    const validation = validateSofiaToolCallParams(toolName, args);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_TOOL_PARAMS',
+        error: validation.error || 'Parâmetros inválidos para a ferramenta.',
+      });
+    }
+
+    const sanitizedArgs = validation.sanitizedArgs || {};
+    if (WRITE_SOFIA_TOOLS.has(toolName)) {
+      const existence = await verifyFirestoreEntityExistsForWrite(toolName, sanitizedArgs);
+      if (!existence.exists) {
+        return res.status(existence.status || 404).json({
+          success: false,
+          code: 'TARGET_NOT_FOUND',
+          error: existence.error || 'Registro alvo não encontrado no banco de dados.',
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      valid: true,
+      toolName,
+      sanitizedArgs,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      error: err?.message || 'Erro interno ao validar ferramenta da Sofia.',
+    });
+  }
 });
 
 // API Route: Apuração do Demonstrativo PJ Sincronizado com a Grade Horária
@@ -1561,7 +1779,7 @@ function buildGeminiContentsFromHistory(
 }
 
 // API Route: Agente Autônomo e Resolutivo Sofia (Function Calling real em modo AUTO + functionResponse)
-app.post('/api/sofia/chat', async (req, res) => {
+app.post('/api/sofia/chat', sofiaRateLimitMiddleware, async (req, res) => {
   try {
     const {
       message,
@@ -1697,14 +1915,38 @@ app.post('/api/sofia/chat', async (req, res) => {
     );
 
     if (!forceFinalAnswer && response.functionCalls && response.functionCalls.length > 0) {
-      const toolCalls = response.functionCalls.map((call: any) => ({
-        id: call.id,
-        name: call.name,
-        args: call.args || {},
-      }));
+      const validatedToolCalls: Array<{ id?: string; name: string; args: Record<string, any> }> = [];
+
+      for (const call of response.functionCalls) {
+        const validation = validateSofiaToolCallParams(call?.name, call?.args || {});
+        if (!validation.valid) {
+          return res.status(400).json({
+            success: false,
+            code: 'INVALID_TOOL_CALL',
+            error: validation.error || `Chamada de ferramenta inválida (${String(call?.name || '')}).`,
+          });
+        }
+        const sanitizedArgs = validation.sanitizedArgs || {};
+        if (WRITE_SOFIA_TOOLS.has(call.name)) {
+          const existence = await verifyFirestoreEntityExistsForWrite(call.name, sanitizedArgs);
+          if (!existence.exists) {
+            return res.status(existence.status || 404).json({
+              success: false,
+              code: 'TARGET_NOT_FOUND',
+              error: existence.error || 'Registro alvo não encontrado no banco de dados.',
+            });
+          }
+        }
+        validatedToolCalls.push({
+          id: call.id,
+          name: call.name,
+          args: sanitizedArgs,
+        });
+      }
+
       const rawModelContent = response.candidates?.[0]?.content || {
         role: 'model',
-        parts: toolCalls.map((call: any) => ({
+        parts: validatedToolCalls.map((call) => ({
           functionCall: {
             ...(call.id ? { id: call.id } : {}),
             name: call.name,
@@ -1718,7 +1960,7 @@ app.post('/api/sofia/chat', async (req, res) => {
         model: usedModel,
         fallbackUsed: usedFallback,
         hasFunctionCall: true,
-        toolCalls,
+        toolCalls: validatedToolCalls,
         rawModelContent,
       });
     }
@@ -1766,7 +2008,7 @@ app.post('/api/sofia/chat', async (req, res) => {
 });
 
 // API Route: Agente de Voz Sofia — Restrito exclusivamente à Administração
-app.post('/api/gemini/voice-agent', requireAdminSession, async (req, res) => {
+app.post('/api/gemini/voice-agent', requireAdminSession, sofiaRateLimitMiddleware, async (req, res) => {
   try {
     const verifiedSession = (req as any).verifiedAdminSession as VerifiedSessionPayload | undefined;
     if (!verifiedSession || verifiedSession.isAdmin !== true) {

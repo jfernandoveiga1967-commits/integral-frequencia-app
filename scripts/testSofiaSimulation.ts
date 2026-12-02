@@ -47,7 +47,6 @@ import {
 import {
   executeSofiaTool,
   SofiaToolExecutionContext,
-  clearRecentPdfDownloadCache,
 } from '../src/services/sofiaTools';
 import {
   clearLocalSofiaAuditLogsForTest,
@@ -688,7 +687,6 @@ async function runSimulation() {
   console.log('==================================================================');
 
   clearLocalSofiaAuditLogsForTest();
-  clearRecentPdfDownloadCache();
   clearStoredSofiaAdminAlert();
 
   let mockSaveCalls = 0;
@@ -696,19 +694,19 @@ async function runSimulation() {
     mockSaveCalls++;
   };
 
-  const monitoraCtx: SofiaToolExecutionContext = { ...context, currentUser: monitoraUser, onSaveRecord: noopSaveRecord };
-  const secretariaCtx: SofiaToolExecutionContext = { ...context, currentUser: secretariaUser, onSaveRecord: noopSaveRecord };
-  const anonCtx: SofiaToolExecutionContext = { ...context, currentUser: null, onSaveRecord: noopSaveRecord };
-  const coordCtx: SofiaToolExecutionContext = { ...context, currentUser: coordUser, onSaveRecord: noopSaveRecord };
+  const monitoraCtx: SofiaToolExecutionContext = { ...context, currentUser: monitoraUser, onSaveRecord: noopSaveRecord, skipServerValidation: true };
+  const secretariaCtx: SofiaToolExecutionContext = { ...context, currentUser: secretariaUser, onSaveRecord: noopSaveRecord, skipServerValidation: true };
+  const anonCtx: SofiaToolExecutionContext = { ...context, currentUser: null, onSaveRecord: noopSaveRecord, skipServerValidation: true };
+  const coordCtx: SofiaToolExecutionContext = { ...context, currentUser: coordUser, onSaveRecord: noopSaveRecord, skipServerValidation: true };
 
   // 2ª barreira dentro de executeSofiaTool: nega qualquer não-admin (inclusive leitura)
   const blockedCalls = await Promise.all([
-    executeSofiaTool('consultarFrequenciaHoje', {}, anonCtx),
-    executeSofiaTool('consultarFrequenciaHoje', {}, monitoraCtx),
-    executeSofiaTool('consultarLivroPonto', {}, monitoraCtx),
-    executeSofiaTool('confirmarSaidaAluno', { alunoId: context.students[0].id }, monitoraCtx),
-    executeSofiaTool('cadastrarRefeicaoCardapio', { tipo: 'Almoço', descricao: 'Teste' }, secretariaCtx),
-    executeSofiaTool('gerar_pdf_frequencia', { tipo: 'presentes' }, secretariaCtx),
+    executeSofiaTool('consultarChamada', { data: appState.currentDate }, anonCtx),
+    executeSofiaTool('consultarChamada', { data: appState.currentDate }, monitoraCtx),
+    executeSofiaTool('consultarPontoColaborador', { dataInicio: appState.currentDate, dataFim: appState.currentDate }, monitoraCtx),
+    executeSofiaTool('registrarSaidaAntecipada', { alunoId: context.students[0].id, data: appState.currentDate, horario: '15:00', responsavelAutorizado: 'Mãe' }, monitoraCtx),
+    executeSofiaTool('consultarCardapio', { data: appState.currentDate }, secretariaCtx),
+    executeSofiaTool('consultarFinanceiro', { mes: appState.currentDate.slice(0, 7) }, secretariaCtx),
   ]);
   for (const r of blockedCalls) {
     assert.strictEqual(r.success, false, `Esperava negação na 2ª barreira para ${r.toolName}`);
@@ -717,53 +715,42 @@ async function runSimulation() {
   console.log('- [OK] Segunda barreira dentro de executeSofiaTool: 100% de negação (sem_permissao) para não-admin/nulo.');
 
   // Admin: leitura e escrita funcionando normalmente
-  const t1 = await executeSofiaTool('consultarFrequenciaHoje', {}, coordCtx);
-  const t2 = await executeSofiaTool('gerar_pdf_frequencia', { tipo: 'presentes' }, coordCtx);
-  const t5 = await executeSofiaTool('consultarLivroPonto', {}, coordCtx);
-  const t7 = await executeSofiaTool('analisarDesarranjosDoDia', { foco: 'geral' }, coordCtx);
-  const cAllowFin = await executeSofiaTool('consultarResumoFinanceiro', {}, coordCtx);
+  const t1 = await executeSofiaTool('consultarChamada', { data: appState.currentDate }, coordCtx);
+  const t5 = await executeSofiaTool('consultarPontoColaborador', { dataInicio: appState.currentDate, dataFim: appState.currentDate }, coordCtx);
+  const cAllowFin = await executeSofiaTool('consultarFinanceiro', { mes: appState.currentDate.slice(0, 7) }, coordCtx);
   assert.strictEqual(t1.success, true);
-  assert.strictEqual(t1.data?.presentes, appState.totalPresentesHoje);
-  assert.strictEqual(t2.success, true);
-  assert.strictEqual(t2.data?.totalAlunos, appState.totalPresentesHoje);
+  assert.strictEqual(t1.data?.resumo?.presentes, appState.totalPresentesHoje);
   assert.strictEqual(t5.success, true);
-  assert.strictEqual(t7.success, true);
   assert.strictEqual(cAllowFin.success, true);
-  console.log(`- [OK] Admin ferramentas leitura: presentes=${t1.data?.presentes} === Header (${appState.totalPresentesHoje}), ponto_pendencias=${t5.data?.pendencias?.length}, financeiro=ok`);
+  console.log(`- [OK] Admin ferramentas leitura: presentes=${t1.data?.resumo?.presentes} === Header (${appState.totalPresentesHoje}), ponto_colaboradores=${t5.data?.colaboradores?.length}, financeiro=ok`);
 
-  // Trava de confirmação nas 6 ferramentas críticas
+  // Trava de confirmação explícita em sobrescrita de presença
   mockSaveCalls = 0;
-  const previewCalls = await Promise.all([
-    executeSofiaTool('cadastrarUsuario', { nome: 'Novo Prof', email: 'novoprof@escola.com' }, coordCtx),
-    executeSofiaTool('editarAluno', { alunoId: context.students[0].id, dadosAtualizados: { notes: 'Teste confirmação' } }, coordCtx),
-    executeSofiaTool('alterarAnoLetivoAluno', { alunoId: context.students[0].id, novoAnoLetivo: 2027 }, coordCtx),
-    executeSofiaTool('dispararAlertaWhatsApp', { destinatario: 'coordenacao', mensagem: 'Mensagem crítica' }, coordCtx),
-    executeSofiaTool('registrarFaltaFrequencia', { alunoId: context.students[0].id, justificativa: 'Teste' }, coordCtx),
-    executeSofiaTool('lancarFrequenciaTurma', { turmaId: 'Infantil 1 Azul' }, coordCtx),
-  ]);
-  for (const prev of previewCalls) {
-    assert.strictEqual(prev.success, true);
-    assert.strictEqual(prev.data?.requer_confirmacao, true);
-    assert.strictEqual(prev.data?.confirmado, false);
-    assert.strictEqual(prev.whatsappUrl, undefined);
-  }
-  assert.strictEqual(mockSaveCalls, 0);
-
-  const confirmedFalta = await executeSofiaTool(
-    'registrarFaltaFrequencia',
-    { alunoId: context.students[0].id, justificativa: 'Teste confirmado', confirmado: true },
+  const previewPresenca = await executeSofiaTool(
+    'registrarPresencaAluno',
+    { alunoId: context.students[0].id, data: appState.currentDate, status: 'falta_justificada', observacao: 'Teste confirmação' },
     coordCtx
   );
-  assert.strictEqual(confirmedFalta.success, true);
-  assert.strictEqual(confirmedFalta.data?.requer_confirmacao, undefined);
+  assert.strictEqual(previewPresenca.success, true);
+  assert.strictEqual(previewPresenca.data?.requer_confirmacao, true);
+  assert.strictEqual(previewPresenca.data?.confirmado, false);
+  assert.strictEqual(mockSaveCalls, 0);
+
+  const confirmedPresenca = await executeSofiaTool(
+    'registrarPresencaAluno',
+    { alunoId: context.students[0].id, data: appState.currentDate, status: 'falta_justificada', observacao: 'Teste confirmado', confirmado: true },
+    coordCtx
+  );
+  assert.strictEqual(confirmedPresenca.success, true);
+  assert.strictEqual(confirmedPresenca.data?.requer_confirmacao, undefined);
   assert.strictEqual(mockSaveCalls, 1);
-  console.log('- [OK] Trava de confirmação explícita (confirmado:true) nas 6 ferramentas críticas.');
+  console.log('- [OK] Trava de confirmação explícita (confirmado:true) em sobrescrita.');
 
   // Log de auditoria
   const auditEntries = loadLocalSofiaAuditLogs();
   assert.ok(auditEntries.some((e) => e.outcome === 'negado'));
   assert.ok(auditEntries.some((e) => e.outcome === 'aguardando_confirmacao'));
-  assert.ok(auditEntries.some((e) => e.outcome === 'sucesso' && e.toolName === 'registrarFaltaFrequencia'));
+  assert.ok(auditEntries.some((e) => e.outcome === 'sucesso' && e.toolName === 'registrarPresencaAluno'));
   console.log(`- [OK] Log de auditoria (${auditEntries.length} entradas registradas).`);
 
   // Retry policy (leitura vs escrita)
@@ -780,8 +767,8 @@ async function runSimulation() {
         res.end(JSON.stringify({
           success: true,
           hasFunctionCall: true,
-          toolCalls: [{ id: 'call_write_1', name: 'confirmarSaidaAluno', args: { alunoId: context.students[0].id } }],
-          rawModelContent: { role: 'model', parts: [{ functionCall: { name: 'confirmarSaidaAluno', args: { alunoId: context.students[0].id } } }] },
+          toolCalls: [{ id: 'call_write_1', name: 'registrarSaidaAntecipada', args: { alunoId: context.students[0].id, data: appState.currentDate, horario: '15:00', responsavelAutorizado: 'Mãe', confirmado: true } }],
+          rawModelContent: { role: 'model', parts: [{ functionCall: { name: 'registrarSaidaAntecipada', args: { alunoId: context.students[0].id, data: appState.currentDate, horario: '15:00', responsavelAutorizado: 'Mãe', confirmado: true } } }] },
         }));
         return;
       }
@@ -791,9 +778,9 @@ async function runSimulation() {
       res.end(JSON.stringify({
         success: true,
         hasFunctionCall: false,
-        text: 'Não consegui confirmar a saída agora porque ocorreu uma falha ao salvar. Quer tentar novamente?',
+        text: 'Não consegui registrar a saída agora porque ocorreu uma falha ao salvar. Quer tentar novamente?',
         toolCalls: [],
-        rawModelContent: { role: 'model', parts: [{ text: 'Não consegui confirmar a saída agora porque ocorreu uma falha ao salvar. Quer tentar novamente?' }] },
+        rawModelContent: { role: 'model', parts: [{ text: 'Não consegui registrar a saída agora porque ocorreu uma falha ao salvar. Quer tentar novamente?' }] },
       }));
     });
   });
@@ -801,8 +788,8 @@ async function runSimulation() {
   await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
   const addr = mockServer.address() as any;
   let saveCalls = 0;
-  const writeTestRes = await sendSofiaMessage({
-    message: `Confirma a saída de ${context.students[0].name}`,
+  await sendSofiaMessage({
+    message: `Registra saída antecipada de ${context.students[0].name} às 15:00`,
     history: [],
     context: {
       ...coordCtx,
@@ -818,32 +805,7 @@ async function runSimulation() {
   assert.strictEqual(saveCalls, 1);
   assert.strictEqual(capturedFunctionResponse?.ok, false);
   assert.strictEqual(capturedFunctionResponse?.acao_nao_repetida_automaticamente, true);
-  console.log(`- [OK] Política de retry (${READ_ONLY_SOFIA_TOOLS.size} leitura / ${WRITE_SOFIA_TOOLS.size} escrita, isReadOnly('confirmarSaidaAluno')=${isReadOnlySofiaTool('confirmarSaidaAluno')}): escrita falhou sem auto-retry.`);
-
-  // Bloqueio de download duplicado nos 4 PDFs
-  const pdfCases: Array<{ name: 'gerar_pdf_frequencia' | 'gerarListaChamadaPDF' | 'gerarEspelhoPontoPDF' | 'gerarAutorizacaoEntradaSaidaPDF'; args: Record<string, any> }> = [
-    { name: 'gerar_pdf_frequencia', args: { tipo: 'presentes' } },
-    { name: 'gerarListaChamadaPDF', args: { turmaId: 'Maternal Azul' } },
-    { name: 'gerarEspelhoPontoPDF', args: { colaboradorId: 'usr_carla' } },
-    { name: 'gerarAutorizacaoEntradaSaidaPDF', args: { alunoId: context.students[0].id, motivo: 'atraso', horario: '13:30' } },
-  ];
-  for (const tc of pdfCases) {
-    clearRecentPdfDownloadCache();
-    let downloadTriggerCount = 0;
-    const pdfCtx: SofiaToolExecutionContext = {
-      ...coordCtx,
-      executedDownloadKeys: new Set<string>(),
-      onPdfAutoDownload: () => {
-        downloadTriggerCount++;
-      },
-    };
-    const first = await executeSofiaTool(tc.name, tc.args, pdfCtx);
-    const secondRetry = await executeSofiaTool(tc.name, tc.args, pdfCtx);
-    assert.strictEqual(first.success, true);
-    assert.strictEqual(secondRetry.success, true);
-    assert.strictEqual(downloadTriggerCount, 1);
-  }
-  console.log('- [OK] Proteção contra download duplicado nos 4 PDFs durante retry.');
+  console.log(`- [OK] Política de retry (${READ_ONLY_SOFIA_TOOLS.size} leitura / ${WRITE_SOFIA_TOOLS.size} escrita, isReadOnly('registrarSaidaAntecipada')=${isReadOnlySofiaTool('registrarSaidaAntecipada')}): escrita falhou sem auto-retry.`);
 
   // Alerta persistente da IA + Sino admin
   await resolvePersistentSofiaAdminAlert();

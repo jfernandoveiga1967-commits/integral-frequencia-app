@@ -36,6 +36,11 @@ import { db, deleteSemanarioPlanFromFirestore } from '../../firebase';
 import { SemanarioCard } from './SemanarioCard';
 import { SemanarioModal } from './SemanarioModal';
 import {
+  consumePendingSofiaScreenFilter,
+  SOFIA_SCREEN_FILTER_EVENT,
+  SofiaScreenFilterPayload,
+} from '../../services/sofiaTools';
+import {
   getCategoriesForTurma,
   getScheduleBlocksForTurma,
   generateCuratedProposal,
@@ -201,6 +206,38 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [overviewSearchTerm, setOverviewSearchTerm] = useState<string>('');
+
+  useEffect(() => {
+    const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
+      if (!filtros) return;
+      if (typeof filtros.turma === 'string' && filtros.turma) {
+        setActiveTurma(filtros.turma);
+      }
+      if (typeof filtros.nome === 'string') {
+        setOverviewSearchTerm(filtros.nome);
+        setSearchTerm(filtros.nome);
+      }
+      if (typeof filtros.situacao === 'string' && filtros.situacao) {
+        const sit = filtros.situacao.toLowerCase();
+        if (sit.includes('pend')) setSelectedStatus('pendente');
+        else if (sit.includes('aprov') || sit.includes('concl')) setSelectedStatus('aprovado');
+        else if (sit.includes('rascunh')) setSelectedStatus('rascunho');
+        else if (sit.includes('tod')) setSelectedStatus('all');
+      }
+    };
+
+    applySofiaFilters(consumePendingSofiaScreenFilter('semanario'));
+
+    const onSofiaFilter = (evt: Event) => {
+      const detail = (evt as CustomEvent<SofiaScreenFilterPayload>).detail;
+      if (detail?.tab === 'semanario') {
+        applySofiaFilters(detail.filtros);
+        consumePendingSofiaScreenFilter('semanario');
+      }
+    };
+    window.addEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+    return () => window.removeEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+  }, []);
 
   // Estado local de atividades sincronizado com o Firestore (com atualização reativa imediata via setActivities)
   const [activities, setActivities] = useState<SemanarioPlan[]>(plans);

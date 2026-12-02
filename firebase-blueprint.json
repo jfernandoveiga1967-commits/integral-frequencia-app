@@ -358,22 +358,27 @@
     },
     "SofiaAuditLog": {
       "title": "SofiaAuditLog",
-      "description": "Audit log for Sofia write tool executions and denied attempts",
+      "description": "Audit log for Sofia write tool executions and denied attempts with before/after snapshot",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
+        "origem": { "type": "string", "enum": ["Sofia"] },
         "userId": { "type": "string", "maxLength": 128 },
         "userName": { "type": "string", "maxLength": 128 },
         "userRole": { "type": "string", "maxLength": 64 },
         "userProfile": { "type": "string", "maxLength": 32 },
         "toolName": { "type": "string", "maxLength": 64 },
         "argsSummary": { "type": "object" },
+        "colecao": { "type": "string", "maxLength": 64 },
+        "documentoId": { "type": "string", "maxLength": 160 },
+        "valorAnterior": { "type": "object" },
+        "valorNovo": { "type": "object" },
         "timestamp": { "type": "string", "maxLength": 64 },
         "formattedDateTime": { "type": "string", "maxLength": 64 },
         "outcome": { "type": "string", "enum": ["sucesso", "negado", "erro", "aguardando_confirmacao"] },
         "detail": { "type": "string", "maxLength": 500 }
       },
-      "required": ["id", "userId", "userName", "toolName", "timestamp", "outcome"]
+      "required": ["id", "origem", "userId", "userName", "toolName", "timestamp", "outcome"]
     },
     "SofiaAiAlert": {
       "title": "SofiaAiAlert",

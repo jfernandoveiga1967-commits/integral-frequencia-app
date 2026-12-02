@@ -20,6 +20,11 @@ import { OFFICIAL_2027_BATCH_COUNT, audit2027Students, purgeSurplus2027Students,
 import { resolveOfficialPlanFromStudentSchedule, registerExtraDayAvulso, cancelExtraDayAvulso } from '../services/financialService';
 import { registerDaySwap, cancelDaySwap } from '../services/daySwapService';
 import {
+  consumePendingSofiaScreenFilter,
+  SOFIA_SCREEN_FILTER_EVENT,
+  SofiaScreenFilterPayload,
+} from '../services/sofiaTools';
+import {
   E1ExtractedStudent,
   readE1FileAsText,
   sanitizeE1String,
@@ -1196,6 +1201,32 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   // Filtro Rápido de Origem no Exercício 2027 ('todos' | 'rematriculados' | 'novos' | 'novos_mini' | 'novos_outros')
   const [originFilter, setOriginFilter] = useState<'todos' | 'rematriculados' | 'novos' | 'novos_mini' | 'novos_outros'>('todos');
+
+  useEffect(() => {
+    const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
+      if (!filtros) return;
+      if (typeof filtros.nome === 'string') setSearchTerm(filtros.nome);
+      if (typeof filtros.turma === 'string' && filtros.turma) setSelectedTurma(filtros.turma as TurmaType);
+      if (typeof filtros.situacao === 'string' && filtros.situacao) {
+        const sit = filtros.situacao.toLowerCase();
+        if (sit.includes('inativ') || sit.includes('cancelad')) setStatusFilter('inativos');
+        else if (sit.includes('tod')) setStatusFilter('todos');
+        else if (sit.includes('ativ')) setStatusFilter('ativos');
+      }
+    };
+
+    applySofiaFilters(consumePendingSofiaScreenFilter('alunos'));
+
+    const onSofiaFilter = (evt: Event) => {
+      const detail = (evt as CustomEvent<SofiaScreenFilterPayload>).detail;
+      if (detail?.tab === 'alunos') {
+        applySofiaFilters(detail.filtros);
+        consumePendingSofiaScreenFilter('alunos');
+      }
+    };
+    window.addEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+    return () => window.removeEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+  }, []);
 
   // Helper para verificar se a turma é 6º Ano (conclusão/saída de ciclo escolar)
   const isTurma6Ano = React.useCallback((turma: string = '') => {

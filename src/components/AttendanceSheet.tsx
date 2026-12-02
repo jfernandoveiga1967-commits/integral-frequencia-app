@@ -17,6 +17,11 @@ import { SaveStatusBanner } from './SaveStatusBanner';
 import { playDepartureAlertSound } from '../utils/notificationUtils';
 import { StudentAttendanceItem } from './StudentAttendanceItem';
 import { subscribeAttendanceByDate, getCurrentHHMM } from '../services/attendanceService';
+import {
+  consumePendingSofiaScreenFilter,
+  SOFIA_SCREEN_FILTER_EVENT,
+  SofiaScreenFilterPayload,
+} from '../services/sofiaTools';
 
 export type { AttendanceFilterStatus };
 
@@ -251,6 +256,36 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
   // Estado de filtro de status interativo acionado pelos cards do Resumo do Dia
   const [filterStatus, setFilterStatus] = useState<AttendanceFilterStatus>('TODOS');
   const rosterListRef = React.useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
+      if (!filtros) return;
+      if (typeof filtros.nome === 'string') setSearchTerm(filtros.nome);
+      if (typeof filtros.turma === 'string' && filtros.turma) setSelectedTurma(filtros.turma as TurmaType);
+      if (typeof filtros.data === 'string' && filtros.data && onSelectDate) onSelectDate(filtros.data);
+      if (typeof filtros.situacao === 'string' && filtros.situacao) {
+        const sit = filtros.situacao.toLowerCase();
+        if (sit.includes('present')) setFilterStatus('PRESENTE');
+        else if (sit.includes('falt')) setFilterStatus('FALTA');
+        else if (sit.includes('said')) setFilterStatus('SAIDA_ANTECIPADA');
+        else if (sit.includes('pend')) setFilterStatus('PENDENTE');
+        else if (sit.includes('equip')) setFilterStatus('SEM_EQUIPAMENTO');
+        else if (sit.includes('tod')) setFilterStatus('TODOS');
+      }
+    };
+
+    applySofiaFilters(consumePendingSofiaScreenFilter('frequencia'));
+
+    const onSofiaFilter = (evt: Event) => {
+      const detail = (evt as CustomEvent<SofiaScreenFilterPayload>).detail;
+      if (detail?.tab === 'frequencia') {
+        applySofiaFilters(detail.filtros);
+        consumePendingSofiaScreenFilter('frequencia');
+      }
+    };
+    window.addEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+    return () => window.removeEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+  }, [onSelectDate]);
 
   // Registros recuperados do Firestore específicos para selectedDate (inclusive retroativos)
   const [dateFirestoreRecords, setDateFirestoreRecords] = useState<AttendanceRecord[]>([]);

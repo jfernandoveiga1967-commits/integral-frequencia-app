@@ -1,12 +1,9 @@
 /**
  * sofiaTools.ts
- * Executores de Ferramentas Reais da Assistente Sofia (Colégio Crescer).
- * Todas as ferramentas devolvem APENAS dados estruturados (objetos/números/listas)
- * — sem texto conversacional pré-montado e sem spokenText — para que o modelo
- * redija a resposta final em linguagem natural.
+ * Executores Reais das 16 Ferramentas da Assistente Sofia (12 Leitura + 4 Escrita).
+ * Exclusivo para Administradores. Devolve exclusivamente JSON estruturado.
  */
 
-import jsPDF from 'jspdf';
 import {
   SofiaAgentToolName,
   SofiaToolResult,
@@ -20,73 +17,73 @@ import {
   HolidayItem,
   ActivityItem,
   AppStateSummary,
-  ALL_APP_TAB_IDS,
   TabType,
   DayOfWeek,
   SofiaSecurityProfile,
+  StudentFinancialProfile,
 } from '../types';
-import {
-  generateLivroPontoPDFReport,
-  generateNominalListPDF,
-  generateSofiaFrequenciaPDFReport,
-  generateTermoSaidaAvulsaPDF,
-} from '../utils/pdfGenerator';
-import {
-  calculateMonthlyPontoFinancials,
-  getMonthNameBR,
-  isContinuousShift,
-} from '../utils/pontoUtils';
 import {
   formatDateBR,
   getDayOfWeekFromDate,
   isHolidayOrRecess,
-  isStudentActiveOnDate,
   isStudentScheduledForDate,
   isWeekend,
-  normalizeDayOfWeek,
 } from '../utils/dateUtils';
-import { formatPhoneDisplay } from '../utils/whatsappUtils';
 import {
-  getCurrentActivityForTurma,
-  getNextSlot,
-  extractSlotLimits,
-  normalizeTime,
-} from '../utils/timeUtils';
-import { findMatchingSemanarioPlan } from '../utils/semanarioMatching';
-import { loadMonthlyMenu } from '../utils/cardapioStorage';
-import {
-  loadLocalQuadroAtribuicoes,
-  resolveAtribuicaoForTurma,
-} from '../utils/atribuicoesStorage';
-import { loadSemanarioPlans } from '../utils/storageUtils';
-import { NORMAS_DATA } from '../data/normasData';
-import {
-  isAdmin,
-  isUserActive,
-} from '../utils/authUtils';
-import { getDayOfWeekFullPTBR } from '../utils/sofiaPromptBuilder';
+  calculateDayWorkedMinutes,
+  formatMinutesToHoursAndMinutes,
+  getDayPontoStatus,
+  getEffectiveStartDate,
+  parseContractSchedule,
+  parseTimeToMinutes,
+} from '../utils/pontoUtils';
 import {
   getNowTimeSaoPaulo,
   getTodayISOSaoPaulo,
   getUnifiedSofiaAttendanceMetrics,
+  isJustificadoStatus,
 } from '../utils/frequenciaUtils';
-import { getUsers, saveUser } from './userService';
-import { lancarFrequenciaTurma, normalizeDateInput } from './frequencyService';
-import { createStudent, updateStudent } from './studentService';
-import { cadastrarRefeicaoCardapio as cadastrarRefeicaoCardapioService } from './menuService';
+import { getDayOfWeekFullPTBR } from '../utils/sofiaPromptBuilder';
+import { isAdmin, isUserActive } from '../utils/authUtils';
+import { loadMonthlyMenu } from '../utils/cardapioStorage';
+import { loadLocalQuadroAtribuicoes } from '../utils/atribuicoesStorage';
+import { loadSemanarioPlans, loadPontoRecords, savePontoRecords, loadAttendanceRecords, saveAttendanceRecords } from '../utils/storageUtils';
+import { getQuadroAtribuicoesAtDate, snapshotAssignmentsToTurmaAtribuicoes } from './quadroHistoryService';
+import { getUsers } from './userService';
+import { fetchRecordsDirectFromServer, savePontoRecordToFirestore, saveRecordToFirestore } from '../firebase';
 import {
   loadLocalFinancialProfiles,
   loadLocalFinancialExpenses,
+  loadLocalExtraDays,
   calculateFinancialMetrics,
   buildDefaultFinancialProfile,
 } from './financialService';
 import {
   checkSofiaToolPermission,
   recordSofiaAuditLog,
-  requiresConfirmation,
 } from './sofiaSecurityService';
+import {
+  READ_ONLY_SOFIA_TOOLS,
+  WRITE_SOFIA_TOOLS,
+  validateSofiaToolCallParams,
+} from './sofiaToolValidation';
+import { getSofiaAuthHeaders } from './authSessionService';
 
 export { SOFIA_FUNCTION_DECLARATIONS } from './sofiaToolDeclarations';
+
+export const SOFIA_PENDING_FILTER_STORAGE_KEY = 'crescer_sofia_pending_screen_filter_v1';
+export const SOFIA_SCREEN_FILTER_EVENT = 'sofia-apply-screen-filters';
+
+export interface SofiaScreenFilterPayload {
+  tab: TabType;
+  filtros: {
+    nome?: string;
+    turma?: string;
+    situacao?: string;
+    data?: string;
+  };
+  createdAt: number;
+}
 
 export interface SofiaToolExecutionContext {
   students: Student[];
@@ -105,17 +102,14 @@ export interface SofiaToolExecutionContext {
   activitiesList?: ActivityItem[];
   activeTurmas?: string[];
   onSaveRecord?: (record: Omit<AttendanceRecord, 'id' | 'createdAt'>) => Promise<void> | void;
-  onNavigateTab?: (tab: any) => void;
+  onSavePontoRecord?: (record: PontoRecord) => Promise<void> | void;
+  onNavigateTab?: (tab: TabType) => void;
   onSelectTurma?: (turma: any) => void;
   onSelectDate?: (date: string) => void;
   appState?: AppStateSummary;
-  executedDownloadKeys?: Set<string>;
-  onPdfAutoDownload?: (toolName: SofiaAgentToolName, filename: string) => void;
+  skipServerValidation?: boolean;
 }
 
-/**
- * Normaliza strings para busca insensível a maiúsculas, acentos e pontuações
- */
 export function normalizeStr(str?: string): string {
   return (str || '')
     .trim()
@@ -124,10 +118,34 @@ export function normalizeStr(str?: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
-/**
- * Localiza turma por busca aproximada (Fuzzy Search)
- */
-export function findTurmaFuzzy(turmas: string[], query: string): string | undefined {
+function getStudentStatusNormalized(s: Student): 'ativo' | 'inativo' | 'cancelado' {
+  const raw = normalizeStr(s.status || s.statusMatricula || 'ativo');
+  if (raw === 'inativo') return 'inativo';
+  if (raw === 'cancelado') return 'cancelado';
+  return 'ativo';
+}
+
+function resolveAvailableTurmas(context: SofiaToolExecutionContext): string[] {
+  const set = new Set<string>();
+  (context.activeTurmas || []).forEach((t) => t && set.add(t));
+  (context.students || []).forEach((s) => s?.turma && set.add(s.turma));
+  if (set.size > 0) return Array.from(set);
+  return [
+    'Mini Maternal Azul',
+    'Maternal Azul',
+    'Infantil 1 Azul',
+    'Infantil 1 Laranja',
+    'Infantil 2',
+    '1º Ano Azul',
+    '1º Ano Laranja',
+    '2º Ano Azul',
+    '3º Ano',
+    '4º Ano',
+    '5º Ano',
+  ];
+}
+
+export function findTurmaFuzzy(turmas: string[], query?: string): string | undefined {
   if (!query) return undefined;
   const qNorm = normalizeStr(query);
   if (!qNorm || qNorm === 'todas' || qNorm === 'all' || qNorm === 'todas as turmas') {
@@ -140,330 +158,334 @@ export function findTurmaFuzzy(turmas: string[], query: string): string | undefi
   const sub = turmas.find((t) => normalizeStr(t).includes(qNorm) || qNorm.includes(normalizeStr(t)));
   if (sub) return sub;
 
-  if (qNorm.includes('mini')) {
-    return turmas.find((t) => normalizeStr(t).includes('mini')) || 'Mini Maternal Azul';
-  }
-  if (qNorm.includes('maternal')) {
-    return turmas.find((t) => normalizeStr(t).includes('maternal') && !normalizeStr(t).includes('mini')) || 'Maternal Azul';
-  }
-  if (qNorm.includes('infantil 1') || qNorm.includes('infantil i')) {
-    const azul = qNorm.includes('azul');
-    const laranja = qNorm.includes('laranja');
-    if (azul) {
-      return turmas.find((t) => (normalizeStr(t).includes('infantil 1') || normalizeStr(t).includes('infantil i')) && normalizeStr(t).includes('azul')) || query;
-    }
-    if (laranja) {
-      return turmas.find((t) => (normalizeStr(t).includes('infantil 1') || normalizeStr(t).includes('infantil i')) && normalizeStr(t).includes('laranja')) || query;
-    }
-    return turmas.find((t) => normalizeStr(t).includes('infantil 1') || normalizeStr(t).includes('infantil i')) || query;
-  }
-  if (qNorm.includes('infantil 2') || qNorm.includes('infantil ii')) {
-    return turmas.find((t) => normalizeStr(t).includes('infantil 2') || normalizeStr(t).includes('infantil ii')) || query;
-  }
-  if (qNorm.includes('1') && (qNorm.includes('ano') || qNorm.includes('laranja') || qNorm.includes('azul'))) {
-    if (qNorm.includes('laranja')) {
-      return turmas.find((t) => normalizeStr(t).includes('1') && normalizeStr(t).includes('laranja')) || '1º Ano Laranja';
-    }
-    return turmas.find((t) => normalizeStr(t).includes('1') && normalizeStr(t).includes('ano')) || '1º Ano Azul';
-  }
-  if (qNorm.includes('2') && qNorm.includes('ano')) {
-    return turmas.find((t) => normalizeStr(t).includes('2') && normalizeStr(t).includes('ano')) || '2º Ano Azul';
-  }
-  if (qNorm.includes('3') && qNorm.includes('ano')) {
-    return turmas.find((t) => normalizeStr(t).includes('3') && normalizeStr(t).includes('ano')) || '3º Ano';
-  }
-  if (qNorm.includes('4') && qNorm.includes('ano')) {
-    return turmas.find((t) => normalizeStr(t).includes('4') && normalizeStr(t).includes('ano')) || '4º Ano';
-  }
-  if (qNorm.includes('5') && qNorm.includes('ano')) {
-    return turmas.find((t) => normalizeStr(t).includes('5') && normalizeStr(t).includes('ano')) || '5º Ano';
+  const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
+  if (tokens.length > 0) {
+    const tokenMatch = turmas.find((t) => {
+      const nt = normalizeStr(t);
+      return tokens.every((tk) => nt.includes(tk));
+    });
+    if (tokenMatch) return tokenMatch;
   }
 
   return undefined;
 }
 
-/**
- * Busca todos os alunos candidatos para detectar ambiguidades (homônimos).
- */
-export function findMatchingStudents(students: Student[], query: string, turmaFilter?: string): Student[] {
+export function findMatchingStudents(
+  students: Student[],
+  query: string,
+  turmaFilter?: string,
+  situacaoFilter: 'ativo' | 'inativo' | 'cancelado' | 'todos' = 'todos'
+): Student[] {
   if (!query || !students || students.length === 0) return [];
   const qClean = query.trim();
   const qNorm = normalizeStr(qClean);
-  const tNorm = turmaFilter ? normalizeStr(turmaFilter) : '';
 
-  const activePool = students.filter((s) => (s.status || s.statusMatricula || 'ativo') === 'ativo');
-  const pool = activePool.length > 0 ? activePool : students;
-  const scopedPool = tNorm
-    ? pool.filter((s) => {
-        const st = normalizeStr(s.turma);
-        return st.includes(tNorm) || tNorm.includes(st);
-      })
-    : pool;
-  const effectivePool = scopedPool.length > 0 ? scopedPool : pool;
+  let pool = students.filter((s) => {
+    if (!s) return false;
+    if (situacaoFilter === 'todos') return true;
+    return getStudentStatusNormalized(s) === situacaoFilter;
+  });
 
-  const byId = effectivePool.filter((s) => s.id === qClean);
+  if (turmaFilter) {
+    const tNorm = normalizeStr(turmaFilter);
+    const scoped = pool.filter((s) => {
+      const st = normalizeStr(s.turma);
+      return st === tNorm || st.includes(tNorm) || tNorm.includes(st);
+    });
+    if (scoped.length > 0) pool = scoped;
+    else return [];
+  }
+
+  const byId = pool.filter((s) => s.id === qClean || (s.matricula && s.matricula === qClean));
   if (byId.length > 0) return byId;
 
-  const exactName = effectivePool.filter((s) => normalizeStr(s.name) === qNorm);
+  const exactName = pool.filter((s) => normalizeStr(s.name) === qNorm);
   if (exactName.length > 0) return exactName;
 
-  const substringMatches = effectivePool.filter(
-    (s) => normalizeStr(s.name).includes(qNorm) || qNorm.includes(normalizeStr(s.name))
-  );
-  if (substringMatches.length > 0) return deduplicateMatchedNames(substringMatches);
+  const substringMatches = pool.filter((s) => normalizeStr(s.name).includes(qNorm));
+  if (substringMatches.length > 0) return deduplicateStudents(substringMatches);
 
   const queryTokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
   if (queryTokens.length > 0) {
-    const allTokens = effectivePool.filter((s) => {
+    const allTokens = pool.filter((s) => {
       const sTokens = normalizeStr(s.name).split(/\s+/);
       return queryTokens.every((qt) => sTokens.some((st) => st.startsWith(qt) || st.includes(qt)));
     });
-    if (allTokens.length > 0) return deduplicateMatchedNames(allTokens);
-
-    const firstTokenMatches = effectivePool.filter((s) => {
-      const sTokens = normalizeStr(s.name).split(/\s+/);
-      return sTokens.some((st) => st === queryTokens[0] || st.startsWith(queryTokens[0]));
-    });
-    if (firstTokenMatches.length > 0) return deduplicateMatchedNames(firstTokenMatches);
+    if (allTokens.length > 0) return deduplicateStudents(allTokens);
   }
 
   return [];
 }
 
-function deduplicateMatchedNames(list: Student[]): Student[] {
+function deduplicateStudents(list: Student[]): Student[] {
   const seen = new Set<string>();
   return list.filter((s) => {
-    const k = `${normalizeStr(s.name)}__${normalizeStr(s.turma)}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
+    if (seen.has(s.id)) return false;
+    seen.add(s.id);
     return true;
   });
 }
 
-export function findStudent(students: Student[], query: string): Student | undefined {
-  return findMatchingStudents(students, query)[0];
-}
+function findMatchingUsers(users: UserProfile[], query?: string): UserProfile[] {
+  if (!query) return [];
+  const clean = query.trim();
+  const qNorm = normalizeStr(clean);
 
-async function findCollaborator(query: string, usersList?: UserProfile[]): Promise<UserProfile | undefined> {
-  const users = usersList && usersList.length > 0 ? usersList : await getUsers();
-  const qNorm = normalizeStr(query);
-
-  return users.find(
-    (u) =>
-      u.id === query ||
-      normalizeStr(u.email) === qNorm ||
-      normalizeStr(u.name) === qNorm ||
-      normalizeStr(u.name).includes(qNorm)
+  const byIdOrEmail = users.filter(
+    (u) => u.id === clean || u.uid === clean || normalizeStr(u.email) === qNorm
   );
+  if (byIdOrEmail.length > 0) return byIdOrEmail;
+
+  const exactName = users.filter((u) => normalizeStr(u.name) === qNorm);
+  if (exactName.length > 0) return exactName;
+
+  const subMatches = users.filter((u) => normalizeStr(u.name).includes(qNorm));
+  if (subMatches.length > 0) return subMatches;
+
+  const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 2);
+  if (tokens.length > 0) {
+    return users.filter((u) => {
+      const uTokens = normalizeStr(u.name).split(/\s+/);
+      return tokens.every((qt) => uTokens.some((ut) => ut.startsWith(qt) || ut.includes(qt)));
+    });
+  }
+
+  return [];
 }
 
-function resolveDateArg(raw?: string, fallback?: string): string {
-  const base = fallback || getTodayISOSaoPaulo();
-  if (!raw) return base;
-  const clean = normalizeStr(raw);
-  if (clean === 'hoje') return getTodayISOSaoPaulo();
-  if (clean === 'ontem') {
-    const d = new Date(`${base}T12:00:00`);
-    d.setDate(d.getDate() - 1);
-    return d.toISOString().split('T')[0];
+function paginateItems<T>(items: T[], pagina: number = 1, pageSize: number = 25): {
+  items: T[];
+  total: number;
+  pagina: number;
+  totalPaginas: number;
+  temMais: boolean;
+} {
+  const total = items.length;
+  const totalPaginas = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, Math.floor(pagina || 1)), totalPaginas);
+  const start = (safePage - 1) * pageSize;
+  const sliced = items.slice(start, start + pageSize);
+  return {
+    items: sliced,
+    total,
+    pagina: safePage,
+    totalPaginas,
+    temMais: safePage < totalPaginas,
+  };
+}
+
+function formatStudentSummary(s: Student) {
+  const situacao = getStudentStatusNormalized(s);
+  return {
+    id: s.id,
+    matricula: s.matricula || null,
+    nome: s.name,
+    turma: s.turma,
+    anoLetivo: s.anoLetivo || 2026,
+    situacao,
+    tipoContrato: s.tipoContrato || 'regular',
+    planoContratual: s.planoContratual || null,
+    diasFrequencia: s.diasFrequencia || s.diasContratados || [],
+    horarioSaida: s.horarioSaida || s.horarioPermanenciaLimite || null,
+    tipoSaida: s.tipoSaida || 'PAIS',
+    nomeCondutor: s.nomeCondutor || null,
+    dataInativacao: s.inactivationDate || null,
+    motivoInativacao: s.inactivationReason || null,
+  };
+}
+
+function enumerateDatesBetween(startISO: string, endISO: string, maxDays = 62): string[] {
+  const out: string[] = [];
+  const cur = new Date(`${startISO}T12:00:00Z`);
+  const end = new Date(`${endISO}T12:00:00Z`);
+  let count = 0;
+  while (cur <= end && count < maxDays) {
+    out.push(cur.toISOString().slice(0, 10));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    count++;
   }
-  if (clean === 'anteontem') {
-    const d = new Date(`${base}T12:00:00`);
-    d.setDate(d.getDate() - 2);
-    return d.toISOString().split('T')[0];
+  return out;
+}
+
+function getMondayToFridayDatesForWeekParam(semanaParam?: string, fallbackDate?: string): string[] {
+  const clean = (semanaParam || '').trim();
+  const base = fallbackDate || getTodayISOSaoPaulo();
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    const dt = new Date(`${clean}T12:00:00Z`);
+    const day = dt.getUTCDay();
+    const diffToMonday = day === 0 ? -6 : 1 - day;
+    dt.setUTCDate(dt.getUTCDate() + diffToMonday);
+    return Array.from({ length: 5 }, (_, i) => {
+      const d = new Date(dt);
+      d.setUTCDate(dt.getUTCDate() + i);
+      return d.toISOString().slice(0, 10);
+    });
   }
-  if (clean === 'amanha') {
-    const d = new Date(`${base}T12:00:00`);
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().split('T')[0];
+
+  const weekMatch = clean.match(/^(\d{4})-W(\d{1,2})$/i);
+  if (weekMatch) {
+    const year = Number(weekMatch[1]);
+    const week = Number(weekMatch[2]);
+    const jan4 = new Date(Date.UTC(year, 0, 4, 12, 0, 0));
+    const jan4Day = jan4.getUTCDay() || 7;
+    const monday1 = new Date(jan4);
+    monday1.setUTCDate(jan4.getUTCDate() - jan4Day + 1 + (week - 1) * 7);
+    return Array.from({ length: 5 }, (_, i) => {
+      const d = new Date(monday1);
+      d.setUTCDate(monday1.getUTCDate() + i);
+      return d.toISOString().slice(0, 10);
+    });
   }
-  return normalizeDateInput(String(raw)) || base;
+
+  const ref = new Date(`${base}T12:00:00Z`);
+  const refDay = ref.getUTCDay();
+  const diff = refDay === 0 ? -6 : 1 - refDay;
+  if (normalizeStr(clean).includes('passada')) {
+    ref.setUTCDate(ref.getUTCDate() + diff - 7);
+  } else if (normalizeStr(clean).includes('proxima')) {
+    ref.setUTCDate(ref.getUTCDate() + diff + 7);
+  } else {
+    ref.setUTCDate(ref.getUTCDate() + diff);
+  }
+  return Array.from({ length: 5 }, (_, i) => {
+    const d = new Date(ref);
+    d.setUTCDate(ref.getUTCDate() + i);
+    return d.toISOString().slice(0, 10);
+  });
+}
+
+function resolveMonthKey(mesInput: string, todayISO: string): string {
+  const clean = (mesInput || '').trim();
+  if (/^\d{4}-(0[1-9]|1[0-2])$/.test(clean)) return clean;
+
+  const brMatch = clean.match(/^(0?[1-9]|1[0-2])\/(\d{4})$/);
+  if (brMatch) {
+    return `${brMatch[2]}-${brMatch[1].padStart(2, '0')}`;
+  }
+
+  const year = todayISO.slice(0, 4);
+  if (/^(0?[1-9]|1[0-2])$/.test(clean)) {
+    return `${year}-${clean.padStart(2, '0')}`;
+  }
+
+  const norm = normalizeStr(clean);
+  if (norm === 'atual' || norm === 'mes_atual') {
+    return todayISO.slice(0, 7);
+  }
+
+  const monthNames = [
+    'janeiro', 'fevereiro', 'marco', 'abril', 'maio', 'junho',
+    'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro',
+  ];
+  const idx = monthNames.findIndex((m) => norm.startsWith(m));
+  if (idx !== -1) {
+    const yearInStr = norm.match(/\b(20\d{2})\b/);
+    return `${yearInStr ? yearInStr[1] : year}-${String(idx + 1).padStart(2, '0')}`;
+  }
+
+  return todayISO.slice(0, 7);
 }
 
 function buildWeekInfoFromDate(dateStr: string): { year: number; weekNumber: number } {
-  const parsed = new Date(`${dateStr}T12:00:00`);
-  const year = parsed.getFullYear() || new Date().getFullYear();
-  const firstJan = new Date(year, 0, 1);
+  const parsed = new Date(`${dateStr}T12:00:00Z`);
+  const year = parsed.getUTCFullYear() || new Date().getFullYear();
+  const firstJan = new Date(Date.UTC(year, 0, 1, 12, 0, 0));
   const pastDays = (parsed.getTime() - firstJan.getTime()) / 86400000;
-  const weekNumber = Math.max(1, Math.ceil((pastDays + firstJan.getDay() + 1) / 7)) || 1;
+  const weekNumber = Math.max(1, Math.ceil((pastDays + firstJan.getUTCDay() + 1) / 7)) || 1;
   return { year, weekNumber };
 }
 
-function generateAutorizacaoPDFBlob(params: {
-  student: Student;
-  motivo: 'atraso' | 'saida_antecipada';
-  horario: string;
-  data: string;
-  justificativa?: string;
-  emissor?: string;
-}): { filename: string; blobUrl: string; download: () => void } {
-  const JsPDFCtor: any = (jsPDF as any)?.jsPDF || (jsPDF as any)?.default || jsPDF;
-  const pdfDoc = new JsPDFCtor({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: 'a4',
-  });
+function resolveTargetScreenTab(telaInput: string): TabType | null {
+  const norm = normalizeStr(telaInput);
+  if (!norm) return null;
 
-  const isAtraso = params.motivo === 'atraso';
-  const tipoTitulo = isAtraso
-    ? 'AUTORIZAÇÃO DE ENTRADA COM ATRASO'
-    : 'AUTORIZAÇÃO DE SAÍDA ANTECIPADA';
-
-  pdfDoc.setFillColor(15, 23, 42);
-  pdfDoc.rect(0, 0, 210, 36, 'F');
-
-  pdfDoc.setTextColor(255, 255, 255);
-  pdfDoc.setFont('helvetica', 'bold');
-  pdfDoc.setFontSize(16);
-  pdfDoc.text('COLÉGIO CRESCER • PROGRAMA INTEGRAL', 105, 16, { align: 'center' });
-
-  pdfDoc.setFontSize(11);
-  pdfDoc.setFont('helvetica', 'normal');
-  pdfDoc.setTextColor(203, 213, 225);
-  pdfDoc.text('Protocolo de Registro e Controle Institucional de Portaria', 105, 25, { align: 'center' });
-
-  pdfDoc.setFillColor(241, 245, 249);
-  pdfDoc.rect(15, 44, 180, 14, 'F');
-  pdfDoc.setDrawColor(203, 213, 225);
-  pdfDoc.rect(15, 44, 180, 14, 'S');
-
-  pdfDoc.setTextColor(30, 41, 59);
-  pdfDoc.setFont('helvetica', 'bold');
-  pdfDoc.setFontSize(12);
-  pdfDoc.text(tipoTitulo, 105, 53, { align: 'center' });
-
-  let y = 70;
-  const lineSpacing = 11;
-  pdfDoc.setFontSize(10);
-  pdfDoc.setTextColor(71, 85, 105);
-
-  const drawField = (label: string, value: string) => {
-    pdfDoc.setFont('helvetica', 'bold');
-    pdfDoc.text(`${label}:`, 20, y);
-    pdfDoc.setFont('helvetica', 'normal');
-    pdfDoc.setTextColor(15, 23, 42);
-    pdfDoc.text(value, 65, y);
-    pdfDoc.setTextColor(71, 85, 105);
-    y += lineSpacing;
+  const directMap: Record<string, TabType> = {
+    momento: 'momento',
+    frequencia: 'frequencia',
+    chamada: 'frequencia',
+    semanario: 'semanario',
+    ponto: 'ponto',
+    cardapio: 'cardapio',
+    refeicoes: 'cardapio',
+    alunos: 'alunos',
+    turmas: 'alunos',
+    financeiro: 'financeiro',
+    relatorio: 'relatorio',
+    relatorios: 'relatorio',
+    biblioteca: 'biblioteca',
+    usuarios: 'usuarios',
+    manual: 'manual',
+    normas: 'manual',
   };
+  if (directMap[norm]) return directMap[norm];
 
-  const protocolo = `AUT-${Date.now().toString().slice(-6)}`;
-  drawField('Número do Protocolo', protocolo);
-  drawField('Nome do Aluno(a)', params.student.name);
-  drawField('Turma', params.student.turma || 'Programa Integral');
-  drawField('Data', formatDateBR(params.data));
-  drawField('Horário', params.horario);
-  drawField('Tipo', isAtraso ? 'Entrada com Atraso' : 'Saída Antecipada');
-  drawField('Motivo', params.justificativa || 'Autorizado pela Coordenação do Integral');
-  drawField('Registrado por', params.emissor || 'Sofia • Integral Crescer');
+  if (norm.includes('aluno') || norm.includes('turma') || norm.includes('inativo') || norm.includes('cancelad')) return 'alunos';
+  if (norm.includes('ponto') || norm.includes('colaborador') || norm.includes('folha')) return 'ponto';
+  if (norm.includes('chamad') || norm.includes('frequenc') || norm.includes('presenc') || norm.includes('saida')) return 'frequencia';
+  if (norm.includes('semanar') || norm.includes('planej')) return 'semanario';
+  if (norm.includes('financ') || norm.includes('mensal') || norm.includes('dre') || norm.includes('despes')) return 'financeiro';
+  if (norm.includes('cardap') || norm.includes('refeic') || norm.includes('almoc') || norm.includes('culinar')) return 'cardapio';
+  if (norm.includes('moment') || norm.includes('agora') || norm.includes('atividade')) return 'momento';
+  if (norm.includes('relat')) return 'relatorio';
+  if (norm.includes('bibliotec')) return 'biblioteca';
+  if (norm.includes('usuar') || norm.includes('equipe') || norm.includes('permiss')) return 'usuarios';
+  if (norm.includes('manual') || norm.includes('norma')) return 'manual';
 
-  y += 6;
-  pdfDoc.setFillColor(248, 250, 252);
-  pdfDoc.setDrawColor(226, 232, 240);
-  pdfDoc.roundedRect(15, y, 180, 36, 3, 3, 'FD');
+  return null;
+}
 
-  pdfDoc.setFontSize(9);
-  pdfDoc.setFont('helvetica', 'italic');
-  pdfDoc.setTextColor(71, 85, 105);
-  const termo =
-    'O presente documento atesta o registro formal junto à Portaria e Coordenação do Programa Integral, em conformidade com as normas de segurança institucional do Colégio Crescer.';
-  pdfDoc.text(pdfDoc.splitTextToSize(termo, 170), 20, y + 10);
-
-  y += 65;
-  pdfDoc.setDrawColor(148, 163, 184);
-  pdfDoc.line(25, y, 95, y);
-  pdfDoc.line(115, y, 185, y);
-
-  pdfDoc.setFontSize(9);
-  pdfDoc.setFont('helvetica', 'normal');
-  pdfDoc.setTextColor(51, 65, 85);
-  pdfDoc.text('Assinatura do Responsável', 60, y + 6, { align: 'center' });
-  pdfDoc.text('Visto da Coordenação do Integral', 150, y + 6, { align: 'center' });
-
-  const filename = `Autorizacao_${params.motivo}_${params.student.name.replace(/\s+/g, '_')}_${params.data}.pdf`;
-  let blobUrl = '';
+export function consumePendingSofiaScreenFilter(tab: TabType): SofiaScreenFilterPayload['filtros'] | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const blob = pdfDoc.output('blob');
-    blobUrl =
-      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-        ? URL.createObjectURL(blob)
-        : '';
+    const raw = sessionStorage.getItem(SOFIA_PENDING_FILTER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SofiaScreenFilterPayload;
+    if (!parsed || parsed.tab !== tab) return null;
+    if (Date.now() - Number(parsed.createdAt || 0) > 15_000) {
+      sessionStorage.removeItem(SOFIA_PENDING_FILTER_STORAGE_KEY);
+      return null;
+    }
+    sessionStorage.removeItem(SOFIA_PENDING_FILTER_STORAGE_KEY);
+    return parsed.filtros || {};
   } catch {
-    blobUrl = '';
+    return null;
   }
-
-  const download = () => {
-    if (typeof document !== 'undefined') {
-      try {
-        pdfDoc.save(filename);
-      } catch {}
-    }
-  };
-
-  return { filename, blobUrl, download };
 }
 
-// ===========================================================================
-// GUARDA IDEMPOTENTE CONTRA DOWNLOAD DUPLICADO DE PDF EM RETRIES
-// ===========================================================================
-const PDF_DOWNLOAD_DEDUP_TTL_MS = 10_000;
-const recentPdfDownloads = new Map<string, number>();
-
-export function clearRecentPdfDownloadCache(): void {
-  recentPdfDownloads.clear();
-}
-
-export function triggerIdempotentPdfDownload(
+async function validateWriteToolOnServerIfBrowser(
   toolName: SofiaAgentToolName,
-  filename: string,
-  downloadFn?: () => void,
-  context?: SofiaToolExecutionContext
-): boolean {
-  const key = `${toolName}::${filename}`;
-  const now = Date.now();
+  args: Record<string, any>,
+  context: SofiaToolExecutionContext
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  if (context.skipServerValidation) return { ok: true };
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return { ok: true };
+  if (!WRITE_SOFIA_TOOLS.has(toolName)) return { ok: true };
 
-  for (const [k, ts] of recentPdfDownloads.entries()) {
-    if (now - ts > PDF_DOWNLOAD_DEDUP_TTL_MS) {
-      recentPdfDownloads.delete(k);
+  try {
+    const res = await fetch('/api/sofia/validate-tool', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getSofiaAuthHeaders(),
+      },
+      body: JSON.stringify({ toolName, args }),
+    });
+    if (res.ok) return { ok: true };
+    const parsed = await res.json().catch(() => null);
+    if (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 429) {
+      return {
+        ok: false,
+        status: res.status,
+        error: parsed?.error || `Validação rejeitada pelo servidor (HTTP ${res.status}).`,
+      };
     }
+    return { ok: true };
+  } catch {
+    return { ok: true };
   }
-
-  if (context?.executedDownloadKeys?.has(key) || recentPdfDownloads.has(key)) {
-    return false;
-  }
-
-  context?.executedDownloadKeys?.add(key);
-  recentPdfDownloads.set(key, now);
-
-  if (typeof document !== 'undefined' && typeof downloadFn === 'function') {
-    try {
-      downloadFn();
-    } catch {}
-  }
-
-  if (context?.onPdfAutoDownload) {
-    try {
-      context.onPdfAutoDownload(toolName, filename);
-    } catch {}
-  }
-
-  return true;
 }
-
-const AUDITED_WRITE_TOOLS = new Set<SofiaAgentToolName>([
-  'confirmarSaidaAluno',
-  'registrarSaidaAntecipada',
-  'registrarFaltaFrequencia',
-  'lancarFrequenciaTurma',
-  'cadastrarAluno',
-  'editarAluno',
-  'alterarAnoLetivoAluno',
-  'cadastrarUsuario',
-  'cadastrarRefeicaoCardapio',
-  'dispararAlertaWhatsApp',
-  'gerarTermoSaidaAvulsa',
-  'navegarModulo',
-]);
 
 function buildPermissionDeniedResult(
   toolName: SofiaAgentToolName,
@@ -473,20 +495,24 @@ function buildPermissionDeniedResult(
   return {
     toolName,
     success: false,
-    error: reason || 'Você não tem permissão para realizar esta ação. Procure a coordenação.',
+    error: reason || 'Acesso restrito: a assistente Sofia é habilitada exclusivamente para administradores.',
     data: {
       ok: false,
       motivo: 'sem_permissao',
       perfil: profile || 'desconhecido',
-      instrucao:
-        'Explique com gentileza que esta ação não está disponível para o perfil atual do usuário e sugira procurar a coordenação.',
     },
   };
 }
 
-function buildConfirmationPromptResult(
+function buildConfirmationResult(
   toolName: SofiaAgentToolName,
-  resumoAcao: Record<string, any>
+  params: {
+    colecao: string;
+    documentoId: string;
+    valorAnterior: Record<string, any>;
+    valorNovo: Record<string, any>;
+    resumoLegivel: string;
+  }
 ): SofiaToolResult {
   return {
     toolName,
@@ -495,34 +521,25 @@ function buildConfirmationPromptResult(
       ok: true,
       requer_confirmacao: true,
       confirmado: false,
-      acao: toolName,
-      resumo_acao: resumoAcao,
-      pergunta_sugerida: 'Confirma?',
+      colecao: params.colecao,
+      documentoId: params.documentoId,
+      valorAnterior: params.valorAnterior,
+      valorNovo: params.valorNovo,
+      resumo_acao: params.resumoLegivel,
       instrucao:
-        'Ação NÃO executada ainda. Apresente um resumo claro do que será feito e pergunte "Confirma?". Só chame novamente com confirmado: true se o usuário confirmar na próxima mensagem.',
+        'Ação NÃO executada ainda porque já existe registro anterior. Informe exatamente o valorAnterior e o valorNovo ao administrador e pergunte "Confirma?". Só chame novamente com confirmado: true após confirmação explícita.',
     },
   };
 }
 
-function resolveAvailableTurmas(context: SofiaToolExecutionContext): string[] {
-  if (context.activeTurmas && context.activeTurmas.length > 0) {
-    return context.activeTurmas;
-  }
-  const fromStudents = Array.from(new Set((context.students || []).map((s) => s.turma).filter(Boolean)));
-  if (fromStudents.length > 0) return fromStudents;
-  return ['Mini Maternal Azul', 'Maternal Azul', '1º Ano Azul', '1º Ano Laranja', '2º Ano Azul', '3º Ano', '4º Ano', '5º Ano'];
-}
-
-/**
- * Executor Central das Ferramentas da Sofia com RBAC em código, Confirmação e Auditoria.
- * Devolve apenas dados estruturados (sem frases prontas ou spokenText).
- */
 export async function executeSofiaTool(
   toolName: SofiaAgentToolName,
   args: Record<string, any>,
   context: SofiaToolExecutionContext
 ): Promise<SofiaToolResult> {
   const safeArgs = args || {};
+
+  // 1. Barreira de perfil administrador
   const permCheck = checkSofiaToolPermission({
     toolName,
     args: safeArgs,
@@ -535,1861 +552,1596 @@ export async function executeSofiaTool(
       args: safeArgs,
       currentUser: context.currentUser,
       outcome: 'negado',
-      detail: permCheck.reason || 'Acesso negado (não administrador)',
+      detail: permCheck.reason || 'Acesso restrito a administradores',
     });
     return buildPermissionDeniedResult(toolName, permCheck.reason, permCheck.profile);
   }
 
-  let result: SofiaToolResult;
-  try {
-    result = await executeSofiaToolCore(toolName, safeArgs, context, permCheck.profile);
-  } catch (err: any) {
-    if (AUDITED_WRITE_TOOLS.has(toolName)) {
+  // 2. Validação estrita de nome da ferramenta e tipos/formatos de parâmetros
+  const validation = validateSofiaToolCallParams(toolName, safeArgs);
+  if (!validation.valid) {
+    if (WRITE_SOFIA_TOOLS.has(toolName)) {
       await recordSofiaAuditLog({
         toolName,
         args: safeArgs,
         currentUser: context.currentUser,
         outcome: 'erro',
-        detail: err?.message || 'Erro inesperado durante a execução da ferramenta',
+        detail: validation.error || 'Parâmetros inválidos',
       });
     }
-    throw err;
+    return {
+      toolName,
+      success: false,
+      error: validation.error || 'Parâmetros inválidos.',
+      data: { ok: false, motivo: 'parametros_invalidos', erro: validation.error },
+    };
   }
 
-  if (result.data?.motivo === 'sem_permissao') {
-    await recordSofiaAuditLog({
-      toolName,
-      args: safeArgs,
-      currentUser: context.currentUser,
-      outcome: 'negado',
-      detail: result.error || 'Acesso negado na validação de escopo',
-    });
-  } else if (AUDITED_WRITE_TOOLS.has(toolName)) {
-    const outcome = result.data?.requer_confirmacao
-      ? 'aguardando_confirmacao'
-      : result.success
-      ? 'sucesso'
-      : 'erro';
-    await recordSofiaAuditLog({
-      toolName,
-      args: safeArgs,
-      currentUser: context.currentUser,
-      outcome,
-      detail:
-        result.error ||
-        (result.data?.requer_confirmacao
-          ? 'Aguardando confirmação explícita do usuário'
-          : 'Ação concluída com sucesso'),
-    });
+  const sanitizedArgs = validation.sanitizedArgs || safeArgs;
+
+  // 3. Para ações de escrita no navegador, valida também no endpoint protegido do servidor
+  if (WRITE_SOFIA_TOOLS.has(toolName)) {
+    const serverCheck = await validateWriteToolOnServerIfBrowser(toolName, sanitizedArgs, context);
+    if (!serverCheck.ok) {
+      await recordSofiaAuditLog({
+        toolName,
+        args: sanitizedArgs,
+        currentUser: context.currentUser,
+        outcome: serverCheck.status === 403 ? 'negado' : 'erro',
+        detail: serverCheck.error || 'Bloqueado na validação do servidor',
+      });
+      return {
+        toolName,
+        success: false,
+        error: serverCheck.error,
+        data: {
+          ok: false,
+          motivo: serverCheck.status === 403 ? 'sem_permissao' : 'validacao_servidor',
+          erro: serverCheck.error,
+        },
+      };
+    }
   }
 
-  return result;
+  return executeSofiaToolCore(toolName, sanitizedArgs, context);
 }
 
 async function executeSofiaToolCore(
   toolName: SofiaAgentToolName,
   args: Record<string, any>,
-  context: SofiaToolExecutionContext,
-  securityProfile: SofiaSecurityProfile
+  context: SofiaToolExecutionContext
 ): Promise<SofiaToolResult> {
   const todaySaoPaulo = getTodayISOSaoPaulo();
-  const baseDate = context.selectedDate || todaySaoPaulo;
-  const isUserAdmin = securityProfile === 'coordenador' || isAdmin(context.currentUser);
   const availableTurmas = resolveAvailableTurmas(context);
+  const allStudents = context.students || [];
+  const allRecords = context.records || [];
+  const allUsers = context.users && context.users.length > 0 ? context.users : await getUsers();
+  const allPontoRecords = context.pontoRecords || loadPontoRecords();
 
   switch (toolName) {
-    // -------------------------------------------------------------------
-    // consultarFrequenciaHoje(turma?, listarNomes?) — Fonte Única de Verdade
-    // -------------------------------------------------------------------
-    case 'consultarFrequenciaHoje': {
-      const targetDate = todaySaoPaulo;
+    // =========================================================================
+    // 1. buscarAluno
+    // =========================================================================
+    case 'buscarAluno': {
       const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
+        ? findTurmaFuzzy(availableTurmas, args.turma) || args.turma
         : undefined;
-
-      const metrics = getUnifiedSofiaAttendanceMetrics({
-        dateStr: targetDate,
-        students: context.students || [],
-        records: context.records || [],
-        turmaFilter: matchedTurma,
-        activeTurmas: availableTurmas,
-      });
-
-      const includeNames = Boolean(args.listarNomes) || Boolean(matchedTurma);
-      const presentesList = metrics.consolidated.studentDetails
-        .filter((d) => d.category === 'PRESENTE')
-        .map((d) => ({ nome: d.student.name, turma: d.student.turma, status: d.rawStatus || 'presente' }));
-      const faltasList = metrics.consolidated.studentDetails
-        .filter((d) => d.category === 'FALTA')
-        .map((d) => ({ nome: d.student.name, turma: d.student.turma, observacao: d.record?.observation || null }));
-      const justificadosList = metrics.consolidated.studentDetails
-        .filter((d) => d.category === 'JUSTIFICADO')
-        .map((d) => ({ nome: d.student.name, turma: d.student.turma, observacao: d.record?.observation || null }));
-      const pendentesList = metrics.consolidated.pendingStudents.map((s) => ({
-        nome: s.name,
-        turma: s.turma,
-      }));
+      const situacao = (args.situacao || 'todos').toLowerCase() as 'ativo' | 'inativo' | 'cancelado' | 'todos';
+      const matches = findMatchingStudents(allStudents, args.nome, matchedTurma, situacao);
+      const paged = paginateItems(matches.map(formatStudentSummary), args.pagina || 1, 25);
 
       return {
         toolName,
         success: true,
         data: {
-          data: metrics.data,
-          data_formatada: formatDateBR(metrics.data),
-          dia_semana: getDayOfWeekFullPTBR(metrics.data),
-          turma: metrics.turma,
-          presentes: metrics.presentes,
-          faltas: metrics.faltas,
-          justificados: metrics.justificados,
-          saidas_antecipadas: metrics.saidas_antecipadas,
-          sem_equipamento: metrics.sem_equipamento,
-          esperados: metrics.esperados,
-          total_matriculados: metrics.total_matriculados,
-          alunos_pendentes_chamada: metrics.alunos_pendentes_qtd,
-          turmas_com_chamada_pendente: metrics.turmas_com_chamada_pendente,
-          atualizado_em: metrics.atualizado_em,
-          ...(includeNames
-            ? {
-                alunos_presentes: presentesList.slice(0, 60),
-                alunos_presentes_omitidos: Math.max(0, presentesList.length - 60),
-                alunos_faltantes: faltasList,
-                alunos_justificados: justificadosList,
-                alunos_pendentes_preview: pendentesList.slice(0, 30),
-              }
-            : {
-                alunos_faltantes: faltasList.slice(0, 30),
-              }),
+          consulta: { nome: args.nome, turma: matchedTurma || null, situacao },
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          alunos: paged.items,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // obterResumoFrequenciaPorData(data?, turma?) — Mesma query unificada
-    // -------------------------------------------------------------------
-    case 'obterResumoFrequenciaPorData': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
+    // =========================================================================
+    // 2. listarAlunosPorTurma
+    // =========================================================================
+    case 'listarAlunosPorTurma': {
+      const matchedTurma = findTurmaFuzzy(availableTurmas, args.turma) || args.turma;
+      const situacao = (args.situacao || 'ativo').toLowerCase() as 'ativo' | 'inativo' | 'cancelado' | 'todos';
+      const tNorm = normalizeStr(matchedTurma);
+
+      const filtered = allStudents
+        .filter((s) => {
+          const stNorm = normalizeStr(s.turma);
+          const turmaOk = stNorm === tNorm || stNorm.includes(tNorm) || tNorm.includes(stNorm);
+          if (!turmaOk) return false;
+          if (situacao === 'todos') return true;
+          return getStudentStatusNormalized(s) === situacao;
+        })
+        .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'));
+
+      const paged = paginateItems(filtered.map(formatStudentSummary), args.pagina || 1, 30);
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          turma: matchedTurma,
+          situacao,
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          alunos: paged.items,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 3. listarAlunosInativos
+    // =========================================================================
+    case 'listarAlunosInativos': {
       const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
+        ? findTurmaFuzzy(availableTurmas, args.turma) || args.turma
         : undefined;
+      const tNorm = matchedTurma ? normalizeStr(matchedTurma) : '';
+
+      let inativos = allStudents.filter((s) => {
+        const sit = getStudentStatusNormalized(s);
+        if (sit !== 'inativo' && sit !== 'cancelado') return false;
+        if (tNorm) {
+          const stNorm = normalizeStr(s.turma);
+          if (stNorm !== tNorm && !stNorm.includes(tNorm) && !tNorm.includes(stNorm)) return false;
+        }
+        return true;
+      });
+
+      if (args.periodo) {
+        const p = String(args.periodo).trim();
+        const pNorm = normalizeStr(p);
+        const currentMonth = todaySaoPaulo.slice(0, 7);
+
+        inativos = inativos.filter((s) => {
+          const dt = (s.inactivationDate || s.updatedAt?.slice(0, 10) || '').trim();
+          if (pNorm === 'mes_atual' || pNorm === 'atual' || pNorm === 'este mes') {
+            return dt.startsWith(currentMonth);
+          }
+          if (/^\d{4}-\d{2}$/.test(p)) {
+            return dt.startsWith(p);
+          }
+          if (/^\d{4}$/.test(p)) {
+            return dt.startsWith(p) || String(s.anoLetivo || '') === p;
+          }
+          const rangeMatch = p.match(/^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$/);
+          if (rangeMatch) {
+            return Boolean(dt && dt >= rangeMatch[1] && dt <= rangeMatch[2]);
+          }
+          return true;
+        });
+      }
+
+      inativos.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'));
+
+      const formatted = inativos.map((s) => ({
+        id: s.id,
+        nome: s.name,
+        turma: s.turma,
+        anoLetivo: s.anoLetivo || 2026,
+        situacao: getStudentStatusNormalized(s),
+        dataInativacao: s.inactivationDate || null,
+        diasPlanoContratado: (s.diasFrequencia || s.diasContratados || []).join(', ') || s.planoContratual || null,
+        planoContratual: s.planoContratual || null,
+        motivo: s.inactivationReason || null,
+      }));
+
+      const paged = paginateItems(formatted, args.pagina || 1, 30);
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          periodo: args.periodo || null,
+          turma: matchedTurma || 'TODAS',
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          alunos: paged.items,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 4. consultarChamada
+    // =========================================================================
+    case 'consultarChamada': {
+      const targetDate = args.data;
+      const matchedTurma = args.turma
+        ? findTurmaFuzzy(availableTurmas, args.turma) || args.turma
+        : undefined;
+
+      let effectiveRecords = allRecords;
+      const hasForDate = effectiveRecords.some(
+        (r) => r.date === targetDate || (r as any).data === targetDate
+      );
+      if (!hasForDate && typeof window !== 'undefined') {
+        try {
+          const remote = await fetchRecordsDirectFromServer(targetDate);
+          if (remote && remote.length > 0) {
+            effectiveRecords = [...effectiveRecords, ...remote];
+          }
+        } catch {
+          // segue com estado local
+        }
+      }
 
       const metrics = getUnifiedSofiaAttendanceMetrics({
         dateStr: targetDate,
-        students: context.students || [],
-        records: context.records || [],
+        students: allStudents,
+        records: effectiveRecords,
         turmaFilter: matchedTurma,
         activeTurmas: availableTurmas,
       });
-
-      const faltantes = metrics.consolidated.studentDetails
-        .filter((d) => d.category === 'FALTA' || d.category === 'JUSTIFICADO')
-        .map((d) => ({
-          nome: d.student.name,
-          turma: d.student.turma,
-          tipo: d.category === 'JUSTIFICADO' ? 'justificado' : 'falta',
-          observacao: d.record?.observation || null,
-        }));
 
       const presentes = metrics.consolidated.studentDetails
         .filter((d) => d.category === 'PRESENTE')
         .map((d) => ({
+          alunoId: d.student.id,
           nome: d.student.name,
           turma: d.student.turma,
+          status: d.rawStatus || 'presente',
+          horarioSaida: d.record?.exitTime || null,
+          observacao: d.record?.observation || null,
         }));
 
-      return {
-        toolName,
-        success: true,
-        data: {
-          data: metrics.data,
-          data_formatada: formatDateBR(metrics.data),
-          dia_semana: getDayOfWeekFullPTBR(metrics.data),
-          turma: metrics.turma,
-          presentes: metrics.presentes,
-          faltas: metrics.faltas,
-          justificados: metrics.justificados,
-          esperados: metrics.esperados,
-          total_matriculados: metrics.total_matriculados,
-          turmas_com_chamada_pendente: metrics.turmas_com_chamada_pendente,
-          atualizado_em: metrics.atualizado_em,
-          alunos_faltantes: faltantes,
-          alunos_presentes: matchedTurma ? presentes : presentes.slice(0, 40),
-        },
-      };
-    }
+      const faltas = metrics.consolidated.studentDetails
+        .filter((d) => d.category === 'FALTA')
+        .map((d) => ({
+          alunoId: d.student.id,
+          nome: d.student.name,
+          turma: d.student.turma,
+          observacao: d.record?.observation || null,
+        }));
 
-    // -------------------------------------------------------------------
-    // gerar_pdf_frequencia(data?, turma?, tipo?)
-    // -------------------------------------------------------------------
-    case 'gerar_pdf_frequencia': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
-        : undefined;
+      const justificados = metrics.consolidated.studentDetails
+        .filter((d) => d.category === 'JUSTIFICADO')
+        .map((d) => ({
+          alunoId: d.student.id,
+          nome: d.student.name,
+          turma: d.student.turma,
+          observacao: d.record?.observation || null,
+        }));
 
-      const rawTipo = normalizeStr(args.tipo || 'todos');
-      const tipo: 'presentes' | 'faltas' | 'todos' =
-        rawTipo === 'presentes' ? 'presentes' : rawTipo === 'faltas' ? 'faltas' : 'todos';
+      const pendentes = metrics.consolidated.pendingStudents.map((s) => ({
+        alunoId: s.id,
+        nome: s.name,
+        turma: s.turma,
+      }));
 
-      const unifiedMetrics = getUnifiedSofiaAttendanceMetrics({
-        dateStr: targetDate,
-        students: context.students || [],
-        records: context.records || [],
-        turmaFilter: matchedTurma,
-        activeTurmas: availableTurmas,
-      });
-
-      const pdfResult = generateSofiaFrequenciaPDFReport({
-        date: targetDate,
-        turma: matchedTurma,
-        tipo,
-        students: context.students || [],
-        records: context.records || [],
-        unifiedMetrics,
-        currentUserName: context.currentUser?.name,
-        saveImmediately: false,
-      });
-
-      const downloadDisparado = triggerIdempotentPdfDownload(
-        toolName,
-        pdfResult.filename,
-        pdfResult.download,
-        context
-      );
+      const pagedPresentes = paginateItems(presentes, args.pagina || 1, 35);
 
       return {
         toolName,
         success: true,
-        filename: pdfResult.filename,
-        downloadUrl: pdfResult.blobUrl || pdfResult.dataUrl,
         data: {
-          ok: true,
-          nomeArquivo: pdfResult.filename,
-          download_automatico_disparado: downloadDisparado,
-          totalAlunos: pdfResult.totalAlunos,
           data: targetDate,
           data_formatada: formatDateBR(targetDate),
+          dia_semana: getDayOfWeekFullPTBR(targetDate),
           turma: matchedTurma || 'TODAS',
-          tipo,
-          presentes: unifiedMetrics.presentes,
-          faltas: unifiedMetrics.faltas,
-          esperados: unifiedMetrics.esperados,
-          atualizado_em: unifiedMetrics.atualizado_em,
+          resumo: {
+            totalMatriculados: metrics.total_matriculados,
+            esperados: metrics.esperados,
+            presentes: metrics.presentes,
+            faltas: metrics.faltas,
+            justificados: metrics.justificados,
+            saidasAntecipadas: metrics.saidas_antecipadas,
+            semEquipamento: metrics.sem_equipamento,
+            pendentes: metrics.alunos_pendentes_qtd,
+            turmasComChamadaPendente: metrics.turmas_com_chamada_pendente.turmas,
+          },
+          alunos_faltas: faltas,
+          alunos_justificados: justificados,
+          alunos_pendentes: pendentes.slice(0, 40),
+          alunos_presentes: {
+            pagina: pagedPresentes.pagina,
+            totalPaginas: pagedPresentes.totalPaginas,
+            total: pagedPresentes.total,
+            itens: pagedPresentes.items,
+          },
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // consultarAtividadesMomento(turma?, horarioSimulado?, data?)
-    // -------------------------------------------------------------------
-    case 'consultarAtividadesMomento': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const refTime = normalizeTime(args.horarioSimulado) || getNowTimeSaoPaulo();
-      const dayFull = getDayOfWeekFullPTBR(targetDate);
+    // =========================================================================
+    // 5. consultarPontoColaborador
+    // =========================================================================
+    case 'consultarPontoColaborador': {
+      const { colaborador, dataInicio, dataFim } = args;
+      let targetUsers = allUsers.filter((u) => isUserActive(u) || allPontoRecords.some((p) => p.userId === u.id && p.date >= dataInicio && p.date <= dataFim));
 
-      if (isWeekend(targetDate)) {
-        return {
-          toolName,
-          success: true,
-          data: {
-            data: targetDate,
-            dia_semana: dayFull,
-            fim_de_semana: true,
-            atividades: [],
-          },
-        };
-      }
-
-      const holiday = isHolidayOrRecess(targetDate, context.holidays || []);
-      if (holiday) {
-        return {
-          toolName,
-          success: true,
-          data: {
-            data: targetDate,
-            dia_semana: dayFull,
-            feriado_ou_recesso: { nome: holiday.name, tipo: holiday.type },
-            atividades: [],
-          },
-        };
-      }
-
-      const dayOfWeek = getDayOfWeekFromDate(targetDate);
-      const allSchedules = context.schedules || [];
-      const atribuicoes = context.quadroAtribuicoes && context.quadroAtribuicoes.length > 0
-        ? context.quadroAtribuicoes
-        : loadLocalQuadroAtribuicoes();
-      const semanario = context.semanarioPlans && context.semanarioPlans.length > 0
-        ? context.semanarioPlans
-        : loadSemanarioPlans();
-
-      if (args.turma) {
-        const matchedTurma = findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma);
-        const turmaBlocks = allSchedules.filter(
-          (b) => normalizeStr(b.turma) === normalizeStr(matchedTurma) && b.dayOfWeek === dayOfWeek
-        );
-        const currentBlock = getCurrentActivityForTurma(turmaBlocks, refTime);
-        const nextBlock = getNextSlot(turmaBlocks, refTime);
-        const atrib = resolveAtribuicaoForTurma(matchedTurma, atribuicoes, context.users || []);
-        const responsavel = [atrib.monitoraName, atrib.monitoraAssistenteName, atrib.adiName]
-          .filter(Boolean)
-          .join(', ');
-
-        if (!currentBlock) {
+      if (colaborador) {
+        targetUsers = findMatchingUsers(allUsers, colaborador);
+        if (targetUsers.length === 0) {
           return {
             toolName,
             success: true,
             data: {
-              data: targetDate,
-              dia_semana: dayFull,
-              horario_consulta: refTime,
-              turma: matchedTurma,
-              atividade_atual: null,
-              proxima_atividade: nextBlock
-                ? {
-                    atividade: nextBlock.activityId,
-                    inicio: extractSlotLimits(nextBlock).horaInicio,
-                    fim: extractSlotLimits(nextBlock).horaFim,
-                    local: nextBlock.location || atrib.espacoBase || null,
-                  }
-                : null,
-              responsavel: responsavel || null,
-              grade_do_dia_vazia: turmaBlocks.length === 0,
+              colaboradorFiltro: colaborador,
+              dataInicio,
+              dataFim,
+              totalColaboradores: 0,
+              colaboradores: [],
             },
           };
         }
-
-        const limits = extractSlotLimits(currentBlock);
-        const semPlan = findMatchingSemanarioPlan(semanario, matchedTurma, targetDate, currentBlock);
-        return {
-          toolName,
-          success: true,
-          data: {
-            data: targetDate,
-            dia_semana: dayFull,
-            horario_consulta: refTime,
-            turma: matchedTurma,
-            atividade_atual: currentBlock.activityId,
-            inicio: limits.horaInicio,
-            fim: limits.horaFim,
-            local: currentBlock.location || atrib.espacoBase || null,
-            orientacoes: currentBlock.guidelines || null,
-            proposta_semanario: semPlan?.title || null,
-            responsavel: responsavel || null,
-            proxima_atividade: nextBlock
-              ? {
-                  atividade: nextBlock.activityId,
-                  inicio: extractSlotLimits(nextBlock).horaInicio,
-                  fim: extractSlotLimits(nextBlock).horaFim,
-                }
-              : null,
-          },
-        };
       }
 
-      const emAtividade: Array<{ turma: string; atividade: string; local: string | null; inicio: string; fim: string }> = [];
-      const semAtividade: string[] = [];
+      const dates = enumerateDatesBetween(dataInicio, dataFim, 45);
+      const holidays = context.holidays || [];
+      const userSummaries = targetUsers.map((u) => {
+        const effStart = getEffectiveStartDate(u);
+        const schedule = u.contractSchedule || '11:40 - 17:40';
+        const parsedSched = parseContractSchedule(schedule);
+        const explicitDaily = u.contractDailyMinutes || parsedSched.workedMinutes;
 
-      availableTurmas.forEach((t) => {
-        const blocks = allSchedules.filter(
-          (b) => normalizeStr(b.turma) === normalizeStr(t) && b.dayOfWeek === dayOfWeek
-        );
-        const cur = getCurrentActivityForTurma(blocks, refTime);
-        if (cur) {
-          const limits = extractSlotLimits(cur);
-          emAtividade.push({
-            turma: t,
-            atividade: cur.activityId,
-            local: cur.location || null,
-            inicio: limits.horaInicio,
-            fim: limits.horaFim,
+        let totalWorkedMin = 0;
+        let totalExpectedMin = 0;
+        let totalExtraMin = 0;
+        let totalMissingMin = 0;
+        let diasComBatida = 0;
+        let diasSemBatidaElegiveis = 0;
+
+        const registrosDia: Array<Record<string, any>> = [];
+
+        dates.forEach((d) => {
+          if (effStart && d < effStart) {
+            return;
+          }
+          const rec = allPontoRecords.find((r) => r.userId === u.id && r.date === d);
+          const holiday = isHolidayOrRecess(d, holidays);
+          const weekend = isWeekend(d);
+          const isDiaDescanso = weekend || Boolean(holiday);
+          const worked = calculateDayWorkedMinutes(
+            rec || { date: d, status: 'normal' },
+            schedule,
+            5,
+            explicitDaily,
+            isDiaDescanso,
+            holidays,
+            u,
+            effStart
+          );
+          const dayStatus = getDayPontoStatus({
+            record: rec,
+            isContinuous: Boolean(u.workShiftType === 'continua_6h'),
+            dateStr: d,
+            isWeekend: weekend,
+            holidayName: holiday?.name,
+            referenceDateStr: todaySaoPaulo,
+            isDiaDescanso,
+            startDate: effStart,
           });
-        } else {
-          semAtividade.push(t);
-        }
+
+          const hasPunch = Boolean(rec && (rec.entry1 || rec.exit1 || rec.entry2 || rec.exit2));
+          if (hasPunch) diasComBatida++;
+          else if (!isDiaDescanso && d <= todaySaoPaulo && dayStatus.statusKey !== 'pre_admissao' && dayStatus.statusKey !== 'falta_justificada' && dayStatus.statusKey !== 'atestado') {
+            diasSemBatidaElegiveis++;
+          }
+
+          totalWorkedMin += worked.workedMinutes;
+          totalExpectedMin += worked.expectedDailyMinutes;
+          totalExtraMin += worked.overtimeMinutes;
+          totalMissingMin += worked.missingMinutes;
+
+          if (hasPunch || (!isDiaDescanso && dates.length <= 14)) {
+            registrosDia.push({
+              data: d,
+              diaSemana: getDayOfWeekFullPTBR(d),
+              status: dayStatus.label,
+              entrada: rec?.entry1 || rec?.entrada_1 || null,
+              saidaIntervalo: rec?.exit1 || rec?.saida_1 || null,
+              retornoIntervalo: rec?.entry2 || rec?.entrada_2 || null,
+              saidaFinal: rec?.exit2 || rec?.saida_2 || null,
+              horasTrabalhadas: formatMinutesToHoursAndMinutes(worked.workedMinutes),
+              saldoDia: formatMinutesToHoursAndMinutes(worked.overtimeMinutes - worked.missingMinutes),
+              justificativa: rec?.note || null,
+            });
+          }
+        });
+
+        const saldoMin = totalExtraMin - totalMissingMin;
+
+        return {
+          colaboradorId: u.id,
+          nome: u.name,
+          cargo: u.cargoLabel || u.role,
+          startDate: effStart || null,
+          horarioContratual: schedule,
+          diasComBatida,
+          diasSemBatidaElegiveis,
+          totalTrabalhado: formatMinutesToHoursAndMinutes(totalWorkedMin),
+          totalEsperado: formatMinutesToHoursAndMinutes(totalExpectedMin),
+          horasExtras: formatMinutesToHoursAndMinutes(totalExtraMin),
+          horasFaltantes: formatMinutesToHoursAndMinutes(totalMissingMin),
+          saldoPeriodo: formatMinutesToHoursAndMinutes(saldoMin),
+          saldoMinutos: saldoMin,
+          registros: registrosDia,
+        };
       });
+
+      const paged = paginateItems(userSummaries, args.pagina || 1, 15);
 
       return {
         toolName,
         success: true,
         data: {
-          data: targetDate,
-          dia_semana: dayFull,
-          horario_consulta: refTime,
-          em_atividade: emAtividade,
-          sem_atividade_no_horario: semAtividade,
+          dataInicio,
+          dataFim,
+          totalColaboradores: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          colaboradores: paged.items,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // consultarGradeHoraria(turma?, dia?, atividade?)
-    // -------------------------------------------------------------------
-    case 'consultarGradeHoraria': {
-      const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
-        : undefined;
-      let targetDay: DayOfWeek | null = null;
-      if (args.dia) {
-        const asDay = normalizeDayOfWeek(String(args.dia));
-        if (asDay) targetDay = asDay;
-        else {
-          const resolved = resolveDateArg(String(args.dia), todaySaoPaulo);
-          targetDay = getDayOfWeekFromDate(resolved);
-        }
-      } else {
-        targetDay = getDayOfWeekFromDate(todaySaoPaulo);
-      }
-
-      const atividadeFilter = args.atividade ? normalizeStr(String(args.atividade)) : '';
-      const blocks = (context.schedules || [])
-        .filter((b) => {
-          if (matchedTurma && normalizeStr(b.turma) !== normalizeStr(matchedTurma)) return false;
-          if (targetDay && b.dayOfWeek !== targetDay) return false;
-          if (atividadeFilter && !normalizeStr(b.activityId).includes(atividadeFilter)) return false;
-          return true;
+    // =========================================================================
+    // 6. listarColaboradores
+    // =========================================================================
+    case 'listarColaboradores': {
+      const sit = normalizeStr(args.situacao || 'ativo');
+      const filtered = allUsers
+        .filter((u) => {
+          const active = isUserActive(u);
+          if (sit === 'todos') return true;
+          if (sit === 'ativo') return active;
+          return !active;
         })
-        .sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          turma: matchedTurma || 'TODAS',
-          dia_semana: targetDay ? getDayOfWeekFullPTBR(targetDay) : 'toda a semana',
-          atividade_filtro: args.atividade || null,
-          total_blocos: blocks.length,
-          blocos: blocks.slice(0, 40).map((b) => {
-            const limits = extractSlotLimits(b);
-            return {
-              turma: b.turma,
-              dia: getDayOfWeekFullPTBR(b.dayOfWeek),
-              inicio: limits.horaInicio,
-              fim: limits.horaFim,
-              atividade: b.activityId,
-              local: b.location || null,
-            };
-          }),
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // consultarLivroPonto(colaborador?, data?) — Cálculo de pendências + escala
-    // -------------------------------------------------------------------
-    case 'consultarLivroPonto': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const dayRecords = (context.pontoRecords || []).filter((r) => r.date === targetDate);
-      const users = context.users && context.users.length > 0 ? context.users : await getUsers();
-      const targetColab = args.colaborador ? String(args.colaborador).trim() : '';
-
-      const filteredRecords = targetColab
-        ? dayRecords.filter((r) => {
-            const u = users.find((usr) => usr.id === r.userId);
-            const rName = r.userName || u?.name || '';
-            return normalizeStr(rName).includes(normalizeStr(targetColab));
-          })
-        : dayRecords;
-
-      const registros = filteredRecords.map((r) => {
-        const u = users.find((usr) => usr.id === r.userId);
-        const nome = r.userName || u?.name || 'Colaborador';
-        const e1 = (r.entry1 || r.entrada_1 || '').trim() || null;
-        const s1 = (r.exit1 || r.saida_1 || '').trim() || null;
-        const e2 = (r.entry2 || r.entrada_2 || '').trim() || null;
-        const s2 = (r.exit2 || r.saida_2 || '').trim() || null;
-        const isContinuous = u ? isContinuousShift(u, u.contractSchedule) : false;
-
-        const motivosPendencia: string[] = [];
-        if (s1 && !e2) {
-          motivosPendencia.push('inicio_intervalo_sem_retorno');
-        }
-        if (e2 && !s2) {
-          motivosPendencia.push('sem_saida');
-        }
-        if (e1 && !s1 && !e2 && !s2) {
-          motivosPendencia.push('entrada_sem_outro_registro');
-        } else if (!isContinuous && e1 && s1 && !e2 && !s2) {
-          // Já contemplado acima por inicio_intervalo_sem_retorno
-        }
-
-        return {
-          colaborador: nome,
-          cargo: u?.cargoLabel || (r as any).userCargo || null,
-          jornada_continua: isContinuous,
-          entrada: e1,
-          inicio_intervalo: s1,
-          retorno_intervalo: e2,
-          saida: s2,
-          pendente: motivosPendencia.length > 0,
-          motivos_pendencia: motivosPendencia,
-        };
-      });
-
-      const pendencias = registros.filter((r) => r.pendente);
-
-      // Verifica se existe escala diária cadastrada para todos os colaboradores ativos
-      const activeStaff = users.filter((u) => isUserActive(u));
-      const allHaveExplicitSchedule =
-        activeStaff.length > 0 &&
-        activeStaff.every((u) => Array.isArray(u.diasGradeAutorizados) && u.diasGradeAutorizados.length > 0);
-
-      let escalaDisponivel = false;
-      let semRegistro: Array<{ colaborador: string; cargo: string | null }> = [];
-
-      if (isUserAdmin && allHaveExplicitSchedule && !targetColab) {
-        const dayKey = getDayOfWeekFromDate(targetDate);
-        if (dayKey) {
-          escalaDisponivel = true;
-          const recordedIds = new Set(dayRecords.map((r) => r.userId));
-          const recordedNames = new Set(dayRecords.map((r) => normalizeStr(r.userName)));
-          semRegistro = activeStaff
-            .filter((u) => u.diasGradeAutorizados!.includes(dayKey))
-            .filter((u) => !recordedIds.has(u.id) && !recordedNames.has(normalizeStr(u.name)))
-            .map((u) => ({ colaborador: u.name, cargo: u.cargoLabel || null }));
-        }
-      }
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          dia_semana: getDayOfWeekFullPTBR(targetDate),
-          filtro_colaborador: targetColab || null,
-          total_registros: registros.length,
-          registros: registros.slice(0, 30),
-          pendencias,
-          total_pendencias: pendencias.length,
-          escala_disponivel: escalaDisponivel,
-          sem_registro: semRegistro,
-          total_colaboradores_ativos_sistema: isUserAdmin ? activeStaff.length : undefined,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // analisarDesarranjosDoDia() — Resumo executivo completo unificado
-    // -------------------------------------------------------------------
-    case 'analisarDesarranjosDoDia': {
-      const targetDate = todaySaoPaulo;
-      const metrics = getUnifiedSofiaAttendanceMetrics({
-        dateStr: targetDate,
-        students: context.students || [],
-        records: context.records || [],
-        activeTurmas: availableTurmas,
-      });
-
-      const pontoHoje = (context.pontoRecords || []).filter((p) => p.date === targetDate);
-      const users = context.users && context.users.length > 0 ? context.users : [];
-      const pontoPendencias = pontoHoje
-        .map((p) => {
-          const u = users.find((usr) => usr.id === p.userId);
-          const nome = p.userName || u?.name || 'Colaborador';
-          const e1 = (p.entry1 || p.entrada_1 || '').trim();
-          const s1 = (p.exit1 || p.saida_1 || '').trim();
-          const e2 = (p.entry2 || p.entrada_2 || '').trim();
-          const s2 = (p.exit2 || p.saida_2 || '').trim();
-          const motivos: string[] = [];
-          if (s1 && !e2) motivos.push('inicio_intervalo_sem_retorno');
-          if (e2 && !s2) motivos.push('sem_saida');
-          if (e1 && !s1 && !e2 && !s2) motivos.push('entrada_sem_outro_registro');
-          return motivos.length > 0 ? { colaborador: nome, motivos } : null;
-        })
-        .filter(Boolean);
-
-      const expectedStudents = metrics.consolidated.studentDetails.map((d) => d.student);
-      const recordMap = new Map<string, AttendanceRecord>();
-      metrics.consolidated.studentDetails.forEach((d) => {
-        if (d.record) recordMap.set(d.student.id, d.record);
-      });
-
-      const dayOfWeek = getDayOfWeekFromDate(targetDate);
-      const saidasAntecipadasHoje = expectedStudents.filter((s) => {
-        const rec = recordMap.get(s.id);
-        if (rec && (rec.status === 'saida_antecipada' || rec.exitTime)) return true;
-        const h = s.horariosSaida?.[dayOfWeek as any] || s.horarioSaida;
-        return Boolean(h && h.trim() < '17:00' && h.trim() >= '12:00');
-      });
-
-      const alunosVanHoje = expectedStudents.filter(
-        (s) =>
-          s.tipoSaida === 'TRANSPORTE_ESCOLAR' ||
-          Boolean(s.nomeCondutor) ||
-          Boolean((s as any).usesSchoolTransport) ||
-          Boolean((s as any).vanDriverName)
-      );
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          dia_semana: getDayOfWeekFullPTBR(targetDate),
-          hora_atual: getNowTimeSaoPaulo(),
-          atualizado_em: metrics.atualizado_em,
-          frequencia: {
-            presentes: metrics.presentes,
-            faltas: metrics.faltas,
-            justificados: metrics.justificados,
-            saidas_antecipadas: metrics.saidas_antecipadas,
-            sem_equipamento: metrics.sem_equipamento,
-            esperados: metrics.esperados,
-            total_matriculados: metrics.total_matriculados,
-            alunos_pendentes_chamada: metrics.alunos_pendentes_qtd,
-            turmas_com_chamada_pendente: metrics.turmas_com_chamada_pendente,
-          },
-          saidas: {
-            total_van: alunosVanHoje.length,
-            total_saidas_antecipadas: saidasAntecipadasHoje.length,
-            saidas_antecipadas_lista: saidasAntecipadasHoje.slice(0, 15).map((s) => {
-              const rec = recordMap.get(s.id);
-              return {
-                nome: s.name,
-                turma: s.turma,
-                horario: rec?.exitTime || s.horariosSaida?.[dayOfWeek as any] || s.horarioSaida || null,
-                confirmada: Boolean(rec?.checkoutConfirmed),
-              };
-            }),
-          },
-          ponto: isUserAdmin
-            ? {
-                total_registros_hoje: pontoHoje.length,
-                pendencias_qtd: pontoPendencias.length,
-                pendencias: pontoPendencias,
-                escala_disponivel: false,
-              }
-            : undefined,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // registrarSaidaAntecipada(alunoId, horario?, turma?, justificativa?)
-    // -------------------------------------------------------------------
-    case 'registrarSaidaAntecipada': {
-      const alunoQuery = String(args.alunoId || '').trim();
-      const turmaQuery = args.turma ? String(args.turma).trim() : undefined;
-      const rawHorario = String(args.horario || '').trim();
-      const normalizedHorario = normalizeTime(rawHorario) || rawHorario || getNowTimeSaoPaulo();
-
-      if (!alunoQuery) {
-        return {
-          toolName,
-          success: false,
-          error: 'Nome do aluno não informado.',
-        };
-      }
-
-      const matches = findMatchingStudents(context.students || [], alunoQuery, turmaQuery);
-      if (matches.length === 0) {
-        return {
-          toolName,
-          success: false,
-          error: turmaQuery
-            ? `Nenhum aluno chamado "${alunoQuery}" encontrado na turma ${turmaQuery}.`
-            : `Nenhum aluno chamado "${alunoQuery}" encontrado no cadastro ativo.`,
-        };
-      }
-
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome; precisa confirmar qual deles.',
-          data: {
-            opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })),
-          },
-        };
-      }
-
-      const student = matches[0];
-      if (!context.onSaveRecord) {
-        return {
-          toolName,
-          success: false,
-          error: 'Função de gravação indisponível no contexto atual.',
-        };
-      }
-
-      const targetDate = todaySaoPaulo;
-      const { year, weekNumber } = buildWeekInfoFromDate(targetDate);
-
-      await context.onSaveRecord({
-        studentId: student.id,
-        turma: student.turma,
-        date: targetDate,
-        weekNumber,
-        year,
-        status: 'saida_antecipada',
-        activity: 'Rotina',
-        exitTime: normalizedHorario,
-        observation: args.justificativa
-          ? `Saída antecipada às ${normalizedHorario}: ${args.justificativa}`
-          : `Saída antecipada registrada para às ${normalizedHorario}`,
-      });
-
-      const atribuicoes = context.quadroAtribuicoes && context.quadroAtribuicoes.length > 0
-        ? context.quadroAtribuicoes
-        : loadLocalQuadroAtribuicoes();
-      const atrib = resolveAtribuicaoForTurma(student.turma, atribuicoes, context.users || []);
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          aluno: student.name,
-          turma: student.turma,
-          data: targetDate,
-          horario: normalizedHorario,
-          justificativa: args.justificativa || null,
-          monitora_turma: atrib.monitoraName || null,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // confirmarSaidaAluno(alunoId, turma?, horario?, observacao?)
-    // -------------------------------------------------------------------
-    case 'confirmarSaidaAluno': {
-      const alunoQuery = String(args.alunoId || '').trim();
-      const turmaQuery = args.turma ? String(args.turma).trim() : undefined;
-      const horario = normalizeTime(args.horario) || String(args.horario || '').trim() || getNowTimeSaoPaulo();
-
-      if (!alunoQuery) {
-        return { toolName, success: false, error: 'Nome do aluno não informado.' };
-      }
-
-      const matches = findMatchingStudents(context.students || [], alunoQuery, turmaQuery);
-      if (matches.length === 0) {
-        return { toolName, success: false, error: `Nenhum aluno chamado "${alunoQuery}" encontrado.` };
-      }
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-
-      const student = matches[0];
-      if (!context.onSaveRecord) {
-        return { toolName, success: false, error: 'Função de gravação indisponível no momento.' };
-      }
-
-      const targetDate = todaySaoPaulo;
-      const { year, weekNumber } = buildWeekInfoFromDate(targetDate);
-
-      await context.onSaveRecord({
-        studentId: student.id,
-        turma: student.turma,
-        date: targetDate,
-        weekNumber,
-        year,
-        status: 'saida_antecipada',
-        activity: 'Rotina',
-        exitTime: horario,
-        checkoutConfirmed: true,
-        observation: args.observacao
-          ? `Saída confirmada às ${horario}: ${args.observacao}`
-          : `Saída confirmada pela equipe às ${horario}`,
-      });
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          aluno: student.name,
-          turma: student.turma,
-          data: targetDate,
-          horario,
-          saida_confirmada: true,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // consultarAlertasSaidaHoje(tipo?, turma?, detalhesVan?)
-    // -------------------------------------------------------------------
-    case 'consultarAlertasSaidaHoje': {
-      const targetDate = todaySaoPaulo;
-      const dayOfWeek = getDayOfWeekFromDate(targetDate);
-      const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
-        : undefined;
-
-      const metrics = getUnifiedSofiaAttendanceMetrics({
-        dateStr: targetDate,
-        students: context.students || [],
-        records: context.records || [],
-        turmaFilter: matchedTurma,
-        activeTurmas: availableTurmas,
-      });
-
-      const expectedStudents = metrics.consolidated.studentDetails.map((d) => d.student);
-      const recordMap = new Map<string, AttendanceRecord>();
-      metrics.consolidated.studentDetails.forEach((d) => {
-        if (d.record) recordMap.set(d.student.id, d.record);
-      });
-
-      const alunosVan = expectedStudents
-        .filter((s) => s.tipoSaida === 'TRANSPORTE_ESCOLAR' || Boolean(s.nomeCondutor))
-        .map((s) => ({
-          nome: s.name,
-          turma: s.turma,
-          condutor: s.nomeCondutor || null,
-          horario: s.horariosSaida?.[dayOfWeek as any] || s.horarioSaida || null,
+        .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
+        .map((u) => ({
+          id: u.id,
+          nome: u.name,
+          email: u.email,
+          role: u.role,
+          cargo: u.cargoLabel || u.role,
+          status: isUserActive(u) ? 'ATIVO' : String(u.status || 'INATIVO').toUpperCase(),
+          startDate: getEffectiveStartDate(u) || null,
+          dataDesligamento: u.dataDesligamento || null,
+          horarioContratual: u.contractSchedule || null,
+          cargaDiaria: u.contractDailyHoursFormatted || null,
+          regimeTrabalho: u.regimeTrabalho || 'mensalista',
+          diasGradeAutorizados: u.diasGradeAutorizados || null,
+          turmasAtribuidas: u.assignedTurmas || u.allowedClassIds || [],
         }));
 
-      const alunosSaidaAntecipada = expectedStudents
-        .filter((s) => {
-          const rec = recordMap.get(s.id);
-          if (rec && (rec.status === 'saida_antecipada' || rec.exitTime)) return true;
-          const horarioDia = s.horariosSaida?.[dayOfWeek as any] || s.horarioSaida;
-          return Boolean(horarioDia && horarioDia.trim() < '17:00' && horarioDia.trim() >= '12:00');
-        })
-        .map((s) => {
-          const rec = recordMap.get(s.id);
-          return {
-            nome: s.name,
-            turma: s.turma,
-            horario: rec?.exitTime || s.horariosSaida?.[dayOfWeek as any] || s.horarioSaida || null,
-            liberado: Boolean(rec?.checkoutConfirmed),
-            observacao: rec?.observation || null,
-          };
-        });
-
-      const liberados = expectedStudents
-        .filter((s) => Boolean(recordMap.get(s.id)?.checkoutConfirmed))
-        .map((s) => ({ nome: s.name, turma: s.turma }));
+      const paged = paginateItems(filtered, args.pagina || 1, 30);
 
       return {
         toolName,
         success: true,
         data: {
-          data: targetDate,
-          turma: matchedTurma || 'TODAS',
-          tipo_consulta: args.tipo || 'geral',
-          total_van: alunosVan.length,
-          total_saidas_antecipadas: alunosSaidaAntecipada.length,
-          total_liberados: liberados.length,
-          alunos_van: alunosVan,
-          saidas_antecipadas: alunosSaidaAntecipada,
-          alunos_liberados: liberados,
+          situacao: sit,
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          colaboradores: paged.items,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // consultarCardapio(data?, turma?)
-    // -------------------------------------------------------------------
-    case 'consultarCardapio': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const [yearStr, monthStr] = targetDate.split('-');
-      const monthKey = `${yearStr}-${monthStr}`;
-      const menu = loadMonthlyMenu(monthKey);
-      const dayItem = menu?.days?.[targetDate] || null;
-      const dayFull = getDayOfWeekFullPTBR(targetDate);
-
-      const allergyKeywords = ['alerg', 'intoler', 'lactose', 'gluten', 'glúten', 'aplv', 'ovo', 'amendoim', 'restric', 'restriç'];
-      const scopeTurma = args.turma
-        ? normalizeStr(findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma))
-        : '';
-
-      const studentsWithRestrictions = (context.students || []).filter((s) => {
-        if ((s.status || s.statusMatricula || 'ativo') !== 'ativo') return false;
-        if (scopeTurma && !normalizeStr(s.turma).includes(scopeTurma)) return false;
-        const n = normalizeStr(s.notes);
-        return allergyKeywords.some((kw) => n.includes(kw));
-      });
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          dia_semana: dayFull,
-          cardapio_cadastrado: Boolean(dayItem),
-          feriado: Boolean(dayItem?.isHoliday),
-          descricao_feriado: dayItem?.holidayDescription || null,
-          refeicao: dayItem && !dayItem.isHoliday
-            ? {
-                prato_principal: dayItem.protein || null,
-                base: dayItem.base || [],
-                guarnicao: dayItem.garnish || null,
-                salada: dayItem.salad || null,
-                sobremesa: dayItem.dessert || null,
-                observacoes: dayItem.specialNotes || null,
-              }
-            : null,
-          restricoes_alimentares_qtd: studentsWithRestrictions.length,
-          alunos_com_restricao: isUserAdmin
-            ? studentsWithRestrictions.slice(0, 12).map((s) => ({
-                nome: s.name,
-                turma: s.turma,
-                observacao: s.notes || null,
-              }))
-            : undefined,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // consultarSemanario(turma?, data?)
-    // -------------------------------------------------------------------
-    case 'consultarSemanario': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const plans = context.semanarioPlans && context.semanarioPlans.length > 0
-        ? context.semanarioPlans
-        : loadSemanarioPlans();
+    // =========================================================================
+    // 7. consultarSaidasAntecipadas
+    // =========================================================================
+    case 'consultarSaidasAntecipadas': {
+      const { dataInicio, dataFim } = args;
       const matchedTurma = args.turma
-        ? findTurmaFuzzy(availableTurmas, String(args.turma)) || String(args.turma)
+        ? findTurmaFuzzy(availableTurmas, args.turma) || args.turma
         : undefined;
+      const tNorm = matchedTurma ? normalizeStr(matchedTurma) : '';
 
-      const filtered = plans.filter((p) => {
-        if (p.date !== targetDate) return false;
-        if (matchedTurma && normalizeStr(p.turma) !== normalizeStr(matchedTurma)) return false;
-        return true;
+      const studentById = new Map<string, Student>();
+      allStudents.forEach((s) => studentById.set(s.id, s));
+
+      const results: Array<Record<string, any>> = [];
+      const seenKey = new Set<string>();
+
+      allRecords.forEach((r) => {
+        if (!r || !r.date) return;
+        if (r.date < dataInicio || r.date > dataFim) return;
+        const obsNorm = normalizeStr(r.observation);
+        const isEarly =
+          r.status === 'saida_antecipada' ||
+          Boolean(r.exitTime) ||
+          obsNorm.includes('saida antecipada');
+        if (!isEarly) return;
+
+        const st = studentById.get(r.studentId);
+        const turmaName = st?.turma || r.turma || '';
+        if (tNorm && normalizeStr(turmaName) !== tNorm && !normalizeStr(turmaName).includes(tNorm)) {
+          return;
+        }
+
+        const key = `${r.studentId}_${r.date}`;
+        if (seenKey.has(key)) return;
+        seenKey.add(key);
+
+        results.push({
+          alunoId: r.studentId,
+          aluno: st?.name || 'Aluno',
+          turma: turmaName,
+          data: r.date,
+          horario: r.exitTime || '—',
+          responsavel: r.observation || 'Não informado',
+          confirmada: Boolean(r.checkoutConfirmed),
+          origem: 'registro_chamada',
+        });
       });
+
+      // Para consulta de data única atual, incluir saídas contratuais antecipadas (<17:00) se ainda não registradas
+      if (dataInicio === dataFim && dataInicio === todaySaoPaulo) {
+        const dayKey = getDayOfWeekFromDate(dataInicio);
+        allStudents.forEach((s) => {
+          if (getStudentStatusNormalized(s) !== 'ativo') return;
+          if (!isStudentScheduledForDate(s, dataInicio)) return;
+          if (tNorm && normalizeStr(s.turma) !== tNorm && !normalizeStr(s.turma).includes(tNorm)) return;
+          const key = `${s.id}_${dataInicio}`;
+          if (seenKey.has(key)) return;
+
+          const h = (s.horariosSaida?.[dayKey as DayOfWeek] || s.horarioSaida || '').trim();
+          if (h && h >= '12:00' && h < '17:00') {
+            seenKey.add(key);
+            results.push({
+              alunoId: s.id,
+              aluno: s.name,
+              turma: s.turma,
+              data: dataInicio,
+              horario: h,
+              responsavel: s.tipoSaida === 'TRANSPORTE_ESCOLAR' ? `Van (${s.nomeCondutor || 'Transporte'})` : 'Responsável (horário contratual)',
+              confirmada: false,
+              origem: 'horario_contratual',
+            });
+          }
+        });
+      }
+
+      results.sort((a, b) => String(a.data).localeCompare(String(b.data)) || String(a.horario).localeCompare(String(b.horario)));
+      const paged = paginateItems(results, args.pagina || 1, 30);
 
       return {
         toolName,
         success: true,
         data: {
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          dia_semana: getDayOfWeekFullPTBR(targetDate),
+          dataInicio,
+          dataFim,
           turma: matchedTurma || 'TODAS',
-          total_atividades: filtered.length,
-          atividades: filtered.slice(0, 15).map((p) => ({
-            turma: p.turma,
-            horario: p.horaInicio || p.timeSlot || null,
-            categoria: p.category,
-            titulo: p.title,
-            materiais: p.materials || null,
-            objetivos: p.objectives || null,
-            status: p.status,
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          saidas: paged.items,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 8. consultarFinanceiro
+    // =========================================================================
+    case 'consultarFinanceiro': {
+      const monthKey = resolveMonthKey(args.mes, todaySaoPaulo);
+      const yearNum = Number(monthKey.slice(0, 4)) || 2026;
+      const filtroNorm = normalizeStr(args.filtro || 'resumo');
+
+      const storedProfiles = loadLocalFinancialProfiles();
+      const yearProfiles = storedProfiles.filter((p) => Number(p.anoLetivo || 2026) === yearNum);
+
+      const activeYearStudents = allStudents.filter(
+        (s) => Number(s.anoLetivo || 2026) === yearNum && getStudentStatusNormalized(s) === 'ativo'
+      );
+
+      const effectiveProfiles: StudentFinancialProfile[] =
+        yearProfiles.length > 0
+          ? yearProfiles
+          : activeYearStudents.map((s) => buildDefaultFinancialProfile(s));
+
+      const allExpenses = loadLocalFinancialExpenses().filter((e) =>
+        e.competenciaMonthKey
+          ? e.competenciaMonthKey === monthKey
+          : !e.dataVencimento || e.dataVencimento.startsWith(monthKey)
+      );
+      const monthExtraDays = loadLocalExtraDays().filter(
+        (d) => !d.monthKey || d.monthKey === monthKey
+      );
+
+      const metrics = calculateFinancialMetrics(effectiveProfiles, allExpenses, [], monthExtraDays);
+
+      let listaFiltrada: any[] = [];
+      if (filtroNorm === 'inadimplentes' || filtroNorm === 'em_atraso' || filtroNorm === 'atrasados') {
+        listaFiltrada = effectiveProfiles
+          .filter((p) => p.statusPagamento === 'EM_ATRASO' && (!p.studentStatus || p.studentStatus === 'ativo'))
+          .map((p) => ({
+            alunoId: p.studentId,
+            aluno: p.studentName || 'Aluno',
+            turma: p.turma || '—',
+            valorMensal: p.valorTotalMensal,
+            statusPagamento: p.statusPagamento,
+            vencimentoDia: p.diaVencimento,
+          }));
+      } else if (filtroNorm === 'pendentes') {
+        listaFiltrada = effectiveProfiles
+          .filter((p) => p.statusPagamento === 'PENDENTE' && (!p.studentStatus || p.studentStatus === 'ativo'))
+          .map((p) => ({
+            alunoId: p.studentId,
+            aluno: p.studentName || 'Aluno',
+            turma: p.turma || '—',
+            valorMensal: p.valorTotalMensal,
+            statusPagamento: p.statusPagamento,
+            vencimentoDia: p.diaVencimento,
+          }));
+      } else if (filtroNorm === 'despesas') {
+        listaFiltrada = allExpenses.map((e) => ({
+          id: e.id,
+          descricao: e.descricao,
+          categoria: e.categoria,
+          valor: e.valor,
+          status: e.status,
+          vencimento: e.dataVencimento || null,
+        }));
+      } else if (filtroNorm && filtroNorm !== 'resumo' && filtroNorm !== 'todos') {
+        listaFiltrada = effectiveProfiles
+          .filter((p) => normalizeStr(p.studentName).includes(filtroNorm) || normalizeStr(p.turma).includes(filtroNorm))
+          .map((p) => ({
+            alunoId: p.studentId,
+            aluno: p.studentName || 'Aluno',
+            turma: p.turma || '—',
+            valorMensal: p.valorTotalMensal,
+            statusPagamento: p.statusPagamento,
+          }));
+      }
+
+      const pagedLista = paginateItems(listaFiltrada, args.pagina || 1, 25);
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          mes: monthKey,
+          anoLetivo: yearNum,
+          filtro: args.filtro || 'resumo',
+          resumo: {
+            receitaPrevistaMensal: metrics.receitaPrevistaMensal,
+            receitaConfirmada: metrics.receitaConfirmada,
+            totalEmAtraso: metrics.totalEmAtraso,
+            taxaAdimplenciaPercentual: metrics.taxaAdimplencia,
+            totalAlunosPagantes: metrics.totalAlunosPagantes,
+            totalEmDia: metrics.totalEmDia,
+            totalPendentes: metrics.totalPendentes,
+            totalAtrasados: metrics.totalAtrasados,
+            totalIsentos: metrics.totalIsentos,
+            totalDespesasMes: metrics.totalDespesasMes,
+            totalDespesasPagas: metrics.totalDespesasPagas,
+            totalDespesasPendentes: metrics.totalDespesasPendentes,
+            custoFolhaReal: metrics.custoFolhaReal || 0,
+            custoAlimentacaoReal: metrics.custoAlimentacaoReal || 0,
+            saldoLiquidoOperacional: metrics.saldoLiquidoOperacional,
+          },
+          detalhes: pagedLista.items,
+          detalhesTotal: pagedLista.total,
+          pagina: pagedLista.pagina,
+          totalPaginas: pagedLista.totalPaginas,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 9. consultarSemanario
+    // =========================================================================
+    case 'consultarSemanario': {
+      const matchedTurma = args.turma
+        ? findTurmaFuzzy(availableTurmas, args.turma) || args.turma
+        : undefined;
+      const tNorm = matchedTurma ? normalizeStr(matchedTurma) : '';
+
+      const plans =
+        context.semanarioPlans && context.semanarioPlans.length > 0
+          ? context.semanarioPlans
+          : loadSemanarioPlans();
+
+      let weekDates: Set<string> | null = null;
+      if (args.semana) {
+        weekDates = new Set(getMondayToFridayDatesForWeekParam(args.semana, todaySaoPaulo));
+      }
+
+      const filtered = plans
+        .filter((p) => {
+          if (args.data && p.date !== args.data) return false;
+          if (weekDates && !weekDates.has(p.date)) return false;
+          if (tNorm && normalizeStr(p.turma) !== tNorm && !normalizeStr(p.turma).includes(tNorm)) return false;
+          return true;
+        })
+        .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.timeSlot || '').localeCompare(b.timeSlot || ''))
+        .map((p) => ({
+          id: p.id,
+          data: p.date,
+          diaSemana: p.dayOfWeek,
+          turma: p.turma,
+          horario: p.timeSlot || `${p.horaInicio || ''}-${p.horaFim || ''}`,
+          categoria: p.category,
+          titulo: p.title,
+          temaSemana: p.weekTheme || null,
+          objetivos: p.objectives || null,
+          desenvolvimento: p.development || null,
+          materiais: p.materials || null,
+          adi: p.adiResponsible || null,
+          monitores: p.monitors || null,
+          status: p.status,
+        }));
+
+      const paged = paginateItems(filtered, args.pagina || 1, 20);
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          data: args.data || null,
+          semana: args.semana || null,
+          turma: matchedTurma || 'TODAS',
+          total: paged.total,
+          pagina: paged.pagina,
+          totalPaginas: paged.totalPaginas,
+          temMais: paged.temMais,
+          planos: paged.items,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 10. consultarAtribuicoes (com suporte a snapshot histórico)
+    // =========================================================================
+    case 'consultarAtribuicoes': {
+      const targetDate = args.data || undefined;
+      if (targetDate) {
+        const snapshot = await getQuadroAtribuicoesAtDate(targetDate);
+        if (snapshot) {
+          const items = snapshotAssignmentsToTurmaAtribuicoes(snapshot);
+          return {
+            toolName,
+            success: true,
+            data: {
+              dataConsultada: targetDate,
+              snapshotHistorico: true,
+              snapshotDataVigencia: snapshot.effectiveDate,
+              capturadoPor: snapshot.capturedBy,
+              totalTurmas: items.length,
+              atribuicoes: items.map((a) => ({
+                turma: a.turma,
+                monitoraTitular: a.monitoraName || 'Não atribuída',
+                monitoraAssistente: a.monitoraAssistenteName || null,
+                adi: a.adiName || 'Não atribuída',
+                horarioTurno: a.horarioTurno || null,
+                espacoBase: a.espacoBase || null,
+              })),
+            },
+          };
+        }
+      }
+
+      const currentList =
+        context.quadroAtribuicoes && context.quadroAtribuicoes.length > 0
+          ? context.quadroAtribuicoes
+          : loadLocalQuadroAtribuicoes();
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          dataConsultada: targetDate || todaySaoPaulo,
+          snapshotHistorico: false,
+          totalTurmas: currentList.length,
+          atribuicoes: currentList.map((a) => ({
+            turma: a.turma,
+            monitoraTitular: a.monitoraName || 'Não atribuída',
+            monitoraAssistente: a.monitoraAssistenteName || null,
+            adi: a.adiName || 'Não atribuída',
+            horarioTurno: a.horarioTurno || null,
+            espacoBase: a.espacoBase || null,
           })),
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // consultarManualNormas(termoOuTema)
-    // -------------------------------------------------------------------
-    case 'consultarManualNormas': {
-      const termo = normalizeStr(args.termoOuTema || '');
-      const tokens = termo.split(/\s+/).filter((t) => t.length >= 3);
+    // =========================================================================
+    // 11. consultarCardapio
+    // =========================================================================
+    case 'consultarCardapio': {
+      const targetDates = args.data
+        ? [args.data]
+        : getMondayToFridayDatesForWeekParam(args.semana, todaySaoPaulo);
 
-      const scored = NORMAS_DATA.map((n) => {
-        const titleN = normalizeStr(n.title);
-        const sumN = normalizeStr(n.summary);
-        const secN = normalizeStr(n.sectionTitle);
-        const modN = normalizeStr(n.moduleTitle);
-        const tagsN = Array.isArray(n.tags) ? n.tags.map(normalizeStr).join(' ') : '';
-        const blob = `${titleN} ${secN} ${modN} ${tagsN} ${sumN}`;
+      const diasEncontrados: Array<Record<string, any>> = [];
 
-        let score = 0;
-        if (termo && blob.includes(termo)) score += 10;
-        tokens.forEach((tk) => {
-          if (titleN.includes(tk)) score += 4;
-          if (tagsN.includes(tk)) score += 3;
-          if (sumN.includes(tk) || secN.includes(tk)) score += 2;
+      for (const d of targetDates) {
+        const monthKey = d.slice(0, 7);
+        // Evita fabricar cardápio vazio em localStorage: verifica se existe no storage ou é 2026-09 oficial
+        let hasStoredOrDefault = monthKey === '2026-09';
+        if (!hasStoredOrDefault && typeof localStorage !== 'undefined') {
+          hasStoredOrDefault = Boolean(localStorage.getItem(`cardapio_mensal_${monthKey}`));
+        }
+        if (!hasStoredOrDefault) {
+          continue;
+        }
+
+        const menu = loadMonthlyMenu(monthKey);
+        const dayMenu = menu?.days?.[d];
+        if (!dayMenu) continue;
+
+        const hasActualContent =
+          dayMenu.isHoliday ||
+          Boolean(dayMenu.protein?.trim()) ||
+          Boolean(dayMenu.garnish?.trim()) ||
+          Boolean(dayMenu.specialNotes?.trim()) ||
+          (Array.isArray(dayMenu.base) && dayMenu.base.length > 0 && Boolean(dayMenu.salad?.trim()));
+
+        if (!hasActualContent) continue;
+
+        diasEncontrados.push({
+          data: d,
+          diaSemana: getDayOfWeekFullPTBR(d),
+          feriadoOuRecesso: Boolean(dayMenu.isHoliday),
+          descricaoFeriado: dayMenu.holidayDescription || null,
+          base: dayMenu.base || [],
+          proteina: dayMenu.protein || null,
+          guarnicao: dayMenu.garnish || null,
+          salada: dayMenu.salad || null,
+          sobremesa: dayMenu.dessert || null,
+          observacoes: dayMenu.specialNotes || null,
         });
+      }
 
-        return { norma: n, score };
-      })
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score);
+      return {
+        toolName,
+        success: true,
+        data: {
+          cadastrado: diasEncontrados.length > 0,
+          data: args.data || null,
+          semana: args.semana || null,
+          totalDias: diasEncontrados.length,
+          dias: diasEncontrados,
+        },
+      };
+    }
 
-      if (scored.length === 0) {
+    // =========================================================================
+    // 12. consultarEscala
+    // =========================================================================
+    case 'consultarEscala': {
+      const targetDate = args.data;
+      const dayOfWeek = getDayOfWeekFromDate(targetDate);
+      const weekend = isWeekend(targetDate);
+      const holiday = isHolidayOrRecess(targetDate, context.holidays || []);
+
+      let pool = allUsers.filter((u) => {
+        const effStart = getEffectiveStartDate(u);
+        if (effStart && targetDate < effStart) return false;
+        if (u.dataDesligamento && targetDate > u.dataDesligamento) return false;
+        return isUserActive(u) || allPontoRecords.some((p) => p.userId === u.id && p.date === targetDate);
+      });
+
+      if (args.colaborador) {
+        pool = findMatchingUsers(pool, args.colaborador);
+      }
+
+      const atribuicoes =
+        context.quadroAtribuicoes && context.quadroAtribuicoes.length > 0
+          ? context.quadroAtribuicoes
+          : loadLocalQuadroAtribuicoes();
+      const schedules = context.schedules || [];
+
+      const escalados: Array<Record<string, any>> = [];
+      const naoEscalados: Array<Record<string, any>> = [];
+
+      pool.forEach((u) => {
+        if (weekend || holiday) {
+          naoEscalados.push({
+            colaboradorId: u.id,
+            nome: u.name,
+            cargo: u.cargoLabel || u.role,
+            motivo: holiday ? `Feriado/Recesso (${holiday.name})` : 'Fim de semana',
+          });
+          return;
+        }
+
+        const hasExplicitDays = Array.isArray(u.diasGradeAutorizados) && u.diasGradeAutorizados.length > 0;
+        const isScheduledByDays = hasExplicitDays
+          ? u.diasGradeAutorizados!.includes(dayOfWeek as DayOfWeek)
+          : true; // CLT/Mensalista regular de segunda a sexta
+
+        const assignedTurmas = atribuicoes
+          .filter(
+            (a) =>
+              a.monitoraId === u.id ||
+              a.monitoraAssistenteId === u.id ||
+              a.adiId === u.id ||
+              normalizeStr(a.monitoraName) === normalizeStr(u.name) ||
+              normalizeStr(a.monitoraAssistenteName) === normalizeStr(u.name) ||
+              normalizeStr(a.adiName) === normalizeStr(u.name)
+          )
+          .map((a) => a.turma);
+
+        const acts = u.assignedActivities || (u.specialtyActivity ? [u.specialtyActivity] : []);
+        const blocksToday = acts.length > 0
+          ? schedules
+              .filter((b) => b.dayOfWeek === dayOfWeek && acts.some((act) => normalizeStr(act) === normalizeStr(b.activityId)))
+              .map((b) => `${b.turma} (${b.startTime}-${b.endTime})`)
+          : [];
+
+        const entry = {
+          colaboradorId: u.id,
+          nome: u.name,
+          cargo: u.cargoLabel || u.role,
+          horarioContratual: u.contractSchedule || '11:40 - 17:40',
+          startDate: getEffectiveStartDate(u) || null,
+          turmasAtribuidas: assignedTurmas,
+          blocosGradeHoje: blocksToday,
+          diasAutorizados: u.diasGradeAutorizados || ['segunda', 'terca', 'quarta', 'quinta', 'sexta'],
+        };
+
+        if (isScheduledByDays) {
+          escalados.push(entry);
+        } else {
+          naoEscalados.push({
+            ...entry,
+            motivo: `Fora dos dias autorizados na escala (${(u.diasGradeAutorizados || []).join(', ')})`,
+          });
+        }
+      });
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          data: targetDate,
+          data_formatada: formatDateBR(targetDate),
+          diaSemana: getDayOfWeekFullPTBR(targetDate),
+          diaNaoUtil: Boolean(weekend || holiday),
+          motivoDiaNaoUtil: holiday ? holiday.name : weekend ? 'Fim de semana' : null,
+          totalEscalados: escalados.length,
+          escalados,
+          naoEscalados,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 13. registrarPresencaAluno (Escrita)
+    // =========================================================================
+    case 'registrarPresencaAluno': {
+      const matches = findMatchingStudents(allStudents, args.alunoId, undefined, 'ativo');
+      if (matches.length === 0) {
+        const allMatches = findMatchingStudents(allStudents, args.alunoId, undefined, 'todos');
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'erro',
+          detail: allMatches.length > 0 ? 'Aluno encontrado está inativo/cancelado' : 'Aluno não encontrado',
+        });
         return {
           toolName,
           success: false,
-          error: `Nenhuma norma exata encontrada no Manual para "${args.termoOuTema}".`,
+          error:
+            allMatches.length > 0
+              ? `O aluno "${allMatches[0].name}" está com situação "${getStudentStatusNormalized(allMatches[0])}".`
+              : `Nenhum aluno ativo encontrado para "${args.alunoId}".`,
+          data: { ok: false, motivo: 'aluno_nao_encontrado' },
         };
       }
 
-      const top = scored[0].norma;
-      return {
-        toolName,
-        success: true,
-        data: {
-          secao: top.sectionNumber,
-          modulo: top.moduleTitle,
-          titulo: top.title,
-          resumo: top.summary,
-          outras_relacionadas: scored.slice(1, 3).map((x) => ({
-            secao: x.norma.sectionNumber,
-            titulo: x.norma.title,
-          })),
-        },
+      if (matches.length > 1) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          detail: `Desambiguação necessária (${matches.length} alunos encontrados)`,
+        });
+        return {
+          toolName,
+          success: false,
+          needsDisambiguation: true,
+          error: 'Mais de um aluno corresponde à busca. Peça ao administrador para especificar.',
+          data: {
+            ok: false,
+            precisa_desambiguacao: true,
+            candidatos: matches.map(formatStudentSummary),
+          },
+        };
+      }
+
+      const student = matches[0];
+      const targetDate = args.data;
+      const docId = `${student.id}_Rotina_${targetDate}`;
+      const existing = allRecords.find(
+        (r) => r.id === docId || (r.studentId === student.id && r.date === targetDate && (r.activity === 'Rotina' || !r.activity))
+      );
+
+      const newMappedStatus: any =
+        args.status === 'falta_justificada' ? 'justificado' : args.status;
+      const newObs =
+        args.status === 'falta_justificada'
+          ? (args.observacao ? `[Justificada] ${args.observacao}` : existing?.observation || 'Falta justificada')
+          : (args.observacao || existing?.observation);
+
+      const existingCategoryLabel = existing
+        ? (isJustificadoStatus((existing as any).rawStatus || existing.status) ? 'falta_justificada' : existing.status)
+        : null;
+
+      const valorNovo = {
+        status: args.status,
+        observacao: newObs || null,
       };
-    }
 
-    // -------------------------------------------------------------------
-    // consultarAlunosOuTurma(busca?, turma?)
-    // -------------------------------------------------------------------
-    case 'consultarAlunosOuTurma': {
-      const busca = String(args.busca || '').trim();
-      const turmaArg = String(args.turma || '').trim();
-      const matchedTurma = turmaArg ? findTurmaFuzzy(availableTurmas, turmaArg) || turmaArg : '';
+      if (existing && args.confirmado !== true) {
+        const valorAnterior = {
+          status: existingCategoryLabel,
+          observacao: existing.observation || null,
+        };
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          colecao: 'attendanceRecords',
+          documentoId: existing.id || docId,
+          valorAnterior,
+          valorNovo,
+          detail: `Sobrescrita de chamada para ${student.name} em ${targetDate}`,
+        });
+        return buildConfirmationResult(toolName, {
+          colecao: 'attendanceRecords',
+          documentoId: existing.id || docId,
+          valorAnterior,
+          valorNovo,
+          resumoLegivel: `Alterar chamada de ${student.name} (${student.turma}) em ${formatDateBR(targetDate)} de "${existingCategoryLabel}" para "${args.status}"`,
+        });
+      }
 
-      const activeStudents = (context.students || []).filter((s) => isStudentActiveOnDate(s, baseDate));
-      const dayKey = getDayOfWeekFromDate(baseDate);
+      const { year, weekNumber } = buildWeekInfoFromDate(targetDate);
+      const recordPayload: Omit<AttendanceRecord, 'id' | 'createdAt'> = {
+        studentId: student.id,
+        turma: student.turma,
+        activity: 'Rotina',
+        tipo: 'ROTINA',
+        date: targetDate,
+        weekNumber,
+        year,
+        status: newMappedStatus,
+        rawStatus: newMappedStatus,
+        ...(newObs ? { observation: newObs } : {}),
+        instructorId: context.currentUser?.id || context.currentUser?.uid,
+        instructorName: context.currentUser?.name || 'Administração',
+        confirmadoNoBloco: true,
+        confirmedAt: new Date().toISOString(),
+      };
 
-      if (busca) {
-        const matches = findMatchingStudents(activeStudents, busca, matchedTurma);
-        if (matches.length === 0) {
-          return {
-            toolName,
-            success: false,
-            error: matchedTurma
-              ? `Nenhum aluno chamado "${busca}" encontrado na turma ${matchedTurma}.`
-              : `Nenhum aluno chamado "${busca}" encontrado no cadastro ativo.`,
-          };
+      if (context.onSaveRecord) {
+        await context.onSaveRecord(recordPayload);
+      } else {
+        const fullRec: AttendanceRecord = {
+          ...recordPayload,
+          id: docId,
+          createdAt: new Date().toISOString(),
+        };
+        const current = loadAttendanceRecords().filter((r) => r.id !== docId);
+        saveAttendanceRecords([fullRec, ...current]);
+        if (typeof window !== 'undefined') {
+          try { await saveRecordToFirestore(fullRec); } catch {}
         }
-
-        return {
-          toolName,
-          success: true,
-          data: {
-            total_encontrados: matches.length,
-            alunos: matches.slice(0, 10).map((s) => ({
-              nome: s.name,
-              turma: s.turma,
-              tipo_contrato: s.tipoContrato || 'regular',
-              horario_saida: (dayKey && s.horariosSaida?.[dayKey]) || s.horarioSaida || s.horarioPermanenciaLimite || '18:30',
-              transporte: s.tipoSaida === 'TRANSPORTE_ESCOLAR' ? 'van' : 'pais',
-              condutor: s.nomeCondutor || null,
-              observacoes: isUserAdmin ? s.notes || null : null,
-            })),
-          },
-        };
       }
 
-      if (matchedTurma) {
-        const turmaStudents = activeStudents.filter((s) => normalizeStr(s.turma) === normalizeStr(matchedTurma));
-        const expectedToday = turmaStudents.filter((s) => isStudentScheduledForDate(s, baseDate));
+      const valorAnteriorAudit = existing
+        ? { status: existingCategoryLabel, observacao: existing.observation || null }
+        : null;
 
-        return {
-          toolName,
-          success: true,
-          data: {
-            turma: matchedTurma,
-            total_ativos: turmaStudents.length,
-            esperados_hoje: expectedToday.length,
-            alunos: expectedToday.slice(0, 25).map((s) => ({
-              nome: s.name,
-              tipo_contrato: s.tipoContrato || 'regular',
-              horario_saida: (dayKey && s.horariosSaida?.[dayKey]) || s.horarioSaida || '18:30',
-            })),
-          },
-        };
-      }
+      await recordSofiaAuditLog({
+        toolName,
+        args,
+        currentUser: context.currentUser,
+        outcome: 'sucesso',
+        colecao: 'attendanceRecords',
+        documentoId: existing?.id || docId,
+        valorAnterior: valorAnteriorAudit,
+        valorNovo,
+        detail: `Presença "${args.status}" salva para ${student.name} em ${targetDate}`,
+      });
 
       return {
         toolName,
         success: true,
         data: {
-          total_alunos_ativos: activeStudents.length,
-          turmas: availableTurmas,
+          ok: true,
+          alunoId: student.id,
+          aluno: student.name,
+          turma: student.turma,
+          data: targetDate,
+          status: args.status,
+          observacao: newObs || null,
+          valorAnterior: valorAnteriorAudit,
+          valorNovo,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // consultarQuadroAtribuicoes(turma?, colaborador?)
-    // -------------------------------------------------------------------
-    case 'consultarQuadroAtribuicoes': {
-      const atribuicoes = context.quadroAtribuicoes && context.quadroAtribuicoes.length > 0
-        ? context.quadroAtribuicoes
-        : loadLocalQuadroAtribuicoes();
-      const turmasList = availableTurmas.length > 0 ? availableTurmas : atribuicoes.map((a) => a.turma);
-
-      if (args.turma) {
-        const matched = findTurmaFuzzy(turmasList, String(args.turma)) || String(args.turma);
-        const atrib = resolveAtribuicaoForTurma(matched, atribuicoes, context.users || []);
+    // =========================================================================
+    // 14. registrarPontoColaborador (Escrita)
+    // =========================================================================
+    case 'registrarPontoColaborador': {
+      const matchedUsers = findMatchingUsers(allUsers, args.colaboradorId);
+      if (matchedUsers.length === 0) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'erro',
+          detail: `Colaborador não encontrado: ${args.colaboradorId}`,
+        });
         return {
           toolName,
-          success: true,
+          success: false,
+          error: `Nenhum colaborador encontrado para "${args.colaboradorId}". Use listarColaboradores primeiro.`,
+          data: { ok: false, motivo: 'colaborador_nao_encontrado' },
+        };
+      }
+
+      if (matchedUsers.length > 1) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          detail: `Desambiguação necessária (${matchedUsers.length} colaboradores)`,
+        });
+        return {
+          toolName,
+          success: false,
+          needsDisambiguation: true,
+          error: 'Mais de um colaborador encontrado. Especifique antes de registrar o ponto.',
           data: {
-            turma: atrib.turma,
-            monitora: atrib.monitoraName || null,
-            assistente: atrib.monitoraAssistenteName || null,
-            adi: atrib.adiName || null,
-            turno: atrib.horarioTurno || null,
-            espaco_base: atrib.espacoBase || null,
+            ok: false,
+            precisa_desambiguacao: true,
+            candidatos: matchedUsers.map((u) => ({
+              id: u.id,
+              nome: u.name,
+              cargo: u.cargoLabel || u.role,
+              email: u.email,
+            })),
           },
         };
       }
 
-      if (args.colaborador) {
-        const cNorm = normalizeStr(String(args.colaborador));
-        const found = atribuicoes.filter(
-          (a) =>
-            normalizeStr(a.monitoraName).includes(cNorm) ||
-            normalizeStr(a.monitoraAssistenteName).includes(cNorm) ||
-            normalizeStr(a.adiName).includes(cNorm)
-        );
-        if (found.length === 0) {
-          return {
-            toolName,
-            success: false,
-            error: `Colaborador(a) "${args.colaborador}" não encontrado no Quadro de Atribuições.`,
-          };
+      const targetUser = matchedUsers[0];
+      const targetDate = args.data;
+      const effStart = getEffectiveStartDate(targetUser);
+      if (effStart && targetDate < effStart) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'erro',
+          detail: `Data ${targetDate} anterior à startDate ${effStart} de ${targetUser.name}`,
+        });
+        return {
+          toolName,
+          success: false,
+          error: `A data ${formatDateBR(targetDate)} é anterior à data de início/admissão de ${targetUser.name} (${formatDateBR(effStart)}).`,
+          data: { ok: false, motivo: 'anterior_start_date', startDate: effStart },
+        };
+      }
+
+      const docId = `${targetUser.id}_${targetDate}`;
+      const existing = allPontoRecords.find(
+        (r) => r.id === docId || (r.userId === targetUser.id && r.date === targetDate)
+      );
+
+      const nextEntry1 = args.entrada ?? (existing?.entry1 || existing?.entrada_1 || '');
+      const nextExit1 = args.saida ?? (existing?.exit1 || existing?.saida_1 || '');
+      const nextEntry2 = args.entrada2 ?? (existing?.entry2 || existing?.entrada_2 || '');
+      const nextExit2 = args.saida2 ?? (existing?.exit2 || existing?.saida_2 || '');
+
+      const hasExistingPunches = Boolean(
+        existing && (existing.entry1 || existing.exit1 || existing.entry2 || existing.exit2)
+      );
+      const isOverwritingField =
+        Boolean(args.entrada && (existing?.entry1 || existing?.entrada_1) && args.entrada !== (existing?.entry1 || existing?.entrada_1)) ||
+        Boolean(args.saida && (existing?.exit1 || existing?.saida_1) && args.saida !== (existing?.exit1 || existing?.saida_1)) ||
+        Boolean(args.entrada2 && (existing?.entry2 || existing?.entrada_2) && args.entrada2 !== (existing?.entry2 || existing?.entrada_2)) ||
+        Boolean(args.saida2 && (existing?.exit2 || existing?.saida_2) && args.saida2 !== (existing?.exit2 || existing?.saida_2));
+
+      const valorAnterior = existing
+        ? {
+            entrada: existing.entry1 || existing.entrada_1 || null,
+            saida: existing.exit1 || existing.saida_1 || null,
+            entrada2: existing.entry2 || existing.entrada_2 || null,
+            saida2: existing.exit2 || existing.saida_2 || null,
+            justificativa: existing.note || null,
+          }
+        : null;
+
+      const valorNovo = {
+        entrada: nextEntry1 || null,
+        saida: nextExit1 || null,
+        entrada2: nextEntry2 || null,
+        saida2: nextExit2 || null,
+        justificativa: args.justificativa || existing?.note || null,
+      };
+
+      if (hasExistingPunches && isOverwritingField && args.confirmado !== true) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          colecao: 'pontoRecords',
+          documentoId: existing?.id || docId,
+          valorAnterior,
+          valorNovo,
+          detail: `Sobrescrita de ponto para ${targetUser.name} em ${targetDate}`,
+        });
+        return buildConfirmationResult(toolName, {
+          colecao: 'pontoRecords',
+          documentoId: existing?.id || docId,
+          valorAnterior: valorAnterior!,
+          valorNovo,
+          resumoLegivel: `Atualizar marcações de ponto de ${targetUser.name} em ${formatDateBR(targetDate)}`,
+        });
+      }
+
+      const monthKey = targetDate.slice(0, 7);
+      const dayNumber = Number(targetDate.slice(8, 10)) || 1;
+      const nowIso = new Date().toISOString();
+      const updatedRecord: PontoRecord = {
+        ...(existing || {
+          id: docId,
+          userId: targetUser.id,
+          userName: targetUser.name,
+          date: targetDate,
+          monthKey,
+          dayNumber,
+          status: 'normal',
+          createdAt: nowIso,
+        }),
+        id: existing?.id || docId,
+        userId: targetUser.id,
+        userName: targetUser.name,
+        date: targetDate,
+        monthKey,
+        dayNumber,
+        entry1: nextEntry1,
+        exit1: nextExit1,
+        entry2: nextEntry2,
+        exit2: nextExit2,
+        entrada_1: nextEntry1,
+        saida_1: nextExit1,
+        entrada_2: nextEntry2,
+        saida_2: nextExit2,
+        status: existing?.status && existing.status !== 'pre_admissao' ? existing.status : 'normal',
+        ...(args.justificativa ? { note: args.justificativa } : {}),
+        updatedAt: nowIso,
+        updatedBy: context.currentUser?.name || 'Administração via Sofia',
+      };
+
+      const schedule = targetUser.contractSchedule || '11:40 - 17:40';
+      const holidays = context.holidays || [];
+      const isDiaDescanso = isWeekend(targetDate) || Boolean(isHolidayOrRecess(targetDate, holidays));
+      const calc = calculateDayWorkedMinutes(
+        updatedRecord,
+        schedule,
+        5,
+        targetUser.contractDailyMinutes,
+        isDiaDescanso,
+        holidays,
+        targetUser,
+        effStart
+      );
+      const saldoDiaMin = calc.overtimeMinutes - calc.missingMinutes;
+
+      if (context.onSavePontoRecord) {
+        await context.onSavePontoRecord(updatedRecord);
+      } else {
+        const list = loadPontoRecords().filter((r) => r.id !== updatedRecord.id);
+        savePontoRecords([...list, updatedRecord]);
+        if (typeof window !== 'undefined') {
+          try { await savePontoRecordToFirestore(updatedRecord); } catch {}
         }
-        return {
-          toolName,
-          success: true,
-          data: {
-            colaborador: args.colaborador,
-            atribuicoes: found.map((a) => ({
-              turma: a.turma,
-              turno: a.horarioTurno || null,
-              espaco: a.espacoBase || null,
-            })),
-          },
-        };
       }
+
+      await recordSofiaAuditLog({
+        toolName,
+        args,
+        currentUser: context.currentUser,
+        outcome: 'sucesso',
+        colecao: 'pontoRecords',
+        documentoId: updatedRecord.id,
+        valorAnterior,
+        valorNovo,
+        detail: `Ponto registrado para ${targetUser.name} em ${targetDate}`,
+      });
 
       return {
         toolName,
         success: true,
         data: {
-          atribuicoes: atribuicoes
-            .filter((a) => a.monitoraName || a.adiName)
-            .map((a) => ({
-              turma: a.turma,
-              monitora: a.monitoraName || null,
-              assistente: a.monitoraAssistenteName || null,
-              adi: a.adiName || null,
-              turno: a.horarioTurno || null,
-            })),
+          ok: true,
+          colaboradorId: targetUser.id,
+          colaborador: targetUser.name,
+          cargo: targetUser.cargoLabel || targetUser.role,
+          data: targetDate,
+          entrada: nextEntry1 || null,
+          saida: nextExit1 || null,
+          entrada2: nextEntry2 || null,
+          saida2: nextExit2 || null,
+          horasTrabalhadas: formatMinutesToHoursAndMinutes(calc.workedMinutes),
+          horasTrabalhadasMinutos: calc.workedMinutes,
+          horasEsperadas: formatMinutesToHoursAndMinutes(calc.expectedDailyMinutes),
+          saldoDia: formatMinutesToHoursAndMinutes(saldoDiaMin),
+          saldoDiaMinutos: saldoDiaMin,
+          valorAnterior,
+          valorNovo,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // navegarModulo(modulo)
-    // -------------------------------------------------------------------
-    case 'navegarModulo': {
-      const targetTab = String(args.modulo || 'momento') as TabType;
+    // =========================================================================
+    // 15. registrarSaidaAntecipada (Escrita)
+    // =========================================================================
+    case 'registrarSaidaAntecipada': {
+      const matches = findMatchingStudents(allStudents, args.alunoId, undefined, 'ativo');
+      if (matches.length === 0) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'erro',
+          detail: `Aluno ativo não encontrado: ${args.alunoId}`,
+        });
+        return {
+          toolName,
+          success: false,
+          error: `Nenhum aluno ativo encontrado para "${args.alunoId}". Use buscarAluno primeiro.`,
+          data: { ok: false, motivo: 'aluno_nao_encontrado' },
+        };
+      }
+
+      if (matches.length > 1) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          detail: `Desambiguação necessária (${matches.length} alunos)`,
+        });
+        return {
+          toolName,
+          success: false,
+          needsDisambiguation: true,
+          error: 'Mais de um aluno corresponde à busca. Especifique qual aluno antes de registrar.',
+          data: {
+            ok: false,
+            precisa_desambiguacao: true,
+            candidatos: matches.map(formatStudentSummary),
+          },
+        };
+      }
+
+      const student = matches[0];
+      const targetDate = args.data;
+      const docId = `${student.id}_Rotina_${targetDate}`;
+      const existing = allRecords.find(
+        (r) => r.id === docId || (r.studentId === student.id && r.date === targetDate && (r.activity === 'Rotina' || !r.activity))
+      );
+
+      const observacaoFinal = `Saída antecipada às ${args.horario} — Responsável: ${args.responsavelAutorizado}`;
+      const valorNovo = {
+        status: 'saida_antecipada',
+        horario: args.horario,
+        responsavelAutorizado: args.responsavelAutorizado,
+      };
+
+      if (existing && args.confirmado !== true) {
+        const valorAnterior = {
+          status: existing.status,
+          horario: existing.exitTime || null,
+          observacao: existing.observation || null,
+        };
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'aguardando_confirmacao',
+          colecao: 'attendanceRecords',
+          documentoId: existing.id || docId,
+          valorAnterior,
+          valorNovo,
+          detail: `Confirmação para atualizar saída antecipada de ${student.name} em ${targetDate}`,
+        });
+        return buildConfirmationResult(toolName, {
+          colecao: 'attendanceRecords',
+          documentoId: existing.id || docId,
+          valorAnterior,
+          valorNovo,
+          resumoLegivel: `Registrar saída antecipada de ${student.name} (${student.turma}) em ${formatDateBR(targetDate)} às ${args.horario} (Responsável: ${args.responsavelAutorizado})`,
+        });
+      }
+
+      const { year, weekNumber } = buildWeekInfoFromDate(targetDate);
+      const recordPayload: Omit<AttendanceRecord, 'id' | 'createdAt'> = {
+        studentId: student.id,
+        turma: student.turma,
+        activity: 'Rotina',
+        tipo: 'ROTINA',
+        date: targetDate,
+        weekNumber,
+        year,
+        status: 'saida_antecipada',
+        rawStatus: 'saida_antecipada',
+        exitTime: args.horario,
+        observation: observacaoFinal,
+        checkoutConfirmed: true,
+        instructorId: context.currentUser?.id || context.currentUser?.uid,
+        instructorName: context.currentUser?.name || 'Administração',
+        confirmadoNoBloco: true,
+        confirmedAt: new Date().toISOString(),
+      };
+
+      if (context.onSaveRecord) {
+        await context.onSaveRecord(recordPayload);
+      } else {
+        const fullRec: AttendanceRecord = {
+          ...recordPayload,
+          id: docId,
+          createdAt: new Date().toISOString(),
+        };
+        const current = loadAttendanceRecords().filter((r) => r.id !== docId);
+        saveAttendanceRecords([fullRec, ...current]);
+        if (typeof window !== 'undefined') {
+          try { await saveRecordToFirestore(fullRec); } catch {}
+        }
+      }
+
+      const valorAnteriorAudit = existing
+        ? {
+            status: existing.status,
+            horario: existing.exitTime || null,
+            observacao: existing.observation || null,
+          }
+        : null;
+
+      await recordSofiaAuditLog({
+        toolName,
+        args,
+        currentUser: context.currentUser,
+        outcome: 'sucesso',
+        colecao: 'attendanceRecords',
+        documentoId: existing?.id || docId,
+        valorAnterior: valorAnteriorAudit,
+        valorNovo,
+        detail: `Saída antecipada registrada para ${student.name} às ${args.horario}`,
+      });
+
+      return {
+        toolName,
+        success: true,
+        data: {
+          ok: true,
+          alunoId: student.id,
+          aluno: student.name,
+          turma: student.turma,
+          data: targetDate,
+          horario: args.horario,
+          responsavelAutorizado: args.responsavelAutorizado,
+          valorAnterior: valorAnteriorAudit,
+          valorNovo,
+        },
+      };
+    }
+
+    // =========================================================================
+    // 16. navegarParaTela (Escrita / Navegação UI sem reload)
+    // =========================================================================
+    case 'navegarParaTela': {
+      const targetTab = resolveTargetScreenTab(args.tela);
+      if (!targetTab) {
+        await recordSofiaAuditLog({
+          toolName,
+          args,
+          currentUser: context.currentUser,
+          outcome: 'erro',
+          detail: `Tela não reconhecida: ${args.tela}`,
+        });
+        return {
+          toolName,
+          success: false,
+          error: `Tela "${args.tela}" não encontrada no sistema.`,
+          data: { ok: false, motivo: 'tela_nao_encontrada' },
+        };
+      }
+
+      const rawFiltros = (args.filtros || {}) as SofiaScreenFilterPayload['filtros'];
+      const resolvedTurma = rawFiltros.turma
+        ? findTurmaFuzzy(availableTurmas, rawFiltros.turma) || rawFiltros.turma
+        : undefined;
+      const cleanFiltros: SofiaScreenFilterPayload['filtros'] = {
+        ...(rawFiltros.nome ? { nome: rawFiltros.nome } : {}),
+        ...(resolvedTurma ? { turma: resolvedTurma } : {}),
+        ...(rawFiltros.situacao ? { situacao: rawFiltros.situacao } : {}),
+        ...(rawFiltros.data ? { data: rawFiltros.data } : {}),
+      };
+
+      if (context.onSelectDate && cleanFiltros.data) {
+        context.onSelectDate(cleanFiltros.data);
+      }
+      if (context.onSelectTurma && resolvedTurma) {
+        context.onSelectTurma(resolvedTurma);
+      }
       if (context.onNavigateTab) {
         context.onNavigateTab(targetTab);
       }
-      return {
-        toolName,
-        success: true,
-        data: { modulo_aberto: targetTab },
+
+      const filterPayload: SofiaScreenFilterPayload = {
+        tab: targetTab,
+        filtros: cleanFiltros,
+        createdAt: Date.now(),
       };
-    }
 
-    // -------------------------------------------------------------------
-    // gerarEspelhoPontoPDF(colaboradorId?, mesAno?)
-    // -------------------------------------------------------------------
-    case 'gerarEspelhoPontoPDF': {
-      const colaboradorQuery = args.colaboradorId || context.currentUser?.name || '';
-      const mesAnoRaw = args.mesAno || '';
-
-      if (!colaboradorQuery) {
-        return { toolName, success: false, error: 'Nome do colaborador não informado.' };
-      }
-
-      const collaborator = await findCollaborator(colaboradorQuery, context.users);
-      if (!collaborator) {
-        return {
-          toolName,
-          success: false,
-          error: `Colaborador "${colaboradorQuery}" não encontrado no cadastro.`,
-        };
-      }
-
-      let targetMonth = new Date().getMonth() + 1;
-      let targetYear = new Date().getFullYear();
-
-      if (mesAnoRaw.includes('/')) {
-        const parts = mesAnoRaw.split('/');
-        targetMonth = parseInt(parts[0], 10);
-        targetYear = parseInt(parts[1], 10);
-      } else if (mesAnoRaw.includes('-')) {
-        const parts = mesAnoRaw.split('-');
-        targetYear = parseInt(parts[0], 10);
-        targetMonth = parseInt(parts[1], 10);
-      }
-
-      if (isNaN(targetMonth) || isNaN(targetYear) || targetMonth < 1 || targetMonth > 12) {
-        targetMonth = new Date().getMonth() + 1;
-        targetYear = new Date().getFullYear();
-      }
-
-      const daysInMonth = new Date(targetYear, targetMonth, 0).getDate();
-      const monthDaysGrid = [];
-      const userRecords = (context.pontoRecords || []).filter((r) => r.userId === collaborator.id);
-      const holidaysList = context.holidays || [];
-
-      for (let day = 1; day <= daysInMonth; day++) {
-        const dayStr = `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-        const dayRec = userRecords.find((r) => r.date === dayStr);
-        const dayOfWeekName = getDayOfWeekFromDate(dayStr);
-        const wk = isWeekend(dayStr);
-        const holidayItem = holidaysList.find((h) => {
-          if (h.endDate) return dayStr >= h.date && dayStr <= h.endDate;
-          return h.date === dayStr;
-        });
-        const dowNum = new Date(`${dayStr}T12:00:00`).getDay();
-        const defaultStatus = dowNum === 6
-          ? 'sabado'
-          : dowNum === 0
-          ? 'domingo'
-          : holidayItem
-          ? (holidayItem.type === 'recesso' ? 'recesso' : 'feriado')
-          : 'normal';
-
-        monthDaysGrid.push({
-          dayNumber: day,
-          dateStr: dayStr,
-          dayOfWeekLabel: dayOfWeekName,
-          dayOfWeekName,
-          isWeekend: wk,
-          isWk: wk,
-          isSat: dowNum === 6,
-          isSun: dowNum === 0,
-          defaultStatus,
-          holidayRecessName: holidayItem?.name,
-          holidayItem,
-          record: dayRec,
-        });
-      }
-
-      const financials = calculateMonthlyPontoFinancials({
-        records: userRecords,
-        holidays: context.holidays || [],
-        year: targetYear,
-        month: targetMonth,
-        regimeTrabalho: collaborator.regimeTrabalho || 'mensalista',
-        baseSalary: collaborator.baseSalary || 1200,
-        contractSchedule: collaborator.contractSchedule || (collaborator as any).assignedSchedule || '07:30 às 17:30',
-      });
-
-      const result = generateLivroPontoPDFReport({
-        user: collaborator,
-        month: targetMonth,
-        year: targetYear,
-        monthDaysGrid,
-        financials,
-        companyName: 'COLÉGIO CRESCER - CAMPINAS',
-        institutionName: 'Programa do Integral',
-        contractSchedule: collaborator.contractSchedule || (collaborator as any).assignedSchedule || '07:30 às 17:30',
-        contractDailyHoursFormatted: '8h 00m',
-        saveImmediately: false,
-      });
-
-      const downloadDisparado = triggerIdempotentPdfDownload(
-        toolName,
-        result.filename,
-        result.download,
-        context
-      );
-
-      return {
-        toolName,
-        success: true,
-        filename: result.filename,
-        downloadUrl: result.blobUrl || result.dataUrl,
-        data: {
-          ok: true,
-          nomeArquivo: result.filename,
-          download_automatico_disparado: downloadDisparado,
-          colaborador: collaborator.name,
-          mes: getMonthNameBR(targetMonth),
-          ano: targetYear,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // gerarAutorizacaoEntradaSaidaPDF(alunoId, motivo, horario?, justificativa?)
-    // -------------------------------------------------------------------
-    case 'gerarAutorizacaoEntradaSaidaPDF': {
-      const alunoQuery = args.alunoId || '';
-      const motivo: 'atraso' | 'saida_antecipada' =
-        args.motivo === 'saida_antecipada' ? 'saida_antecipada' : 'atraso';
-      const horario = normalizeTime(args.horario) || args.horario || getNowTimeSaoPaulo();
-
-      const matches = findMatchingStudents(context.students, alunoQuery);
-      if (matches.length === 0) {
-        return { toolName, success: false, error: `Aluno "${alunoQuery}" não encontrado no cadastro.` };
-      }
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-
-      const student = matches[0];
-      const { filename, blobUrl, download } = generateAutorizacaoPDFBlob({
-        student,
-        motivo,
-        horario,
-        data: todaySaoPaulo,
-        justificativa: args.justificativa,
-        emissor: context.currentUser?.name || 'Coordenação do Integral',
-      });
-
-      const downloadDisparado = triggerIdempotentPdfDownload(
-        toolName,
-        filename,
-        download,
-        context
-      );
-
-      return {
-        toolName,
-        success: true,
-        filename,
-        downloadUrl: blobUrl,
-        data: {
-          ok: true,
-          nomeArquivo: filename,
-          download_automatico_disparado: downloadDisparado,
-          aluno: student.name,
-          turma: student.turma,
-          motivo,
-          horario,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // registrarFaltaFrequencia(alunoId, data?, justificativa?, confirmado?)
-    // -------------------------------------------------------------------
-    case 'registrarFaltaFrequencia': {
-      const alunoQuery = args.alunoId || '';
-      const turmaQuery = args.turma ? String(args.turma).trim() : undefined;
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const justificativa = args.justificativa || 'Falta registrada via Sofia';
-
-      let matches = findMatchingStudents(context.students, alunoQuery, turmaQuery);
-      if (matches.length === 0) {
-        return { toolName, success: false, error: `Aluno "${alunoQuery}" não encontrado.` };
-      }
-
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-
-      const student = matches[0];
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Registrar falta na chamada',
-          aluno: student.name,
-          turma: student.turma,
-          data: formatDateBR(targetDate),
-          justificativa,
-        });
-      }
-
-      if (!context.onSaveRecord) {
-        return { toolName, success: false, error: 'Função de gravação indisponível no momento.' };
-      }
-
-      const { year, weekNumber } = buildWeekInfoFromDate(targetDate);
-      await context.onSaveRecord({
-        studentId: student.id,
-        turma: (student.turma as any) || '1º Ano Azul',
-        date: targetDate,
-        weekNumber,
-        year,
-        status: 'falta',
-        activity: 'Rotina',
-        observation: justificativa,
-      });
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          aluno: student.name,
-          turma: student.turma,
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          status: 'falta',
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // dispararAlertaWhatsApp(destinatario, mensagem, confirmado?)
-    // -------------------------------------------------------------------
-    case 'dispararAlertaWhatsApp': {
-      const destinatario = args.destinatario || 'Coordenação';
-      const mensagem = String(args.mensagem || '').trim();
-      if (!mensagem) {
-        return { toolName, success: false, error: 'Texto da mensagem não informado.' };
-      }
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Preparar aviso via WhatsApp',
-          destinatario: Array.isArray(destinatario) ? destinatario.join(', ') : String(destinatario),
-          mensagem,
-        });
-      }
-
-      let phone = '5519999999999';
-      const cleanDest = normalizeStr(String(destinatario));
-      if (cleanDest.includes('coord')) {
-        phone = '5519981234567';
-      } else {
-        const rawDigits = String(destinatario).replace(/\D/g, '');
-        if (rawDigits.length >= 10) {
-          phone = rawDigits.startsWith('55') ? rawDigits : `55${rawDigits}`;
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.setItem(SOFIA_PENDING_FILTER_STORAGE_KEY, JSON.stringify(filterPayload));
+        } catch {}
+        if (typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent(SOFIA_SCREEN_FILTER_EVENT, { detail: filterPayload }));
         }
       }
 
-      const whatsappUrl = `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(mensagem)}`;
-      return {
+      await recordSofiaAuditLog({
         toolName,
-        success: true,
-        whatsappUrl,
-        data: {
-          destinatario,
-          telefone: formatPhoneDisplay(phone),
-          mensagem,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // gerarTermoSaidaAvulsa(alunoId, nomeRetirante, ...)
-    // -------------------------------------------------------------------
-    case 'gerarTermoSaidaAvulsa': {
-      const alunoQuery = args.alunoId || '';
-      const nomeRetirante = args.nomeRetirante || 'Responsável Autorizado';
-      const documentoRetirante = args.documentoRetirante || 'Informado na portaria';
-      const parentesco = args.parentesco || 'Responsável';
-      const motivoSaida = args.motivoSaida || 'Saída antecipada autorizada';
-      const horarioSaida = normalizeTime(args.horarioSaida) || args.horarioSaida || getNowTimeSaoPaulo();
-
-      const matches = findMatchingStudents(context.students, alunoQuery);
-      if (matches.length === 0) {
-        return { toolName, success: false, error: `Aluno "${alunoQuery}" não encontrado.` };
-      }
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-
-      const student = matches[0];
-      const pdfResult = generateTermoSaidaAvulsaPDF(
-        {
-          student,
-          nomeRetirante,
-          documentoRetirante,
-          parentesco,
-          motivoSaida,
-          dataSaida: todaySaoPaulo,
-          horarioSaida,
-          responsavelLiberacao: context.currentUser?.name || 'Equipe Integral',
-        },
-        typeof document !== 'undefined'
-      );
-
-      if (context.onSaveRecord) {
-        const { year, weekNumber } = buildWeekInfoFromDate(todaySaoPaulo);
-        await context.onSaveRecord({
-          studentId: student.id,
-          turma: (student.turma as any) || '1º Ano Azul',
-          date: todaySaoPaulo,
-          weekNumber,
-          year,
-          status: 'saida_antecipada',
-          activity: 'Rotina',
-          exitTime: horarioSaida,
-          checkoutConfirmed: true,
-          observation: `Termo de Saída Avulsa: retirado por ${nomeRetirante} (${parentesco} - Doc: ${documentoRetirante}) às ${horarioSaida}.`,
-        });
-      }
+        args: { tela: targetTab, filtros: cleanFiltros },
+        currentUser: context.currentUser,
+        outcome: 'sucesso',
+        colecao: 'ui_navigation',
+        documentoId: targetTab,
+        valorNovo: { tab: targetTab, filtros: cleanFiltros },
+        detail: `Navegação automática para "${targetTab}"`,
+      });
 
       return {
         toolName,
         success: true,
-        filename: pdfResult.filename,
-        downloadUrl: pdfResult.blobUrl || pdfResult.dataUrl,
         data: {
           ok: true,
-          nomeArquivo: pdfResult.filename,
-          aluno: student.name,
-          turma: student.turma,
-          retirante: nomeRetirante,
-          horario: horarioSaida,
+          tab: targetTab,
+          filtrosAplicados: cleanFiltros,
         },
       };
     }
 
-    // -------------------------------------------------------------------
-    // alterarAnoLetivoAluno(alunoId, novoAnoLetivo, confirmado?)
-    // -------------------------------------------------------------------
-    case 'alterarAnoLetivoAluno': {
-      const alunoQuery = args.alunoId || args.nomeAluno || '';
-      let novoAno = Number(args.novoAnoLetivo || args.anoLetivo || 2027);
-      if (isNaN(novoAno) || (novoAno !== 2026 && novoAno !== 2027)) novoAno = 2027;
-
-      const matches = findMatchingStudents(context.students, alunoQuery);
-      if (matches.length === 0) {
-        return { toolName, success: false, error: `Aluno "${alunoQuery}" não encontrado.` };
-      }
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-      const student = matches[0];
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Alterar ano letivo / rematrícula do aluno',
-          aluno: student.name,
-          turma: student.turma,
-          ano_atual: student.anoLetivo || 2026,
-          novo_ano_letivo: novoAno,
-        });
-      }
-
-      const updated = await updateStudent(student.id, { anoLetivo: novoAno });
-      if (!updated) {
-        return { toolName, success: false, error: 'Não foi possível salvar a alteração de ano letivo.' };
-      }
-
-      const idx = context.students.findIndex((s) => s.id === student.id);
-      if (idx !== -1) context.students[idx] = updated;
-
-      return {
-        toolName,
-        success: true,
-        data: { aluno: student.name, turma: student.turma, novo_ano_letivo: novoAno },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // consultarResumoFinanceiro(anoLetivo?)
-    // -------------------------------------------------------------------
-    case 'consultarResumoFinanceiro': {
-      let targetAno = Number(args.anoLetivo || new Date().getFullYear());
-      if (isNaN(targetAno)) targetAno = 2026;
-
-      const allProfiles = loadLocalFinancialProfiles();
-      let profiles = allProfiles.filter((p) => p.anoLetivo === targetAno);
-      if (profiles.length === 0) {
-        const studentsAno = context.students.filter((s) => (s.anoLetivo || 2026) === targetAno);
-        profiles = studentsAno.map((s) => buildDefaultFinancialProfile(s, targetAno));
-      }
-
-      const allExpenses = loadLocalFinancialExpenses();
-      const expenses = allExpenses.filter((e) => e.anoLetivo === targetAno);
-      const metrics = calculateFinancialMetrics(profiles, expenses);
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          ano_letivo: targetAno,
-          receita_confirmada: metrics.receitaConfirmada,
-          receita_prevista_mensal: metrics.receitaPrevistaMensal,
-          total_despesas_mes: metrics.totalDespesasMes,
-          saldo_liquido_operacional: metrics.saldoLiquidoOperacional,
-          taxa_adimplencia: metrics.taxaAdimplencia,
-          em_dia: metrics.totalEmDia,
-          pendentes: metrics.totalPendentes,
-          atrasados: metrics.totalAtrasados,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // cadastrarAluno(...)
-    // -------------------------------------------------------------------
-    case 'cadastrarAluno': {
-      const dados = args.dadosAluno || args;
-      const nome = String(dados.nome || '').trim();
-      const turmaRaw = String(dados.turmaId || '1º Ano Azul');
-      const turmaId = findTurmaFuzzy(availableTurmas, turmaRaw) || turmaRaw;
-
-      if (!nome) {
-        return { toolName, success: false, error: 'Nome do aluno não informado.' };
-      }
-
-      const newStudent = await createStudent({
-        nome,
-        turmaId,
-        responsavel: dados.responsavel || '',
-        telefone: dados.telefone || '',
-        horarioEntradaSaida: dados.horarioEntradaSaida || '11:40 - 17:40',
-      });
-
-      if (context.students && !context.students.some((s) => s.id === newStudent.id)) {
-        context.students.unshift(newStudent);
-      }
-
-      return {
-        toolName,
-        success: true,
-        data: { nome: newStudent.name, turma: newStudent.turma },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // editarAluno(alunoId, dadosAtualizados, confirmado?)
-    // -------------------------------------------------------------------
-    case 'editarAluno': {
-      const alunoId = args.alunoId || '';
-      const dadosAtualizados = args.dadosAtualizados || {};
-      if (!alunoId) return { toolName, success: false, error: 'Aluno não informado.' };
-
-      const matches = findMatchingStudents(context.students, alunoId);
-      if (matches.length > 1) {
-        return {
-          toolName,
-          success: false,
-          needsDisambiguation: true,
-          error: 'Mais de um aluno encontrado com esse nome.',
-          data: { opcoes: matches.slice(0, 6).map((s) => ({ nome: s.name, turma: s.turma })) },
-        };
-      }
-      const found = matches[0];
-      if (!found && !context.students.some((s) => s.id === alunoId)) {
-        return { toolName, success: false, error: `Aluno "${alunoId}" não encontrado para atualização.` };
-      }
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Atualizar cadastro do aluno',
-          aluno: found ? found.name : alunoId,
-          turma: found?.turma || null,
-          alteracoes: dadosAtualizados,
-        });
-      }
-
-      const targetStudentId = found ? found.id : alunoId;
-      const updated = await updateStudent(targetStudentId, dadosAtualizados);
-      if (!updated) {
-        return { toolName, success: false, error: `Aluno "${alunoId}" não encontrado para atualização.` };
-      }
-
-      const idx = context.students.findIndex((s) => s.id === updated.id);
-      if (idx !== -1) context.students[idx] = updated;
-
-      return {
-        toolName,
-        success: true,
-        data: { nome: updated.name, turma: updated.turma },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // cadastrarUsuario(..., confirmado?)
-    // -------------------------------------------------------------------
-    case 'cadastrarUsuario': {
-      const dados = args.dadosUsuario || args;
-      const nome = String(dados.nome || '').trim();
-      const email = String(dados.email || '').trim().toLowerCase();
-      const funcao = dados.funcao || '';
-      const cargo = dados.cargo || '';
-      const perfil = String(dados.perfil || 'MONITOR').toUpperCase();
-
-      if (!nome || !email) {
-        return { toolName, success: false, error: 'Nome e e-mail do colaborador são obrigatórios.' };
-      }
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Cadastrar novo colaborador no sistema',
-          nome,
-          email,
-          perfil,
-          cargo: cargo || funcao || (perfil === 'ADMIN' ? 'Coordenador(a)' : perfil === 'ADI' ? 'ADI / Apoio' : 'Monitor(a)'),
-        });
-      }
-
-      const isAdm = perfil === 'ADMIN';
-      const isAdi = perfil === 'ADI';
-      const newUser: UserProfile = {
-        id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-        name: nome,
-        email,
-        role: isAdm ? 'coordenador' : isAdi ? 'auxiliar' : 'professor',
-        cargoLabel: cargo || funcao || (isAdm ? 'Coordenador(a)' : isAdi ? 'ADI / Apoio' : 'Monitor(a)'),
-        status: 'ATIVO',
-        canManageStudents: isAdm,
-        canMarkAttendance: true,
-        allowedTabs: isAdm ? ALL_APP_TAB_IDS : ['momento', 'frequencia', 'semanario', 'manual'],
-        contractSchedule: '07:30 - 17:30',
-        contractDailyHoursFormatted: '8h 00m',
-        baseSalary: 1200,
-        regimeTrabalho: 'mensalista',
-      };
-
-      const saved = await saveUser(newUser);
-      return {
-        toolName,
-        success: true,
-        data: { nome: saved.name, cargo: saved.cargoLabel, perfil },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // gerarListaChamadaPDF(turmaId?)
-    // -------------------------------------------------------------------
-    case 'gerarListaChamadaPDF': {
-      const rawTurma = args.turmaId || context.selectedTurma || 'TODAS';
-      const turmaId = rawTurma !== 'TODAS' ? findTurmaFuzzy(availableTurmas, rawTurma) || rawTurma : 'TODAS';
-
-      const result = generateNominalListPDF({
-        title: `Lista de Chamada Nominal — ${turmaId}`,
-        turma: turmaId,
-        students: context.students,
-        records: context.records,
-        currentUser: context.currentUser || undefined,
-        saveImmediately: false,
-      });
-
-      const resolvedFilename = result.filename || `Lista_Chamada_${turmaId.replace(/\s+/g, '_')}.pdf`;
-      const downloadDisparado = triggerIdempotentPdfDownload(
-        toolName,
-        resolvedFilename,
-        result.download,
-        context
-      );
-
-      return {
-        toolName,
-        success: true,
-        filename: resolvedFilename,
-        downloadUrl: result.blobUrl || result.dataUrl,
-        data: {
-          ok: true,
-          nomeArquivo: resolvedFilename,
-          download_automatico_disparado: downloadDisparado,
-          turma: turmaId,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // lancarFrequenciaTurma(turmaId, data?, chamadas?, confirmado?)
-    // -------------------------------------------------------------------
-    case 'lancarFrequenciaTurma': {
-      const rawTurma = args.turmaId || context.selectedTurma || '';
-      if (!rawTurma) {
-        return { toolName, success: false, error: 'Turma não informada para o lançamento de chamada.' };
-      }
-      const turmaId = findTurmaFuzzy(availableTurmas, rawTurma) || rawTurma;
-
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      let chamadas = Array.isArray(args.chamadas) ? args.chamadas : [];
-
-      if (chamadas.length === 0) {
-        const turmaStudents = (context.students || []).filter(
-          (s) =>
-            normalizeStr(s.turma) === normalizeStr(turmaId) &&
-            isStudentActiveOnDate(s, targetDate) &&
-            isStudentScheduledForDate(s, targetDate)
-        );
-        chamadas = turmaStudents.map((s) => ({ alunoId: s.id, presente: true }));
-      }
-
-      if (requiresConfirmation(toolName) && args.confirmado !== true) {
-        const totalPresentesPrev = chamadas.filter((c: any) => c.presente !== false).length;
-        const totalFaltasPrev = chamadas.filter((c: any) => c.presente === false).length;
-        return buildConfirmationPromptResult(toolName, {
-          acao: 'Lançar chamada completa da turma',
-          turma: turmaId,
-          data: formatDateBR(targetDate),
-          total_alunos: chamadas.length,
-          presentes_previstos: totalPresentesPrev,
-          faltas_previstas: totalFaltasPrev,
-        });
-      }
-
-      const res = await lancarFrequenciaTurma({
-        turmaId,
-        data: targetDate,
-        chamadas,
-        instructorName: context.currentUser?.name || 'Sofia',
-        onSaveRecord: context.onSaveRecord,
-      });
-
-      return {
-        toolName,
-        success: true,
-        data: {
-          turma: res.turma,
-          data: res.data,
-          data_formatada: formatDateBR(res.data),
-          total_alunos: res.totalAlunos,
-          presentes: res.presentes,
-          faltas: res.faltas,
-        },
-      };
-    }
-
-    // -------------------------------------------------------------------
-    // cadastrarRefeicaoCardapio(data?, tipo?, descricao)
-    // -------------------------------------------------------------------
-    case 'cadastrarRefeicaoCardapio': {
-      const targetDate = resolveDateArg(args.data, todaySaoPaulo);
-      const tipo: 'Almoço' | 'Lanche' =
-        String(args.tipo || 'Almoço').toLowerCase().includes('lanche') ? 'Lanche' : 'Almoço';
-      const descricao = String(args.descricao || '').trim();
-      if (!descricao) {
-        return { toolName, success: false, error: 'Descrição da refeição não informada.' };
-      }
-
-      const res = await cadastrarRefeicaoCardapioService(targetDate, tipo, descricao);
-      return {
-        toolName,
-        success: true,
-        data: {
-          data: targetDate,
-          data_formatada: formatDateBR(targetDate),
-          tipo,
-          descricao,
-          dayItem: res.dayItem,
-        },
-      };
-    }
-
-    default:
+    default: {
       return {
         toolName,
         success: false,
-        error: `Ação "${String(toolName)}" não reconhecida.`,
+        error: `Ferramenta "${String(toolName)}" não implementada.`,
+        data: { ok: false },
       };
+    }
   }
+}
+
+export function isReadOnlySofiaTool(toolName: SofiaAgentToolName): boolean {
+  return READ_ONLY_SOFIA_TOOLS.has(toolName);
+}
+
+export function parseTimeToMinutesSafe(timeStr?: string): number | null {
+  return parseTimeToMinutes(timeStr);
 }

@@ -77,6 +77,7 @@ export interface SofiaAgentProps {
   feedbacksCount?: number;
   feedbacksPendingCount?: number;
   onSaveRecord?: (record: Omit<AttendanceRecord, 'id' | 'createdAt'>) => Promise<void> | void;
+  onSavePontoRecord?: (record: PontoRecord) => Promise<void> | void;
   onNavigateTab?: (tab: any) => void;
   onSelectTurma?: (turma: any) => void;
   onSelectDate?: (date: string) => void;
@@ -86,41 +87,34 @@ export interface SofiaAgentProps {
 
 function getFriendlyToolStatus(toolName: string | null): string {
   switch (toolName) {
-    case 'consultarAtividadesMomento':
-    case 'consultarGradeHoraria':
-      return 'Vendo a grade e o que tá rolando agora...';
-    case 'consultarFrequenciaHoje':
-    case 'obterResumoFrequenciaPorData':
-    case 'lancarFrequenciaTurma':
-    case 'registrarFaltaFrequencia':
-      return 'Conferindo a chamada...';
-    case 'gerar_pdf_frequencia':
-    case 'gerarListaChamadaPDF':
-      return 'Gerando o PDF da chamada...';
+    case 'buscarAluno':
+    case 'listarAlunosPorTurma':
+    case 'listarAlunosInativos':
+      return 'Consultando a ficha e lista de alunos...';
+    case 'consultarChamada':
+    case 'registrarPresencaAluno':
+      return 'Conferindo e atualizando a chamada...';
+    case 'consultarPontoColaborador':
+    case 'listarColaboradores':
+    case 'registrarPontoColaborador':
+      return 'Conferindo o Livro Ponto e equipe...';
+    case 'consultarSaidasAntecipadas':
     case 'registrarSaidaAntecipada':
-    case 'confirmarSaidaAluno':
-    case 'consultarAlertasSaidaHoje':
-    case 'gerarTermoSaidaAvulsa':
-    case 'gerarAutorizacaoEntradaSaidaPDF':
-      return 'Checando e atualizando as saídas...';
-    case 'consultarCardapio':
-    case 'cadastrarRefeicaoCardapio':
-      return 'Olhando o cardápio...';
+      return 'Checando e registrando saídas antecipadas...';
+    case 'consultarFinanceiro':
+      return 'Consultando os dados financeiros...';
     case 'consultarSemanario':
       return 'Conferindo o semanário...';
-    case 'consultarManualNormas':
-      return 'Consultando o manual...';
-    case 'consultarAlunosOuTurma':
-    case 'cadastrarAluno':
-    case 'editarAluno':
-      return 'Buscando na lista de alunos...';
-    case 'consultarQuadroAtribuicoes':
-      return 'Vendo quem está com cada turma...';
-    case 'consultarLivroPonto':
-    case 'gerarEspelhoPontoPDF':
-      return 'Conferindo o ponto...';
+    case 'consultarAtribuicoes':
+      return 'Consultando o quadro de atribuições...';
+    case 'consultarCardapio':
+      return 'Olhando o cardápio...';
+    case 'consultarEscala':
+      return 'Consultando a escala e grade horária...';
+    case 'navegarParaTela':
+      return 'Abrindo a tela com os filtros solicitados...';
     default:
-      return 'Um segundinho, já vejo isso...';
+      return 'Consultando os dados reais do sistema...';
   }
 }
 
@@ -141,6 +135,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   pontoRecords,
   activeTurmas,
   onSaveRecord,
+  onSavePontoRecord,
   onNavigateTab,
   onSelectTurma,
   onSelectDate,
@@ -285,11 +280,13 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<any>(null);
 
-  // Estado ao vivo RAG
+  // Estado ao vivo RAG (enxuto e calculado em código)
   const appState = buildLiveAppStateSummary({
     students,
     records,
     pontoRecords,
+    users,
+    holidays,
     currentUser: effectiveUser,
     selectedDate,
     activeTab,
@@ -315,6 +312,7 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
     holidays,
     activitiesList,
     onSaveRecord,
+    onSavePontoRecord,
     onNavigateTab,
     onSelectTurma,
     onSelectDate,
@@ -845,9 +843,22 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                       className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs space-y-1.5 text-[11px]"
                     >
                       <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span className="font-mono font-bold text-slate-900">
-                          {entry.toolName}
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-bold text-slate-900">
+                            {entry.toolName}
+                          </span>
+                          {entry.origem && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold text-[9px]">
+                              {entry.origem}
+                            </span>
+                          )}
+                          {entry.colecao && (
+                            <span className="font-mono text-[10px] text-slate-500">
+                              {entry.colecao}
+                              {entry.documentoId ? `/${entry.documentoId}` : ''}
+                            </span>
+                          )}
+                        </div>
                         <span className={`px-2 py-0.5 rounded-md border font-bold text-[10px] ${badgeClass}`}>
                           {outcomeLabel}
                         </span>
@@ -862,6 +873,22 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                       </div>
                       {entry.detail && (
                         <p className="text-slate-600 leading-snug">{entry.detail}</p>
+                      )}
+                      {(entry.valorAnterior !== undefined || entry.valorNovo !== undefined) && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                          {entry.valorAnterior !== undefined && (
+                            <div className="bg-rose-50/70 border border-rose-200/70 rounded-lg p-1.5 text-[10px] font-mono overflow-x-auto">
+                              <span className="block font-bold text-rose-800 mb-0.5">Antes</span>
+                              <span className="text-slate-700">{JSON.stringify(entry.valorAnterior)}</span>
+                            </div>
+                          )}
+                          {entry.valorNovo !== undefined && (
+                            <div className="bg-emerald-50/70 border border-emerald-200/70 rounded-lg p-1.5 text-[10px] font-mono overflow-x-auto">
+                              <span className="block font-bold text-emerald-800 mb-0.5">Depois</span>
+                              <span className="text-slate-700">{JSON.stringify(entry.valorNovo)}</span>
+                            </div>
+                          )}
+                        </div>
                       )}
                       {entry.argsSummary && Object.keys(entry.argsSummary).length > 0 && (
                         <pre className="bg-slate-100 text-slate-700 rounded-lg p-2 text-[10px] overflow-x-auto font-mono">
@@ -916,15 +943,10 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                           (tr.success &&
                             !tr.data?.requer_confirmacao &&
                             [
-                              'registrarFaltaFrequencia',
+                              'registrarPresencaAluno',
+                              'registrarPontoColaborador',
                               'registrarSaidaAntecipada',
-                              'confirmarSaidaAluno',
-                              'lancarFrequenciaTurma',
-                              'cadastrarAluno',
-                              'editarAluno',
-                              'cadastrarUsuario',
-                              'cadastrarRefeicaoCardapio',
-                              'alterarAnoLetivoAluno',
+                              'navegarParaTela',
                             ].includes(tr.toolName)))
                       );
 
@@ -937,19 +959,18 @@ export const SofiaAgent: React.FC<SofiaAgentProps> = ({
                               {tr.success &&
                                 !tr.data?.requer_confirmacao &&
                                 [
-                                  'registrarFaltaFrequencia',
+                                  'registrarPresencaAluno',
+                                  'registrarPontoColaborador',
                                   'registrarSaidaAntecipada',
-                                  'confirmarSaidaAluno',
-                                  'lancarFrequenciaTurma',
-                                  'cadastrarAluno',
-                                  'editarAluno',
-                                  'cadastrarUsuario',
-                                  'cadastrarRefeicaoCardapio',
-                                  'alterarAnoLetivoAluno',
+                                  'navegarParaTela',
                                 ].includes(tr.toolName) && (
                                   <div className="flex items-center space-x-2 text-emerald-700 font-semibold bg-emerald-50 px-2.5 py-1.5 rounded-xl border border-emerald-200">
                                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                                    <span>Pronto, salvo por aqui!</span>
+                                    <span>
+                                      {tr.toolName === 'navegarParaTela'
+                                        ? 'Tela aberta com os filtros aplicados!'
+                                        : 'Pronto, salvo no sistema!'}
+                                    </span>
                                   </div>
                                 )}
 

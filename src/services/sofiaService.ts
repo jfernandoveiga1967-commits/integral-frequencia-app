@@ -1,8 +1,8 @@
 /**
  * sofiaService.ts
  * Orquestrador da Assistente Sofia (Colégio Crescer).
- * Envia contexto ao vivo em America/Sao_Paulo, executa Function Calling real em modo AUTO
- * com até 4 chamadas sequenciais por pedido, functionResponse estruturado e trava anti-repetição.
+ * Constrói contexto fixo enxuto (America/Sao_Paulo), executa Function Calling real em modo AUTO
+ * com até 6 chamadas encadeadas, functionResponse estruturado e trava anti-repetição.
  */
 
 import {
@@ -11,17 +11,26 @@ import {
   PontoRecord,
   UserProfile,
   ScheduleBlock,
+  HolidayItem,
   AppStateSummary,
+  AVAILABLE_APP_TABS,
   SofiaChatMessage,
   SofiaToolCall,
   SofiaToolResult,
   SofiaToolExecutionStep,
   SofiaAgentToolName,
   SofiaAdminAiAlert,
+  SofiaPontoBatidaResumo,
+  SofiaPontoSemBatidaResumo,
+  SofiaChamadaTurmaResumo,
+  SofiaAusenteHojeResumo,
+  SofiaSaidaAntecipadaHojeResumo,
 } from '../types';
 import {
   formatDateBR,
   getDayOfWeekFromDate,
+  isHolidayOrRecess,
+  isWeekend,
   toISODateString,
 } from '../utils/dateUtils';
 import {
@@ -29,11 +38,16 @@ import {
   getTodayISOSaoPaulo,
   getNowTimeSaoPaulo,
 } from '../utils/frequenciaUtils';
-import { getCurrentActivityForTurma, extractSlotLimits } from '../utils/timeUtils';
-import { loadMonthlyMenu } from '../utils/cardapioStorage';
-import { isAdmin } from '../utils/authUtils';
 import {
-  formatHourPTBR,
+  calculateDayWorkedMinutes,
+  formatMinutesToHoursAndMinutes,
+  getDayPontoStatus,
+  getEffectiveStartDate,
+  isContinuousShift,
+} from '../utils/pontoUtils';
+import { isAdmin, isUserActive } from '../utils/authUtils';
+import {
+  formatExtendedDatePTBR,
   getDayOfWeekFullPTBR,
   SOFIA_CORE_TRAINING_PROMPT,
   SOFIA_DEFAULT_MODEL,
@@ -42,7 +56,13 @@ import {
 import {
   executeSofiaTool,
   SofiaToolExecutionContext,
+  normalizeStr,
 } from './sofiaTools';
+import {
+  READ_ONLY_SOFIA_TOOLS,
+  WRITE_SOFIA_TOOLS,
+  isValidSofiaToolName,
+} from './sofiaToolValidation';
 import {
   SOFIA_ADMIN_ALERT_EVENT,
   getStoredSofiaAdminAlert,
@@ -58,14 +78,17 @@ export {
   getStoredSofiaAdminAlert,
   saveSofiaAdminAlert,
   clearStoredSofiaAdminAlert,
+  READ_ONLY_SOFIA_TOOLS,
+  WRITE_SOFIA_TOOLS,
 };
 
 export const SOFIA_SYSTEM_INSTRUCTION = SOFIA_CORE_TRAINING_PROMPT;
 
-const MAX_TOOL_STEPS = 4;
+const MAX_TOOL_STEPS = 6;
+const MAX_SUMMARY_CHARS = 5000;
 
 /**
- * Extrai data e contexto temporal de consultas em linguagem natural (ex: "ontem", "anteontem", "dia 28")
+ * Extrai data e contexto temporal de consultas em linguagem natural
  */
 export function extractDateFromTemporalQuery(
   rawQuery: string,
@@ -105,38 +128,23 @@ export function extractDateFromTemporalQuery(
     return { targetDate: `${y}-${m}-${d}`, isHistorical: true, label: `${d}/${m}/${y}` };
   }
 
-  const diaMatch = rawQuery.match(/\bdia\s+(\d{1,2})(?:\s+de\s+([a-zA-Zç]+))?(?:\s+de\s+(\d{4}))?\b/i);
-  if (diaMatch) {
-    const day = parseInt(diaMatch[1], 10);
-    if (day >= 1 && day <= 31) {
-      let month = ref.getMonth();
-      let year = ref.getFullYear();
-
-      if (diaMatch[2]) {
-        const mStr = diaMatch[2].toLowerCase();
-        const monthNames = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
-        const idx = monthNames.findIndex((m) => mStr.startsWith(m));
-        if (idx !== -1) month = idx;
-      }
-      if (diaMatch[3]) {
-        year = parseInt(diaMatch[3], 10);
-      }
-      const targetDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-      return { targetDate, isHistorical: true, label: `dia ${day}` };
-    }
-  }
-
   return { targetDate: getTodayISOSaoPaulo(ref), isHistorical: false, label: 'hoje' };
 }
 
 /**
- * Constrói o resumo do estado global em tempo real da escola usando a mesma Fonte Única de Verdade
- * das ferramentas e do painel de frequência (America/Sao_Paulo).
+ * Constrói o Contexto Fixo Enxuto do dia (America/Sao_Paulo), calculado 100% em código:
+ * - Livro Ponto hoje (respeitando startDate): comBatidaHoje & semBatidaHoje
+ * - Chamada por turma + nomes dos ausentes
+ * - Saídas antecipadas do dia
+ * - Catálogo de turmas e módulos
+ * - Trava automática de truncamento caso exceda o limite seguro de tokens
  */
 export function buildLiveAppStateSummary(params: {
   students: Student[];
   records: AttendanceRecord[];
   pontoRecords?: PontoRecord[];
+  users?: UserProfile[];
+  holidays?: HolidayItem[];
   currentUser?: UserProfile | null;
   selectedDate: string;
   activeTab?: string;
@@ -150,48 +158,191 @@ export function buildLiveAppStateSummary(params: {
   const dayOfWeek = getDayOfWeekFromDate(dateStr);
   const dayOfWeekFull = getDayOfWeekFullPTBR(dateStr);
   const formattedDate = formatDateBR(dateStr);
-
-  const metrics = getUnifiedSofiaAttendanceMetrics({
-    dateStr,
-    students: params.students || [],
-    records: params.records || [],
-    activeTurmas: params.activeTurmas,
-  });
+  const formattedDateExtended = `${dayOfWeekFull}, ${formatExtendedDatePTBR(dateStr)}`;
 
   const turmasList =
     params.activeTurmas && params.activeTurmas.length > 0
       ? params.activeTurmas
-      : ['Mini Maternal Azul', 'Maternal Azul', '1º Ano Azul', '1º Ano Laranja', '2º Ano Azul', '3º Ano', '4º Ano', '5º Ano'];
+      : Array.from(new Set((params.students || []).map((s) => s.turma).filter(Boolean)));
 
-  // Panorama curto das atividades agora
-  const atividadesAgoraResumo: string[] = [];
-  if (Array.isArray(params.schedules) && params.schedules.length > 0) {
-    turmasList.forEach((t) => {
-      const blocks = params.schedules!.filter(
-        (b) => b.turma?.toLowerCase().trim() === t.toLowerCase().trim() && b.dayOfWeek === dayOfWeek
+  // 1. Chamada consolidada hoje (Fonte Única de Verdade)
+  const metrics = getUnifiedSofiaAttendanceMetrics({
+    dateStr,
+    students: params.students || [],
+    records: params.records || [],
+    activeTurmas: turmasList,
+  });
+
+  let chamadaHojePorTurma: SofiaChamadaTurmaResumo[] = turmasList
+    .map((turmaName) => {
+      const tNorm = normalizeStr(turmaName);
+      const details = metrics.consolidated.studentDetails.filter(
+        (d) => normalizeStr(d.student.turma) === tNorm
       );
-      const cur = getCurrentActivityForTurma(blocks, currentTime);
-      if (cur) {
-        const limits = extractSlotLimits(cur);
-        atividadesAgoraResumo.push(
-          `${t}: ${cur.activityId}${cur.location ? ` (${cur.location})` : ''} até ${formatHourPTBR(limits.horaFim)}`
+      const presentes = details.filter((d) => d.category === 'PRESENTE').length;
+      const ausentes = details.filter((d) => d.category === 'FALTA').length;
+      const justificados = details.filter((d) => d.category === 'JUSTIFICADO').length;
+      const pendentes = details.filter((d) => d.category === 'PENDENTE').length;
+      const ativos = details.length;
+      return { turma: turmaName, ativos, presentes, ausentes, justificados, pendentes };
+    })
+    .filter((item) => item.ativos > 0);
+
+  let ausentesHoje: SofiaAusenteHojeResumo[] = metrics.consolidated.studentDetails
+    .filter((d) => d.category === 'FALTA' || d.category === 'JUSTIFICADO')
+    .map((d) => ({
+      nome: d.student.name,
+      turma: d.student.turma,
+      justificado: d.category === 'JUSTIFICADO',
+      ...(d.record?.observation ? { observacao: d.record.observation } : {}),
+    }));
+
+  // 2. Saídas antecipadas do dia
+  const studentById = new Map<string, Student>();
+  (params.students || []).forEach((s) => studentById.set(s.id, s));
+
+  let saidasAntecipadasHoje: SofiaSaidaAntecipadaHojeResumo[] = [];
+  const seenSaida = new Set<string>();
+  (params.records || []).forEach((r) => {
+    if (!r || r.date !== dateStr) return;
+    const obsNorm = normalizeStr(r.observation);
+    if (r.status === 'saida_antecipada' || Boolean(r.exitTime) || obsNorm.includes('saida antecipada')) {
+      const st = studentById.get(r.studentId);
+      const key = `${r.studentId}_${dateStr}`;
+      if (seenSaida.has(key)) return;
+      seenSaida.add(key);
+      saidasAntecipadasHoje.push({
+        aluno: st?.name || 'Aluno',
+        turma: st?.turma || r.turma || '—',
+        horario: r.exitTime || '—',
+        responsavel: r.observation || 'Não informado',
+      });
+    }
+  });
+
+  // 3. Livro Ponto hoje (respeitando startDate)
+  const usersList = (params.users || []).filter((u) => {
+    if (!u || !isUserActive(u)) return false;
+    const effStart = getEffectiveStartDate(u);
+    if (effStart && dateStr < effStart) return false;
+    return true;
+  });
+
+  const holidays = params.holidays || [];
+  const weekend = isWeekend(dateStr);
+  const holiday = isHolidayOrRecess(dateStr, holidays);
+  const isDiaDescanso = weekend || Boolean(holiday);
+  const dayRecords = (params.pontoRecords || []).filter((r) => r.date === dateStr);
+
+  const comBatidaHoje: SofiaPontoBatidaResumo[] = [];
+  let semBatidaHoje: SofiaPontoSemBatidaResumo[] = [];
+
+  usersList
+    .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'pt-BR'))
+    .forEach((u) => {
+      const effStart = getEffectiveStartDate(u);
+      const rec = dayRecords.find((r) => r.userId === u.id || normalizeStr(r.userName) === normalizeStr(u.name));
+      const e1 = (rec?.entry1 || rec?.entrada_1 || '').trim();
+      const s1 = (rec?.exit1 || rec?.saida_1 || '').trim();
+      const e2 = (rec?.entry2 || rec?.entrada_2 || '').trim();
+      const s2 = (rec?.exit2 || rec?.saida_2 || '').trim();
+      const hasPunch = Boolean(e1 || s1 || e2 || s2);
+
+      const continuous = isContinuousShift(u, u.contractSchedule);
+      const statusInfo = getDayPontoStatus({
+        record: rec,
+        isContinuous: continuous,
+        dateStr,
+        isWeekend: weekend,
+        holidayName: holiday?.name,
+        referenceDateStr: dateStr,
+        isDiaDescanso,
+        startDate: effStart,
+      });
+
+      if (hasPunch) {
+        const worked = calculateDayWorkedMinutes(
+          rec,
+          u.contractSchedule || '11:40 - 17:40',
+          5,
+          u.contractDailyMinutes,
+          isDiaDescanso,
+          holidays,
+          u,
+          effStart
         );
+        const saldoMin = worked.overtimeMinutes - worked.missingMinutes;
+        comBatidaHoje.push({
+          nome: u.name,
+          cargo: u.cargoLabel || u.role,
+          entrada: e1 || null,
+          saida: (continuous ? s1 || s2 : s2) || null,
+          saldo: worked.workedMinutes > 0 ? formatMinutesToHoursAndMinutes(saldoMin) : 'em aberto',
+        });
+      } else {
+        semBatidaHoje.push({
+          nome: u.name,
+          cargo: u.cargoLabel || u.role,
+          horarioContratual: u.contractSchedule || '11:40 - 17:40',
+          status: statusInfo.label,
+        });
       }
     });
-  }
 
-  // Cardápio de hoje resumido
-  let cardapioHojeResumo = '';
-  try {
-    const [y, m] = dateStr.split('-');
-    const menu = loadMonthlyMenu(`${y}-${m}`);
-    const dayMenu = menu?.days?.[dateStr];
-    if (dayMenu && !dayMenu.isHoliday) {
-      const items = [dayMenu.protein, dayMenu.garnish, dayMenu.dessert, dayMenu.specialNotes].filter(Boolean);
-      if (items.length > 0) cardapioHojeResumo = items.join(' • ');
+  // 4. Catálogos de Turmas e Módulos
+  const catalogoTurmas = turmasList.map((nome) => ({
+    id: nome
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, ''),
+    nome,
+  }));
+
+  const catalogoModulos = AVAILABLE_APP_TABS.map((t) => ({
+    id: t.id,
+    nome: t.label,
+  }));
+
+  // 5. Trava anti-estouro de tokens: se o bloco operacional ultrapassar MAX_SUMMARY_CHARS, trunca por turma/lista com aviso explícito
+  let resumoTruncado = false;
+  let resumoTruncadoMotivo: string | undefined;
+
+  const estimatePayloadSize = () =>
+    JSON.stringify({
+      comBatidaHoje,
+      semBatidaHoje,
+      chamadaHojePorTurma,
+      ausentesHoje,
+      saidasAntecipadasHoje,
+    }).length;
+
+  if (estimatePayloadSize() > MAX_SUMMARY_CHARS) {
+    resumoTruncado = true;
+    const removedParts: string[] = [];
+
+    if (ausentesHoje.length > 25) {
+      ausentesHoje = ausentesHoje.slice(0, 25);
+      removedParts.push('ausentesHoje limitado a 25 nomes');
     }
-  } catch {
-    // silencioso
+    if (semBatidaHoje.length > 20) {
+      semBatidaHoje = semBatidaHoje.slice(0, 20);
+      removedParts.push('semBatidaHoje limitado a 20 colaboradores');
+    }
+    if (saidasAntecipadasHoje.length > 15) {
+      saidasAntecipadasHoje = saidasAntecipadasHoje.slice(0, 15);
+      removedParts.push('saidasAntecipadasHoje limitado a 15 registros');
+    }
+    if (estimatePayloadSize() > MAX_SUMMARY_CHARS && chamadaHojePorTurma.length > 8) {
+      chamadaHojePorTurma = chamadaHojePorTurma.slice(0, 8);
+      removedParts.push('chamadaHojePorTurma truncada em 8 turmas');
+    }
+
+    resumoTruncadoMotivo =
+      removedParts.length > 0
+        ? `Resumo diário truncado por limite de contexto (${removedParts.join('; ')}). Chame as ferramentas de leitura para ver todos os itens.`
+        : 'Resumo diário truncado por limite de contexto. Use consultarChamada ou consultarPontoColaborador para detalhamento completo.';
   }
 
   const assignedTurmas = [
@@ -205,6 +356,7 @@ export function buildLiveAppStateSummary(params: {
     dayOfWeek,
     dayOfWeekFull,
     formattedDate,
+    formattedDateExtended,
     atualizadoEm: metrics.atualizado_em,
     activeTab: params.activeTab,
     selectedTurma: params.selectedTurma,
@@ -217,14 +369,23 @@ export function buildLiveAppStateSummary(params: {
     totalAlunosPendentesHoje: metrics.alunos_pendentes_qtd,
     totalChamadasPendentesBlocoAtual: metrics.turmas_com_chamada_pendente.quantidade,
     turmasComChamadaPendenteHoje: metrics.turmas_com_chamada_pendente.turmas,
-    atividadesAgoraResumo: atividadesAgoraResumo.slice(0, 12),
-    cardapioHojeResumo: cardapioHojeResumo || undefined,
+    livroPontoHoje: {
+      totalColaboradoresAtivos: usersList.length,
+      comBatidaHoje,
+      semBatidaHoje,
+    },
+    chamadaHojePorTurma,
+    ausentesHoje,
+    saidasAntecipadasHoje,
+    catalogoTurmas,
+    catalogoModulos,
+    ...(resumoTruncado ? { resumoTruncado: true, resumoTruncadoMotivo } : {}),
     currentUser: {
       id: params.currentUser?.id,
-      name: params.currentUser?.name || 'Equipe',
+      name: params.currentUser?.name || 'Administrador',
       email: params.currentUser?.email || '',
-      role: params.currentUser?.role || 'professor',
-      cargoLabel: params.currentUser?.cargoLabel || 'Equipe do Integral',
+      role: params.currentUser?.role || 'coordenador',
+      cargoLabel: params.currentUser?.cargoLabel || 'Administrador(a)',
       isAdmin: isAdmin(params.currentUser),
       allowedTabs: params.currentUser?.allowedTabs,
       assignedTurmas,
@@ -254,45 +415,6 @@ function normalizeForRepetition(text: string): string {
     .trim();
 }
 
-/**
- * Classificação explícita: ferramentas SOMENTE LEITURA (idempotentes, podem repetir 1x em falha transitória)
- * vs. ferramentas de ESCRITA / EFEITO COLATERAL (NUNCA repetem automaticamente).
- */
-export const READ_ONLY_SOFIA_TOOLS = new Set<SofiaAgentToolName>([
-  'consultarFrequenciaHoje',
-  'obterResumoFrequenciaPorData',
-  'consultarAtividadesMomento',
-  'consultarGradeHoraria',
-  'consultarLivroPonto',
-  'analisarDesarranjosDoDia',
-  'consultarAlertasSaidaHoje',
-  'consultarCardapio',
-  'consultarSemanario',
-  'consultarManualNormas',
-  'consultarAlunosOuTurma',
-  'consultarQuadroAtribuicoes',
-  'consultarResumoFinanceiro',
-  'gerar_pdf_frequencia',
-  'gerarListaChamadaPDF',
-  'gerarEspelhoPontoPDF',
-  'gerarAutorizacaoEntradaSaidaPDF',
-]);
-
-export const WRITE_SOFIA_TOOLS = new Set<SofiaAgentToolName>([
-  'confirmarSaidaAluno',
-  'registrarSaidaAntecipada',
-  'registrarFaltaFrequencia',
-  'lancarFrequenciaTurma',
-  'cadastrarAluno',
-  'editarAluno',
-  'alterarAnoLetivoAluno',
-  'cadastrarUsuario',
-  'cadastrarRefeicaoCardapio',
-  'dispararAlertaWhatsApp',
-  'gerarTermoSaidaAvulsa',
-  'navegarModulo',
-]);
-
 export function isReadOnlySofiaTool(toolName: SofiaAgentToolName): boolean {
   return READ_ONLY_SOFIA_TOOLS.has(toolName);
 }
@@ -309,7 +431,6 @@ function formatToolResultForModel(
     return {
       ok: true,
       ...payload,
-      ...(toolResult.filename ? { arquivo_gerado: toolResult.filename } : {}),
       ...(toolResult.needsDisambiguation ? { precisa_desambiguacao: true } : {}),
     };
   }
@@ -323,7 +444,7 @@ function formatToolResultForModel(
       ? {
           acao_nao_repetida_automaticamente: true,
           instrucao:
-            'Explique com naturalidade o motivo de não ter sido possível concluir e pergunte ao usuário se ele deseja tentar novamente.',
+            'Explique exatamente o motivo ou liste os candidatos retornados caso haja ambiguidade, sem inventar dados.',
         }
       : {}),
     ...(toolResult.data && typeof toolResult.data === 'object' ? toolResult.data : {}),
@@ -354,7 +475,7 @@ function buildFallbackAdminAlert(
       active: true,
       code: 429,
       kind: 'rate_limited',
-      message: 'Limite temporário da IA atingido — verifique a cota em ai.studio/projects',
+      message: 'Limite temporário atingido — aguarde alguns instantes antes de enviar nova mensagem',
       actionUrl: 'https://ai.studio/projects',
       detectedAt: nowISO,
       model: activeModel,
@@ -456,12 +577,10 @@ async function postSofiaChatWithRetry(
       }
       lastError = error;
 
-      // Erros definitivos de cota/crédito/limite/modelo (402, 429, 404) não devem ser repetidos em loop
-      if (res.status === 402 || res.status === 429 || res.status === 404) {
+      if (res.status === 400 || res.status === 402 || res.status === 429 || res.status === 404) {
         throw error;
       }
 
-      // Retry automático (1x) apenas para falha transitória 5xx
       if (res.status >= 500 && attempt === 0) {
         await new Promise((r) => setTimeout(r, 450));
         continue;
@@ -470,6 +589,7 @@ async function postSofiaChatWithRetry(
     } catch (err: any) {
       lastError = err;
       const isNonRetryableStatus =
+        err?.status === 400 ||
         err?.status === 401 ||
         err?.status === 403 ||
         err?.status === 402 ||
@@ -490,16 +610,18 @@ async function postSofiaChatWithRetry(
   throw lastError || new Error('Falha de comunicação com o servidor da Sofia');
 }
 
-/**
- * Política de execução de ferramentas:
- * - Ferramentas de LEITURA: permitem até 1 retry automático em erro transitório.
- * - Ferramentas de ESCRITA: executam estritamente 1 única vez (NUNCA repetem automaticamente);
- *   em caso de erro, devolve `{ success: false, error }` para ir no functionResponse ao modelo.
- */
 async function executeToolWithPolicy(
   call: SofiaToolCall,
   context: SofiaToolExecutionContext
 ): Promise<SofiaToolResult> {
+  if (!isValidSofiaToolName(call.name)) {
+    return {
+      toolName: call.name,
+      success: false,
+      error: `Ferramenta "${String(call.name)}" não autorizada.`,
+    };
+  }
+
   const canRetry = isReadOnlySofiaTool(call.name);
   const maxAttempts = canRetry ? 2 : 1;
 
@@ -533,8 +655,7 @@ async function executeToolWithPolicy(
 }
 
 /**
- * Função Principal de Envio e Resolução Conversacional com a Sofia.
- * Ciclo completo: Modelo (AUTO) -> Executa Ferramenta(s) -> Devolve functionResponse ao Modelo -> Modelo escreve resposta final.
+ * Ciclo completo: Modelo (AUTO) -> Executa Ferramenta(s) -> Devolve functionResponse ao Modelo -> Resposta final.
  */
 export async function sendSofiaMessage(params: {
   message: string;
@@ -570,6 +691,8 @@ export async function sendSofiaMessage(params: {
       students: context.students,
       records: context.records,
       pontoRecords: context.pontoRecords,
+      users: context.users,
+      holidays: context.holidays,
       currentUser: context.currentUser,
       selectedDate: context.selectedDate,
       activeTab: context.activeTab,
@@ -581,10 +704,7 @@ export async function sendSofiaMessage(params: {
   const serializedHistory = sanitizeHistoryForTransport(history);
   const pendingToolTurns: SofiaToolExecutionStep[] = [];
   const executedToolResults: SofiaToolResult[] = [];
-  const scopedContext: SofiaToolExecutionContext = {
-    ...context,
-    executedDownloadKeys: context.executedDownloadKeys || new Set<string>(),
-  };
+  const scopedContext: SofiaToolExecutionContext = { ...context };
   let firstToolCall: SofiaToolCall | undefined;
   let lastModelUsed: string = SOFIA_DEFAULT_MODEL;
   let anyFallbackUsed = false;
@@ -649,7 +769,6 @@ export async function sendSofiaMessage(params: {
       break;
     }
 
-    // Se atingiu o limite de 4 passos chamando ferramentas e ainda não tem texto final, força a resposta final com base nos functionResponse coletados
     if (!modelText && pendingToolTurns.length > 0) {
       const wrapUpData = await postSofiaChatWithRetry(
         {
@@ -669,7 +788,6 @@ export async function sendSofiaMessage(params: {
       modelText = String(wrapUpData.text || '').trim();
     }
 
-    // Trava anti-repetição: se a nova resposta for idêntica à resposta anterior da Sofia, refaz a chamada pedindo foco explícito no último pedido
     const prevSofiaMsg = [...(history || [])]
       .reverse()
       .find((h) => h && h.sender === 'sofia' && h.id !== 'welcome' && h.text?.trim());
@@ -687,7 +805,7 @@ export async function sendSofiaMessage(params: {
             pendingToolTurns,
             appState,
             forceFinalAnswer: true,
-            antiRepetitionNote: `Sua resposta anterior no chat foi exatamente: "${prevSofiaMsg.text}". Agora o usuário enviou um NOVO pedido ("${message}"). NÃO repita o texto anterior; responda especificamente a este último pedido com os dados encontrados.`,
+            antiRepetitionNote: `Sua resposta anterior no chat foi: "${prevSofiaMsg.text}". Agora o administrador enviou um novo pedido ("${message}"). Responda apenas ao último pedido utilizando os dados reais obtidos.`,
           },
           apiBaseUrl,
           scopedContext.users,
@@ -705,12 +823,11 @@ export async function sendSofiaMessage(params: {
     }
 
     if (!modelText) {
-      modelText = 'Conferi os dados aqui, mas não ficou claro o que você precisa agora. Pode me dizer de outro jeito?';
+      modelText = 'Conferi os dados disponíveis, mas preciso que você reformule o pedido para responder com precisão.';
     }
 
-    const lastResult = executedToolResults.length > 0
-      ? executedToolResults[executedToolResults.length - 1]
-      : undefined;
+    const lastResult =
+      executedToolResults.length > 0 ? executedToolResults[executedToolResults.length - 1] : undefined;
 
     return {
       text: modelText,
@@ -725,9 +842,10 @@ export async function sendSofiaMessage(params: {
     console.error('[Sofia Service] Erro ao processar conversa com a Sofia:', err);
     if (err?.status === 401 || err?.status === 403) {
       return {
-        text: err?.status === 403
-          ? (err?.message || SOFIA_ADMIN_ONLY_MESSAGE)
-          : 'Sua sessão administrativa precisa ser confirmada novamente. Saia e entre de novo com seu e-mail e senha para usar a Sofia.',
+        text:
+          err?.status === 403
+            ? err?.message || SOFIA_ADMIN_ONLY_MESSAGE
+            : 'Sua sessão administrativa expirou. Entre novamente para utilizar a Sofia.',
         model: err?.model || lastModelUsed,
         toolCall: firstToolCall,
         toolResult: executedToolResults[executedToolResults.length - 1],
@@ -738,19 +856,30 @@ export async function sendSofiaMessage(params: {
       };
     }
 
+    if (err?.status === 429) {
+      return {
+        text: err?.message || 'Limite de requisições atingido temporariamente. Aguarde alguns instantes e tente novamente.',
+        model: err?.model || lastModelUsed,
+        toolCall: firstToolCall,
+        toolResult: executedToolResults[executedToolResults.length - 1],
+        toolResults: executedToolResults,
+        toolTurns: pendingToolTurns,
+        error: err?.message || 'Limite de requisições atingido',
+        errorCode: 429,
+      };
+    }
+
     const isAdminNotifiedError =
       err?.status === 402 ||
-      err?.status === 429 ||
       err?.status === 404 ||
       err?.status === 503 ||
       Boolean(err?.quotaDepleted) ||
-      Boolean(err?.rateLimited) ||
       Boolean(err?.modelNotFound);
 
     return {
       text: isAdminNotifiedError
-        ? 'Estou com uma instabilidade aqui e não consigo responder agora. Já avisei a administração. Tente de novo em alguns minutos.'
-        : 'Estou com uma instabilidade aqui agora e não consegui concluir. Pode tentar de novo em alguns instantes?',
+        ? 'O serviço de inteligência artificial está temporariamente indisponível. Verifique o status na barra superior do chat.'
+        : 'Não foi possível concluir a solicitação agora. Tente novamente em instantes.',
       model: err?.model || lastModelUsed,
       fallbackUsed: Boolean(err?.fallbackAttempted) || anyFallbackUsed,
       toolCall: firstToolCall,

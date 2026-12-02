@@ -47,16 +47,13 @@ export function resolveSofiaSecurityProfile(user?: UserProfile | null): SofiaSec
 }
 
 /**
- * Ferramentas com efeitos grandes que exigem confirmação explícita (`confirmado: true`)
- * antes de gravar ou enviar mensagens.
+ * Ferramentas de escrita que podem exigir confirmação explícita (`confirmado: true`),
+ * especialmente quando há sobrescrita de registros já existentes.
  */
 export const CONFIRMATION_REQUIRED_TOOLS = new Set<SofiaAgentToolName>([
-  'cadastrarUsuario',
-  'editarAluno',
-  'alterarAnoLetivoAluno',
-  'dispararAlertaWhatsApp',
-  'registrarFaltaFrequencia',
-  'lancarFrequenciaTurma',
+  'registrarPresencaAluno',
+  'registrarPontoColaborador',
+  'registrarSaidaAntecipada',
 ]);
 
 export function requiresConfirmation(toolName: SofiaAgentToolName): boolean {
@@ -104,6 +101,22 @@ export function checkSofiaToolPermission(params: {
 // LOG DE AUDITORIA DE ESCRITA / NEGAÇÕES
 // ===========================================================================
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, any> = {};
+    Object.entries(value as Record<string, any>).forEach(([k, v]) => {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    });
+    return out as T;
+  }
+  return value;
+}
+
 function sanitizeArgsForAudit(args: Record<string, any> = {}): Record<string, any> {
   const blockedKeys = new Set(['pin', 'password', 'senha', 'token', 'secret', 'apiKey']);
   const summary: Record<string, any> = {};
@@ -118,10 +131,12 @@ function sanitizeArgsForAudit(args: Record<string, any> = {}): Record<string, an
     } else if (val && typeof val === 'object') {
       const nested: Record<string, any> = {};
       Object.entries(val).forEach(([nk, nv]) => {
-        nested[nk] = blockedKeys.has(nk.toLowerCase()) ? '***' : nv;
+        if (nv !== undefined) {
+          nested[nk] = blockedKeys.has(nk.toLowerCase()) ? '***' : nv;
+        }
       });
       summary[key] = nested;
-    } else {
+    } else if (val !== undefined) {
       summary[key] = typeof val === 'string' && val.length > 160 ? `${val.slice(0, 157)}...` : val;
     }
   });
@@ -178,21 +193,30 @@ export async function recordSofiaAuditLog(params: {
   currentUser?: UserProfile | null;
   outcome: SofiaAuditOutcome;
   detail?: string;
+  valorAnterior?: any;
+  valorNovo?: any;
+  colecao?: string;
+  documentoId?: string;
 }): Promise<SofiaAuditLogEntry> {
   const now = new Date();
-  const entry: SofiaAuditLogEntry = {
+  const entry: SofiaAuditLogEntry = stripUndefinedDeep({
     id: `sofia_audit_${now.getTime()}_${Math.random().toString(36).slice(2, 7)}`,
+    origem: 'Sofia',
     userId: params.currentUser?.uid || params.currentUser?.id || 'anonimo',
     userName: params.currentUser?.name || 'Usuário não identificado',
     userRole: params.currentUser?.cargoLabel || params.currentUser?.role || 'desconhecido',
     userProfile: resolveSofiaSecurityProfile(params.currentUser),
     toolName: params.toolName,
     argsSummary: sanitizeArgsForAudit(params.args || {}),
+    ...(params.colecao ? { colecao: params.colecao } : {}),
+    ...(params.documentoId ? { documentoId: params.documentoId } : {}),
+    ...(params.valorAnterior !== undefined ? { valorAnterior: params.valorAnterior } : {}),
+    ...(params.valorNovo !== undefined ? { valorNovo: params.valorNovo } : {}),
     timestamp: now.toISOString(),
     formattedDateTime: formatDateTimeSaoPaulo(now),
     outcome: params.outcome,
-    detail: params.detail,
-  };
+    ...(params.detail ? { detail: params.detail } : {}),
+  });
 
   inMemoryAuditLogs = [entry, ...inMemoryAuditLogs].slice(0, 200);
   try {

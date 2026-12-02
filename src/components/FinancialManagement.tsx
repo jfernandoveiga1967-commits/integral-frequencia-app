@@ -26,6 +26,11 @@ import {
 } from '../types';
 import { CookingRecipe } from '../types/cardapio';
 import {
+  consumePendingSofiaScreenFilter,
+  SOFIA_SCREEN_FILTER_EVENT,
+  SofiaScreenFilterPayload,
+} from '../services/sofiaTools';
+import {
   CreditCard,
   DollarSign,
   TrendingUp,
@@ -196,6 +201,45 @@ export const FinancialManagement: React.FC<FinancialManagementProps> = ({
   const [expenseSearchTerm, setExpenseSearchTerm] = useState<string>('');
   const [selectedExpenseCategory, setSelectedExpenseCategory] = useState<string>('TODAS');
   const [selectedExpenseStatus, setSelectedExpenseStatus] = useState<string>('TODOS');
+
+  useEffect(() => {
+    const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
+      if (!filtros) return;
+      if (typeof filtros.nome === 'string') setSearchTerm(filtros.nome);
+      if (typeof filtros.turma === 'string' && filtros.turma) setSelectedTurma(filtros.turma);
+      if (typeof filtros.data === 'string' && /^\d{4}-\d{2}/.test(filtros.data)) {
+        const m = Number(filtros.data.slice(5, 7));
+        if (!Number.isNaN(m) && m >= 1 && m <= 12) setSelectedMonth(m);
+      }
+      if (typeof filtros.situacao === 'string' && filtros.situacao) {
+        const sit = filtros.situacao.toLowerCase();
+        if (sit.includes('despes')) {
+          setActiveSubTab('despesas');
+        } else if (sit.includes('dre')) {
+          setActiveSubTab('dre');
+        } else {
+          setActiveSubTab('receitas');
+          if (sit.includes('atras') || sit.includes('inadimpl')) setSelectedStatus('EM_ATRASO');
+          else if (sit.includes('pend')) setSelectedStatus('PENDENTE');
+          else if (sit.includes('dia') || sit.includes('pag')) setSelectedStatus('EM_DIA');
+          else if (sit.includes('isent')) setSelectedStatus('ISENTO');
+          else if (sit.includes('tod')) setSelectedStatus('TODOS');
+        }
+      }
+    };
+
+    applySofiaFilters(consumePendingSofiaScreenFilter('financeiro'));
+
+    const onSofiaFilter = (evt: Event) => {
+      const detail = (evt as CustomEvent<SofiaScreenFilterPayload>).detail;
+      if (detail?.tab === 'financeiro') {
+        applySofiaFilters(detail.filtros);
+        consumePendingSofiaScreenFilter('financeiro');
+      }
+    };
+    window.addEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+    return () => window.removeEventListener(SOFIA_SCREEN_FILTER_EVENT, onSofiaFilter);
+  }, []);
 
   // Modais de Receitas (Edição e Baixa)
   const [editingProfile, setEditingProfile] = useState<StudentFinancialProfile | null>(null);
