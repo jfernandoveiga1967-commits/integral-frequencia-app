@@ -46,43 +46,150 @@ export interface NetworkValidationResult {
 }
 
 /**
- * Consulta o IP público de saída do cliente via serviço api.ipify.org com timeout e fallback.
+ * Consulta o IP público de saída do cliente via api.ipify.org, com fallback para /api/client-ip e api64.ipify.org.
  */
 export async function getClientPublicIP(): Promise<string | null> {
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
     const res = await fetch('https://api.ipify.org?format=json', { signal: controller.signal });
     clearTimeout(timeoutId);
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data?.ip || null;
-  } catch {
-    try {
-      const controller2 = new AbortController();
-      const timeoutId2 = setTimeout(() => controller2.abort(), 4000);
-      const res2 = await fetch('https://api64.ipify.org?format=json', { signal: controller2.signal });
-      clearTimeout(timeoutId2);
-      if (!res2.ok) return null;
-      const data2 = await res2.json();
-      return data2?.ip || null;
-    } catch {
-      return null;
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.ip) return String(data.ip).trim();
     }
+  } catch {
+    // fallback below
   }
+
+  try {
+    const controllerApi = new AbortController();
+    const timeoutIdApi = setTimeout(() => controllerApi.abort(), 2500);
+    const resApi = await fetch('/api/client-ip', { signal: controllerApi.signal });
+    clearTimeout(timeoutIdApi);
+    if (resApi.ok) {
+      const dataApi = await resApi.json();
+      const candidate = dataApi?.ip ? String(dataApi.ip).trim() : '';
+      if (candidate && candidate !== '127.0.0.1' && candidate !== '::1') {
+        return candidate;
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  try {
+    const controller2 = new AbortController();
+    const timeoutId2 = setTimeout(() => controller2.abort(), 3500);
+    const res2 = await fetch('https://api64.ipify.org?format=json', { signal: controller2.signal });
+    clearTimeout(timeoutId2);
+    if (res2.ok) {
+      const data2 = await res2.json();
+      if (data2?.ip) return String(data2.ip).trim();
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+function isIpAuthorized(clientIp: string, allowedList: string[]): boolean {
+  const cleanClient = clientIp.trim();
+  return allowedList.some((entry) => {
+    const cleanEntry = entry.trim();
+    if (!cleanEntry) return false;
+    if (cleanEntry === cleanClient) return true;
+    // Permite prefixo de sub-rede (ex: "187.45.120.")
+    if (cleanEntry.endsWith('.') && cleanClient.startsWith(cleanEntry)) return true;
+    return false;
+  });
 }
 
 /**
  * Verifica se a conexão atual do dispositivo corresponde à rede Wi-Fi / IP do Colégio Crescer.
  * 1. Verifica conectividade online do navegador.
  * 2. Bloqueia dados móveis (4G/5G celular) se reportados pelo dispositivo.
- * 3. Valida IP público de saída via api.ipify.org (se allowIPValidation = true).
+ * 3. Valida IP público de saída (se allowIPValidation = true e houver IPs cadastrados ou exigência ativa).
  * 4. Retorna status aprovado ou orientação de conexão.
  */
-export async function verifySchoolNetwork(): Promise<NetworkValidationResult> {
+export async function verifySchoolNetwork(options?: {
+  allowedIPs?: string[];
+  requireRegisteredIP?: boolean;
+}): Promise<NetworkValidationResult> {
+  // 1. Conectividade básica
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      isValid: false,
+      networkName: DEFAULT_NETWORK_NAME,
+      reason: 'OFFLINE',
+      errorMessage: 'Dispositivo sem conexão com a internet. Conecte-se ao Wi-Fi do Colégio Crescer para registrar o ponto.',
+    };
+  }
+
+  // 2. Bloqueio explícito de conexão via dados móveis (4G/5G celular) quando reportado pelo dispositivo
+  if (typeof navigator !== 'undefined') {
+    const navAny = navigator as any;
+    const conn = navAny.connection || navAny.mozConnection || navAny.webkitConnection;
+    if (conn && typeof conn.type === 'string' && conn.type.toLowerCase() === 'cellular') {
+      return {
+        isValid: false,
+        networkName: DEFAULT_NETWORK_NAME,
+        reason: 'CELLULAR_CONNECTION',
+        errorMessage: 'Conexão via dados móveis (4G/5G) detectada. Desative os dados móveis e conecte-se ao Wi-Fi do Colégio Crescer.',
+      };
+    }
+  }
+
+  // 3. Resolução e validação do IP público de saída
+  const mergedIPs = Array.from(
+    new Set(
+      [
+        ...allowedSchoolIPs,
+        ...(Array.isArray(options?.allowedIPs) ? options!.allowedIPs : []),
+      ]
+        .map((ip) => ip.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const clientIp = await getClientPublicIP();
+
+  if (allowIPValidation) {
+    if (mergedIPs.length > 0) {
+      if (!clientIp) {
+        return {
+          isValid: false,
+          networkName: DEFAULT_NETWORK_NAME,
+          reason: 'OUT_OF_NETWORK',
+          errorMessage: 'Não foi possível confirmar o endereço IP da sua conexão. Conecte-se ao Wi-Fi do Colégio Crescer e tente novamente.',
+        };
+      }
+
+      if (!isIpAuthorized(clientIp, mergedIPs)) {
+        return {
+          isValid: false,
+          networkName: DEFAULT_NETWORK_NAME,
+          clientIp,
+          reason: 'IP_MISMATCH',
+          errorMessage: `O IP detectado (${clientIp}) não pertence à rede Wi-Fi autorizada do Colégio Crescer.`,
+        };
+      }
+    } else if (options?.requireRegisteredIP) {
+      return {
+        isValid: false,
+        networkName: DEFAULT_NETWORK_NAME,
+        clientIp: clientIp || undefined,
+        reason: 'OUT_OF_NETWORK',
+        errorMessage: 'Nenhum IP institucional do Wi-Fi da escola está cadastrado. Solicite à administração que autorize o IP da rede.',
+      };
+    }
+  }
+
   return {
     isValid: true,
-    networkName: 'Registro Livre',
+    networkName: DEFAULT_NETWORK_NAME,
+    clientIp: clientIp || undefined,
     reason: 'SUCCESS',
   };
 }

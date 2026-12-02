@@ -849,6 +849,17 @@ export interface DepartureAlertSettings {
 }
 
 /**
+ * Configuração de Rede Wi-Fi Institucional / IPs autorizados para registro de ponto
+ */
+export interface PontoNetworkSettings {
+  id: 'pontoNetwork';
+  allowedSchoolIPs: string[]; // IPs públicos autorizados do Wi-Fi da escola
+  requireRegisteredIP: boolean; // Quando true (ou quando há IPs cadastrados), exige correspondência de IP
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+/**
  * Registro de Consolidação Diária de Frequência e Refeições
  * Gravado na coleção Firestore 'relatoriosConsolidados/{date}'
  */

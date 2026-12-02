@@ -40,6 +40,7 @@ import {
   WifiOff,
   Copy,
   FileSpreadsheet,
+  Settings,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
@@ -52,7 +53,12 @@ import {
   WorkLocation,
   AttendanceRecord,
   ScheduleBlock,
+  PontoNetworkSettings,
 } from '../types';
+import {
+  savePontoNetworkSettings,
+  subscribePontoNetworkSettings,
+} from '../firebase';
 import { calculateApuracaoAulasEfetivasPrestador } from '../utils/frequenciaUtils';
 import { calculateFolhaProfessorHorista, FolhaApuracaoProfessorHoristaResult } from '../services/FolhaService';
 import {
@@ -905,6 +911,75 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
 
   const setGeofenceModal = (_val: any) => setWifiModal(null);
 
+  // Configuração de Rede Wi-Fi Institucional / IPs autorizados (Firestore settings/pontoNetwork)
+  const [pontoNetworkSettings, setPontoNetworkSettings] = useState<PontoNetworkSettings>(() => {
+    try {
+      const cached = localStorage.getItem('integral_ponto_network_settings');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && Array.isArray(parsed.allowedSchoolIPs)) {
+          return {
+            id: 'pontoNetwork',
+            allowedSchoolIPs: parsed.allowedSchoolIPs,
+            requireRegisteredIP: Boolean(parsed.requireRegisteredIP),
+            updatedAt: parsed.updatedAt,
+            updatedBy: parsed.updatedBy,
+          };
+        }
+      }
+    } catch {}
+    return {
+      id: 'pontoNetwork',
+      allowedSchoolIPs: [],
+      requireRegisteredIP: false,
+    };
+  });
+  const [showWifiConfigModal, setShowWifiConfigModal] = useState(false);
+  const [detectedIpForConfig, setDetectedIpForConfig] = useState<string | null>(null);
+  const [isDetectingIpConfig, setIsDetectingIpConfig] = useState(false);
+  const [newIpInput, setNewIpInput] = useState('');
+  const [isSavingWifiConfig, setIsSavingWifiConfig] = useState(false);
+  const [wifiConfigFeedback, setWifiConfigFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = subscribePontoNetworkSettings((settings) => {
+      setPontoNetworkSettings(settings);
+    });
+    return () => unsub();
+  }, []);
+
+  const handleOpenWifiConfigModal = async () => {
+    if (!isAdmin) return;
+    setWifiConfigFeedback(null);
+    setShowWifiConfigModal(true);
+    setIsDetectingIpConfig(true);
+    try {
+      const ip = await getClientPublicIP();
+      setDetectedIpForConfig(ip);
+    } finally {
+      setIsDetectingIpConfig(false);
+    }
+  };
+
+  const handleSaveWifiConfig = async (nextIPs: string[], requireRegisteredIP: boolean) => {
+    if (!isAdmin) return;
+    setIsSavingWifiConfig(true);
+    setWifiConfigFeedback(null);
+    try {
+      const saved = await savePontoNetworkSettings({
+        allowedSchoolIPs: nextIPs,
+        requireRegisteredIP,
+        updatedBy: currentUser?.name || currentUser?.email || 'Admin',
+      });
+      setPontoNetworkSettings(saved);
+      setWifiConfigFeedback('Configuração da rede Wi-Fi salva com sucesso.');
+    } catch {
+      setWifiConfigFeedback('Erro ao salvar configuração no servidor.');
+    } finally {
+      setIsSavingWifiConfig(false);
+    }
+  };
+
   // Live time ticker for clock
   const [liveClock, setLiveClock] = useState<string>(() => {
     const d = new Date();
@@ -948,7 +1023,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     showEditDayModal ||
     showEditUserModal ||
     pdfPreviewState?.isOpen ||
-    wifiModal?.isOpen
+    wifiModal?.isOpen ||
+    showWifiConfigModal
   );
 
   // Lock background scroll when any modal is open & handle Escape key, com desbloqueio explícito e preservação de foco
@@ -969,6 +1045,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
           setShowEditUserModal(false);
           setPdfPreviewState(null);
           setWifiModal(null);
+          setShowWifiConfigModal(false);
         }
       };
       window.addEventListener('keydown', handleKeyDown);
@@ -1466,7 +1543,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     effectiveStartDate,
   ]);
 
-  // Handle Quick Punch (Registrar Batida Livre — respeitando Data de Início / Admissão)
+  // Handle Quick Punch (Validação obrigatória de Rede Wi-Fi Institucional + Data de Início / Admissão)
   const handleQuickPunch = async () => {
     const currentNow = new Date();
     const todayStr = toISODateString(currentNow);
@@ -1484,6 +1561,22 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     setIsRegisteringPunch(true);
 
     try {
+      // Validação obrigatória da rede Wi-Fi Institucional do Colégio Crescer
+      const netCheck = await verifySchoolNetwork({
+        allowedIPs: pontoNetworkSettings.allowedSchoolIPs,
+        requireRegisteredIP: pontoNetworkSettings.requireRegisteredIP,
+      });
+
+      if (!netCheck.isValid) {
+        setWifiModal({
+          isOpen: true,
+          clientIp: netCheck.clientIp,
+          reason: netCheck.reason,
+          message: netCheck.errorMessage,
+        });
+        return;
+      }
+
       const currentHoursMinutes = `${String(currentNow.getHours()).padStart(2, '0')}:${String(currentNow.getMinutes()).padStart(2, '0')}`;
 
       const freshLocal = loadPontoRecords();
@@ -1491,6 +1584,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
         pontoRecords.find((r) => r.userId === selectedUserId && r.date === todayStr) ||
         freshLocal.find((r) => r.userId === selectedUserId && r.date === todayStr) ||
         monthUserRecords.find((r) => r.date === todayStr);
+
+      const resolvedNetworkName = netCheck.networkName || DEFAULT_NETWORK_NAME;
 
       const result = await registerPunch({
         userId: selectedUserId,
@@ -1501,9 +1596,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
         updatedByName: currentUser?.name || targetUser?.name || 'Sistema',
         auditData: {
           wifiValidated: true,
-          networkName: 'Registro Livre',
-          geofenceValidated: true,
-          locationName: 'Registro Livre',
+          networkName: resolvedNetworkName,
+          clientIp: netCheck.clientIp,
         },
       });
 
@@ -1519,9 +1613,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       const recordWithAudit: PontoRecord = {
         ...result.updatedRecord,
         wifiValidated: true,
-        networkName: 'Registro Livre',
-        geofenceValidated: true,
-        locationName: 'Registro Livre',
+        networkName: resolvedNetworkName,
+        ...(netCheck.clientIp ? { clientIp: netCheck.clientIp } : {}),
       };
 
       try {
@@ -2466,15 +2559,31 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 <p className="text-xs text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
                   <span>Horário Oficial: <strong className="text-emerald-400 font-mono">{liveClock}</strong></span>
                   <span>•</span>
-                  <span>Tolerância: 5 min entrada • 15 min saída</span>
-                  <span>•</span>
-                  <span
-                    className="inline-flex items-center gap-1 text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-800/60"
-                    title="Validação presencial obrigatória via rede Wi-Fi Institucional do Colégio Crescer"
-                  >
-                    <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
-                    Wi-Fi Institucional (Colégio Crescer)
-                  </span>
+                  {isAdmin ? (
+                    <button
+                      type="button"
+                      onClick={handleOpenWifiConfigModal}
+                      className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-semibold bg-emerald-950/60 hover:bg-emerald-900/60 px-2 py-0.5 rounded-md border border-emerald-800/60 transition cursor-pointer"
+                      title="Validação presencial obrigatória via Wi-Fi Institucional. Clique para gerenciar os IPs autorizados da escola."
+                    >
+                      <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
+                      <span>
+                        Wi-Fi Institucional (Colégio Crescer)
+                        {pontoNetworkSettings.allowedSchoolIPs.length > 0
+                          ? ` • ${pontoNetworkSettings.allowedSchoolIPs.length} IP(s)`
+                          : ''}
+                      </span>
+                      <Settings className="w-3 h-3 text-emerald-300/80 shrink-0" />
+                    </button>
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1 text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-800/60"
+                      title="Validação presencial obrigatória via rede Wi-Fi Institucional do Colégio Crescer"
+                    >
+                      <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
+                      Wi-Fi Institucional (Colégio Crescer)
+                    </span>
+                  )}
                 </p>
               </div>
             </div>
@@ -2598,7 +2707,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             </div>
           </div>
 
-          {/* Zona Direita (Destaque Principal): Botão do Livro Ponto com acesso livre */}
+          {/* Zona Direita (Destaque Principal): Botão do Livro Ponto com validação Wi-Fi Institucional */}
           <div className="shrink-0 flex items-center justify-end sm:ml-auto">
             <button
               type="button"
@@ -5345,7 +5454,8 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 Conecte-se à rede Wi-Fi do Colégio Crescer para registrar o ponto presencial.
               </p>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Para garantir a presença física no colégio, as batidas de ponto só podem ser efetuadas através da conexão institucional do Colégio Crescer.
+                {wifiModal.message ||
+                  'Para garantir a presença física no colégio, as batidas de ponto só podem ser efetuadas através da conexão institucional do Colégio Crescer.'}
               </p>
             </div>
 
@@ -5378,28 +5488,188 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end space-x-2 pt-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWifiModal(null);
+                    handleOpenWifiConfigModal();
+                  }}
+                  className="text-[11px] text-emerald-400 hover:text-emerald-300 underline cursor-pointer"
+                >
+                  Gerenciar IPs da escola
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center space-x-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWifiModal(null);
+                    unlockBodyScroll();
+                  }}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
+                >
+                  Entendido
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWifiModal(null);
+                    unlockBodyScroll();
+                    handleQuickPunch();
+                  }}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition flex items-center space-x-1.5 cursor-pointer active:scale-95"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Verificar Wi-Fi e Tentar Novamente</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL ADMIN: CONFIGURAÇÃO DE REDE WI-FI INSTITUCIONAL / IPs AUTORIZADOS */}
+      {/* ========================================================================= */}
+      {isAdmin && showWifiConfigModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-in fade-in duration-200">
+          <div className="bg-slate-900 text-white rounded-2xl w-full max-w-lg border border-slate-700/80 shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center space-x-3">
+                <div className="p-2.5 bg-emerald-500/20 border border-emerald-500/40 rounded-xl text-emerald-400">
+                  <Wifi className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-100">
+                    Rede Wi-Fi Institucional (Ponto)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Defina os IPs públicos autorizados do Wi-Fi do Colégio Crescer
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => {
-                  setWifiModal(null);
+                  setShowWifiConfigModal(false);
                   unlockBodyScroll();
                 }}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 cursor-pointer"
               >
-                Entendido
+                <X className="w-4 h-4" />
               </button>
+            </div>
+
+            <div className="bg-slate-800/70 border border-slate-700/60 rounded-xl p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">IP Público atual deste dispositivo:</span>
+                {isDetectingIpConfig ? (
+                  <span className="text-emerald-300 font-mono flex items-center gap-1">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Detectando...
+                  </span>
+                ) : (
+                  <span className="font-mono font-bold text-emerald-300">
+                    {detectedIpForConfig || 'Não detectado'}
+                  </span>
+                )}
+              </div>
+              {detectedIpForConfig && !pontoNetworkSettings.allowedSchoolIPs.includes(detectedIpForConfig) && (
+                <button
+                  type="button"
+                  disabled={isSavingWifiConfig}
+                  onClick={() =>
+                    handleSaveWifiConfig(
+                      [...pontoNetworkSettings.allowedSchoolIPs, detectedIpForConfig],
+                      true
+                    )
+                  }
+                  className="w-full py-2 px-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Autorizar IP Atual ({detectedIpForConfig}) como Wi-Fi da Escola</span>
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-semibold text-slate-300 block">
+                IPs Públicos Autorizados ({pontoNetworkSettings.allowedSchoolIPs.length})
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newIpInput}
+                  onChange={(e) => setNewIpInput(e.target.value)}
+                  placeholder="Ex: 187.45.120.10"
+                  className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+                <button
+                  type="button"
+                  disabled={isSavingWifiConfig || !newIpInput.trim()}
+                  onClick={async () => {
+                    const ip = newIpInput.trim();
+                    if (!ip) return;
+                    setNewIpInput('');
+                    await handleSaveWifiConfig(
+                      [...pontoNetworkSettings.allowedSchoolIPs, ip],
+                      true
+                    );
+                  }}
+                  className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer"
+                >
+                  Adicionar
+                </button>
+              </div>
+
+              {pontoNetworkSettings.allowedSchoolIPs.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {pontoNetworkSettings.allowedSchoolIPs.map((ip) => (
+                    <span
+                      key={ip}
+                      className="inline-flex items-center gap-1.5 bg-slate-950 border border-emerald-700/60 text-emerald-300 font-mono text-xs px-2.5 py-1 rounded-lg"
+                    >
+                      <span>{ip}</span>
+                      <button
+                        type="button"
+                        disabled={isSavingWifiConfig}
+                        onClick={() => {
+                          const next = pontoNetworkSettings.allowedSchoolIPs.filter((item) => item !== ip);
+                          handleSaveWifiConfig(next, next.length > 0 ? pontoNetworkSettings.requireRegisteredIP : false);
+                        }}
+                        className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                        title="Remover IP"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  Nenhum IP fixo cadastrado ainda. Com a lista vazia, dados móveis (4G/5G) são bloqueados e o IP de cada batida é registrado para auditoria. Ao adicionar o IP da escola, apenas dispositivos nessa rede poderão bater ponto.
+                </p>
+              )}
+            </div>
+
+            {wifiConfigFeedback && (
+              <p className="text-xs text-emerald-300 font-medium">{wifiConfigFeedback}</p>
+            )}
+
+            <div className="flex justify-end pt-2 border-t border-slate-800">
               <button
                 type="button"
                 onClick={() => {
-                  setWifiModal(null);
+                  setShowWifiConfigModal(false);
                   unlockBodyScroll();
-                  handleQuickPunch();
                 }}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition flex items-center space-x-1.5 cursor-pointer active:scale-95"
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Verificar Wi-Fi e Tentar Novamente</span>
+                Fechar
               </button>
             </div>
           </div>

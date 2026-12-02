@@ -281,6 +281,20 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
+// Client Public IP helper (fallback para validação de rede Wi-Fi institucional)
+app.get('/api/client-ip', (req, res) => {
+  const forwarded = req.headers['x-forwarded-for'];
+  let ip = '';
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    ip = forwarded.split(',')[0].trim();
+  } else if (Array.isArray(forwarded) && forwarded.length > 0) {
+    ip = String(forwarded[0]).split(',')[0].trim();
+  } else {
+    ip = (req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '').trim();
+  }
+  res.json({ ip: ip || null });
+});
+
 // ============================================================================
 // AUTENTICAÇÃO E SESSÃO NO SERVIDOR (NÃO CONFIA EM ROLE/ISADMIN DO CLIENTE)
 // ============================================================================

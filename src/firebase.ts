@@ -25,7 +25,7 @@ import {
   arrayRemove,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import { Student, AttendanceRecord, AttendanceStatus, UserProfile, UserRole, ActivityItem, ScheduleBlock, HolidayItem, PontoRecord, PontoMonthClosing, MealReportConfig, MealReportGlobalSettings, TurmaAtribuicao, TabType, ALL_APP_TAB_IDS, DepartureAlertSettings, RelatorioConsolidadoDia, UserNotification, NormaReminderRecord, CustomExpenseCategory, SemanarioPlan } from './types';
+import { Student, AttendanceRecord, AttendanceStatus, UserProfile, UserRole, ActivityItem, ScheduleBlock, HolidayItem, PontoRecord, PontoMonthClosing, MealReportConfig, MealReportGlobalSettings, TurmaAtribuicao, TabType, ALL_APP_TAB_IDS, DepartureAlertSettings, PontoNetworkSettings, RelatorioConsolidadoDia, UserNotification, NormaReminderRecord, CustomExpenseCategory, SemanarioPlan } from './types';
 import { MonthlyMenu, CookingRecipe } from './types/cardapio';
 import { ManualNorma, NormaAceite } from './types/manualNormas';
 import { NORMAS_DATA } from './data/normasData';
@@ -3687,6 +3687,149 @@ export function subscribeDepartureAlertSettings(
       console.warn('Erro ao escutar settings/departureAlert em tempo real:', error);
       if (onError) onError(error);
       handleFirestoreError(error, OperationType.GET, 'settings/departureAlert');
+    }
+  );
+}
+
+const PONTO_NETWORK_LOCAL_KEY = 'integral_ponto_network_settings';
+
+/**
+ * Salva a configuração de rede Wi-Fi institucional / IPs autorizados no Firestore (settings/pontoNetwork)
+ */
+export async function savePontoNetworkSettings(settings: {
+  allowedSchoolIPs: string[];
+  requireRegisteredIP: boolean;
+  updatedBy?: string;
+}): Promise<PontoNetworkSettings> {
+  const docRef = doc(db, 'settings', 'pontoNetwork');
+  const cleanIPs = Array.from(
+    new Set(
+      (settings.allowedSchoolIPs || [])
+        .map((ip) => String(ip).trim())
+        .filter(Boolean)
+    )
+  );
+  const payload: PontoNetworkSettings = {
+    id: 'pontoNetwork',
+    allowedSchoolIPs: cleanIPs,
+    requireRegisteredIP: Boolean(settings.requireRegisteredIP),
+    updatedAt: new Date().toISOString(),
+    updatedBy: settings.updatedBy || '',
+  };
+
+  try {
+    await setDoc(docRef, payload, { merge: true });
+    if (typeof window !== 'undefined' && window.localStorage) {
+      localStorage.setItem(PONTO_NETWORK_LOCAL_KEY, JSON.stringify(payload));
+    }
+    return payload;
+  } catch (error) {
+    console.warn('Erro ao salvar settings/pontoNetwork no Firestore:', error);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      localStorage.setItem(PONTO_NETWORK_LOCAL_KEY, JSON.stringify(payload));
+    }
+    handleFirestoreError(error, OperationType.WRITE, 'settings/pontoNetwork');
+    throw error;
+  }
+}
+
+/**
+ * Recupera a configuração de rede Wi-Fi institucional (settings/pontoNetwork)
+ */
+export async function getPontoNetworkSettings(): Promise<PontoNetworkSettings> {
+  const defaultSettings: PontoNetworkSettings = {
+    id: 'pontoNetwork',
+    allowedSchoolIPs: [],
+    requireRegisteredIP: false,
+  };
+
+  try {
+    const docRef = doc(db, 'settings', 'pontoNetwork');
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const data = snap.data();
+      const result: PontoNetworkSettings = {
+        id: 'pontoNetwork',
+        allowedSchoolIPs: Array.isArray(data.allowedSchoolIPs)
+          ? data.allowedSchoolIPs.map((ip: any) => String(ip).trim()).filter(Boolean)
+          : [],
+        requireRegisteredIP: Boolean(data.requireRegisteredIP),
+        updatedAt: data.updatedAt,
+        updatedBy: data.updatedBy,
+      };
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.setItem(PONTO_NETWORK_LOCAL_KEY, JSON.stringify(result));
+      }
+      return result;
+    }
+  } catch (error) {
+    console.warn('Erro ao ler settings/pontoNetwork do Firestore, tentando local:', error);
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const local = localStorage.getItem(PONTO_NETWORK_LOCAL_KEY);
+      if (local) {
+        const parsed = JSON.parse(local);
+        if (parsed && Array.isArray(parsed.allowedSchoolIPs)) {
+          return {
+            id: 'pontoNetwork',
+            allowedSchoolIPs: parsed.allowedSchoolIPs,
+            requireRegisteredIP: Boolean(parsed.requireRegisteredIP),
+            updatedAt: parsed.updatedAt,
+            updatedBy: parsed.updatedBy,
+          };
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('Erro ao ler integral_ponto_network_settings do localStorage:', e);
+  }
+
+  return defaultSettings;
+}
+
+/**
+ * Inscreve-se nas atualizações em tempo real de settings/pontoNetwork
+ */
+export function subscribePontoNetworkSettings(
+  onData: (settings: PontoNetworkSettings) => void,
+  onError?: (err: any) => void
+): () => void {
+  const docRef = doc(db, 'settings', 'pontoNetwork');
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      clearFirestoreQuotaExceeded();
+      if (snap.exists()) {
+        const data = snap.data();
+        const result: PontoNetworkSettings = {
+          id: 'pontoNetwork',
+          allowedSchoolIPs: Array.isArray(data.allowedSchoolIPs)
+            ? data.allowedSchoolIPs.map((ip: any) => String(ip).trim()).filter(Boolean)
+            : [],
+          requireRegisteredIP: Boolean(data.requireRegisteredIP),
+          updatedAt: data.updatedAt,
+          updatedBy: data.updatedBy,
+        };
+        if (typeof window !== 'undefined' && window.localStorage) {
+          try {
+            localStorage.setItem(PONTO_NETWORK_LOCAL_KEY, JSON.stringify(result));
+          } catch {}
+        }
+        onData(result);
+      } else {
+        onData({
+          id: 'pontoNetwork',
+          allowedSchoolIPs: [],
+          requireRegisteredIP: false,
+        });
+      }
+    },
+    (error) => {
+      console.warn('Erro ao escutar settings/pontoNetwork em tempo real:', error);
+      if (onError) onError(error);
+      handleFirestoreError(error, OperationType.GET, 'settings/pontoNetwork');
     }
   );
 }
