@@ -413,11 +413,17 @@ export function normalizeStudent(
   const name = String(s.name !== undefined ? s.name : (fallback?.name || '')).trim();
   const turma = String(s.turma !== undefined ? s.turma : (fallback?.turma || '')) as TurmaType;
 
-  // Atividades: Suportar activities, atividades e modalidades, preservando escolhas explícitas do registro mais recente
+  // Atividades: Suportar activities, atividades e modalidades, preservando escolhas explícitas do registro mais recente e removendo categorias obsoletas
   const sActs = extractExplicitActivitiesArray(s);
   const fallbackActs = extractExplicitActivitiesArray(fallback);
   const rawActs = sActs !== undefined ? sActs : (fallbackActs || []);
-  const uniqueActs = Array.from(new Set(rawActs.map((a: any) => String(a).trim()).filter(Boolean)));
+  const uniqueActs = Array.from(
+    new Set(
+      rawActs
+        .map((a: any) => String(a).trim())
+        .filter((a: string) => Boolean(a) && !REMOVED_CATEGORY_NAMES.has(a))
+    )
+  );
   const activities = uniqueActs.includes('Rotina') ? uniqueActs : ['Rotina', ...uniqueActs];
 
   // Preservação de Dias de Frequência (diasFrequencia / dias_frequencia)

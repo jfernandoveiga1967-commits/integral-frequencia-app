@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Student, ActivityType, TurmaType, AttendanceRecord, WeekInfo, UserProfile, ActivityItem, DayOfWeek, StudentStatus, ContractType, PlanoContratualType, PLANOS_CONTRATUAIS_TABELA, PLANOS_CONTRATUAIS_2026, PLANOS_CONTRATUAIS_2027, getTabelaPlanosPorAno, ScheduleBlock, SemanarioPlan, DaySwapRecord } from '../types';
-import { TURMAS_LIST, ACTIVITIES_LIST, OFFICIAL_ROLL_CALL_MODALITIES } from '../data/initialData';
+import { TURMAS_LIST, ACTIVITIES_LIST, OFFICIAL_ROLL_CALL_MODALITIES, REMOVED_CATEGORY_NAMES } from '../data/initialData';
 import { ActivityBadge } from './ActivityBadge';
 import { generateStudentPDFReport, generateTurmaPDFReport, generateFichaMatriculaPDF, generateTermoSaidaAvulsaPDF, generateConsolidatedStudentsPDFReport, ConsolidatedStudentExportRow } from '../utils/pdfGenerator';
 import { PdfViewerModal } from './PdfViewerModal';
@@ -883,8 +883,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       resolvedTabela[resolvedPlanoContratual]?.horarioPadrao ||
       initialSchedulePlan.horarioPadrao;
 
+    const cleanedActivities = (Array.isArray(student.activities) ? student.activities : []).filter(
+      (a) => !REMOVED_CATEGORY_NAMES.has(a)
+    );
     const prepared: Student = {
       ...student,
+      activities: cleanedActivities.includes('Rotina') ? cleanedActivities : ['Rotina', ...cleanedActivities],
       tipoContrato: student.tipoContrato || 'regular',
       dataInicioContrato: student.dataInicioContrato || today,
       dataTerminoContrato: student.dataTerminoContrato || today,
@@ -1707,8 +1711,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         student.tipoContrato === 'avulso' &&
         Boolean(student.dataTerminoContrato && student.dataTerminoContrato.trim().length > 0 && student.dataTerminoContrato.trim() < today);
 
+      const cleanedActivities = (Array.isArray(student.activities) ? student.activities : []).filter(
+        (a) => !REMOVED_CATEGORY_NAMES.has(a)
+      );
       const updated: Student = {
         ...student,
+        activities: cleanedActivities.includes('Rotina') ? cleanedActivities : ['Rotina', ...cleanedActivities],
         status: 'ativo',
         statusMatricula: 'ativo',
         inactivationDate: '',
@@ -2116,7 +2124,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
     setIsSavingEdit(true);
     try {
-      const currentActs = Array.isArray(editingStudent.activities) ? editingStudent.activities : [];
+      const currentActs = (Array.isArray(editingStudent.activities) ? editingStudent.activities : []).filter(
+        (a) => !REMOVED_CATEGORY_NAMES.has(a)
+      );
       const finalActivities = currentActs.includes('Rotina')
         ? Array.from(new Set(currentActs))
         : ['Rotina', ...Array.from(new Set(currentActs))];
@@ -5540,9 +5550,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
                       {(() => {
+                        const cleanedStudentActs = (
+                          Array.isArray(student.activities) ? student.activities : []
+                        ).filter((act) => !REMOVED_CATEGORY_NAMES.has(act));
                         const baseActs =
-                          Array.isArray(student.activities) && student.activities.length > 0
-                            ? student.activities
+                          cleanedStudentActs.length > 0
+                            ? cleanedStudentActs
                             : ['Rotina'];
                         const hasReforcoSpecial =
                           (student.modalidadesEspeciais || student.specialties || []).includes('Reforço') &&

@@ -76,7 +76,7 @@ import {
   getDeletedUserIds,
   isPurgedUser,
 } from './utils/authUtils';
-import { INITIAL_STUDENTS, TURMAS_LIST, OFFICIAL_ROLL_CALL_MODALITIES } from './data/initialData';
+import { INITIAL_STUDENTS, TURMAS_LIST, OFFICIAL_ROLL_CALL_MODALITIES, REMOVED_CATEGORY_NAMES } from './data/initialData';
 import { generateTurmaAtribuicaoId, getDefaultHorarioTurnoForTurma } from './utils/atribuicoesStorage';
 import { normalizeAttendanceStatus, getDailyConsolidatedMetrics } from './utils/frequenciaUtils';
 import { toISODateString, getISOWeekNumber, getEffectiveSchoolDays, normalizeDayOfWeek, getDayOfWeekFromDate } from './utils/dateUtils';
@@ -1595,7 +1595,9 @@ export function subscribeActivities(
       const list: ActivityItem[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
-        if (data && data.name) {
+        const actId = data?.id || data?.name || '';
+        const actName = data?.name || '';
+        if (data && data.name && !REMOVED_CATEGORY_NAMES.has(actId) && !REMOVED_CATEGORY_NAMES.has(actName)) {
           list.push({
             id: data.id || data.name,
             name: data.name,
