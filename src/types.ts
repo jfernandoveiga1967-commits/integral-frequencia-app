@@ -854,7 +854,8 @@ export interface DepartureAlertSettings {
 export interface PontoNetworkSettings {
   id: 'pontoNetwork';
   allowedSchoolIPs: string[]; // IPs públicos autorizados do Wi-Fi da escola
-  requireRegisteredIP: boolean; // Quando true (ou quando há IPs cadastrados), exige correspondência de IP
+  requireRegisteredIP: boolean; // Quando true (ou quando há IPs cadastrados), exige correspondência de IP ou geolocalização
+  geofenceRadiusMeters?: number; // Raio de geolocalização permitido ao redor da escola (padrão: 150m)
   updatedAt?: string;
   updatedBy?: string;
 }

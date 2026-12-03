@@ -195,18 +195,18 @@ export async function verifySchoolNetwork(options?: {
 }
 
 // ============================================================================
-// COMPATIBILIDADE E ESTRUTURA INSTITUCIONAL (SEDE & POLOS)
+// COMPATIBILIDADE E ESTRUTURA INSTITUCIONAL (SEDE & POLOS) + GEOLOCALIZAÇÃO
 // ============================================================================
-export const DEFAULT_GEOFENCE_RADIUS_METERS = 100;
+export const DEFAULT_GEOFENCE_RADIUS_METERS = 150;
 
 export const OFFICIAL_WORK_LOCATIONS: WorkLocation[] = [
   {
     id: 'sede',
-    name: 'Colégio Crescer (Sede - Rua Itatiba)',
+    name: 'Colégio Crescer (Sede)',
     address: 'Rua Itatiba, 1427',
-    latitude: -22.9288,
-    longitude: -47.1065,
-    radiusMeters: 100,
+    latitude: -22.941382,
+    longitude: -47.10197,
+    radiusMeters: DEFAULT_GEOFENCE_RADIUS_METERS,
     description: 'Unidade oficial central do Colégio Crescer',
   },
   {
@@ -215,12 +215,225 @@ export const OFFICIAL_WORK_LOCATIONS: WorkLocation[] = [
     address: 'Rua Visconde de Indaiatuba, 340 (Centro de Treinamento Esportivo)',
     latitude: -22.9315,
     longitude: -47.1030,
-    radiusMeters: 100,
+    radiusMeters: DEFAULT_GEOFENCE_RADIUS_METERS,
     description: 'Polo parceiro de esportes e atividades físicas externas',
   },
 ];
 
 export const COLEGIO_CRESCER_GEOFENCE = OFFICIAL_WORK_LOCATIONS[0];
+
+/**
+ * Calcula a distância em metros entre duas coordenadas geográficas usando a fórmula de Haversine.
+ */
+export function calculateDistanceMeters(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const R = 6371000; // Raio médio da Terra em metros
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c);
+}
+
+export interface GeofenceValidationResult {
+  isValid: boolean;
+  matchedLocation?: WorkLocation;
+  nearestLocation?: WorkLocation;
+  latitude?: number;
+  longitude?: number;
+  distanceMeters?: number;
+  radiusMeters?: number;
+  reason:
+    | 'GEOFENCE_OK'
+    | 'OUT_OF_RANGE'
+    | 'GEO_DENIED'
+    | 'GEO_UNAVAILABLE'
+    | 'GEO_TIMEOUT'
+    | 'GEO_UNSUPPORTED';
+  errorMessage?: string;
+}
+
+export async function verifySchoolGeofence(
+  locations: WorkLocation[] = [COLEGIO_CRESCER_GEOFENCE],
+  overrideRadiusMeters?: number
+): Promise<GeofenceValidationResult> {
+  if (typeof navigator === 'undefined' || !navigator.geolocation) {
+    return {
+      isValid: false,
+      reason: 'GEO_UNSUPPORTED',
+      errorMessage: 'Geolocalização não suportada por este navegador.',
+    };
+  }
+
+  const targetLocations = locations.length > 0 ? locations : [COLEGIO_CRESCER_GEOFENCE];
+
+  try {
+    const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: true,
+        timeout: 9000,
+        maximumAge: 15000,
+      });
+    });
+
+    const userLat = pos.coords.latitude;
+    const userLon = pos.coords.longitude;
+
+    let nearest: { loc: WorkLocation; distance: number; effectiveRadius: number } | null = null;
+
+    for (const loc of targetLocations) {
+      const effectiveRadius =
+        typeof overrideRadiusMeters === 'number' && overrideRadiusMeters > 0
+          ? overrideRadiusMeters
+          : loc.radiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS;
+      const dist = calculateDistanceMeters(userLat, userLon, loc.latitude, loc.longitude);
+      if (!nearest || dist < nearest.distance) {
+        nearest = { loc, distance: dist, effectiveRadius };
+      }
+      if (dist <= effectiveRadius) {
+        return {
+          isValid: true,
+          matchedLocation: loc,
+          nearestLocation: loc,
+          latitude: userLat,
+          longitude: userLon,
+          distanceMeters: dist,
+          radiusMeters: effectiveRadius,
+          reason: 'GEOFENCE_OK',
+        };
+      }
+    }
+
+    return {
+      isValid: false,
+      nearestLocation: nearest?.loc,
+      latitude: userLat,
+      longitude: userLon,
+      distanceMeters: nearest?.distance,
+      radiusMeters: nearest?.effectiveRadius,
+      reason: 'OUT_OF_RANGE',
+      errorMessage: nearest
+        ? `Você está a ${nearest.distance}m de "${nearest.loc.name}" (limite permitido: ${nearest.effectiveRadius}m).`
+        : 'Localização atual fora da área permitida.',
+    };
+  } catch (err: any) {
+    const code = err?.code;
+    if (code === 1) {
+      return {
+        isValid: false,
+        reason: 'GEO_DENIED',
+        errorMessage: 'Permissão de localização (GPS) negada no navegador.',
+      };
+    }
+    if (code === 3) {
+      return {
+        isValid: false,
+        reason: 'GEO_TIMEOUT',
+        errorMessage: 'Tempo esgotado ao obter a localização GPS.',
+      };
+    }
+    return {
+      isValid: false,
+      reason: 'GEO_UNAVAILABLE',
+      errorMessage: 'Não foi possível obter a localização GPS do dispositivo.',
+    };
+  }
+}
+
+export interface SchoolPresenceValidationResult {
+  isValid: boolean;
+  method?: 'ip' | 'geolocation';
+  networkName?: string;
+  clientIp?: string;
+  locationId?: string;
+  locationName?: string;
+  latitude?: number;
+  longitude?: number;
+  distanceMeters?: number;
+  radiusMeters?: number;
+  reason?:
+    | NetworkValidationResult['reason']
+    | GeofenceValidationResult['reason'];
+  errorMessage?: string;
+}
+
+/**
+ * Validação híbrida "IP OU Geolocalização":
+ * 1. Verifica primeiro o IP/Wi-Fi institucional (se passar, aprova imediatamente — ideal para PCs da escola).
+ * 2. Caso o IP seja diferente, esteja no 4G/5G ou indisponível, verifica a Geolocalização ao redor da escola
+ *    (padrão: -22.941382, -47.101970, raio de 150m). Se estiver dentro do raio, aprova por geolocalização.
+ * 3. Só bloqueia se falhar tanto no IP quanto na Geolocalização.
+ */
+export async function verifySchoolPresence(options?: {
+  allowedIPs?: string[];
+  requireRegisteredIP?: boolean;
+  user?: UserProfile | null;
+  customRadiusMeters?: number;
+}): Promise<SchoolPresenceValidationResult> {
+  const netCheck = await verifySchoolNetwork({
+    allowedIPs: options?.allowedIPs,
+    requireRegisteredIP: options?.requireRegisteredIP,
+  });
+
+  if (netCheck.isValid) {
+    return {
+      isValid: true,
+      method: 'ip',
+      networkName: netCheck.networkName || DEFAULT_NETWORK_NAME,
+      clientIp: netCheck.clientIp,
+      reason: 'SUCCESS',
+    };
+  }
+
+  if (netCheck.reason === 'OFFLINE') {
+    return {
+      isValid: false,
+      reason: 'OFFLINE',
+      errorMessage: netCheck.errorMessage,
+    };
+  }
+
+  // Fallback para Geolocalização (IP OU Geolocalização)
+  const allowedLocations = getUserAllowedLocations(options?.user);
+  const geoCheck = await verifySchoolGeofence(allowedLocations, options?.customRadiusMeters);
+
+  if (geoCheck.isValid && geoCheck.matchedLocation) {
+    return {
+      isValid: true,
+      method: 'geolocation',
+      clientIp: netCheck.clientIp,
+      locationId: geoCheck.matchedLocation.id,
+      locationName: geoCheck.matchedLocation.name,
+      latitude: geoCheck.latitude,
+      longitude: geoCheck.longitude,
+      distanceMeters: geoCheck.distanceMeters,
+      radiusMeters: geoCheck.radiusMeters,
+      reason: 'GEOFENCE_OK',
+    };
+  }
+
+  const parts: string[] = [];
+  if (netCheck.errorMessage) parts.push(netCheck.errorMessage);
+  if (geoCheck.errorMessage) parts.push(geoCheck.errorMessage);
+
+  return {
+    isValid: false,
+    clientIp: netCheck.clientIp,
+    latitude: geoCheck.latitude,
+    longitude: geoCheck.longitude,
+    distanceMeters: geoCheck.distanceMeters,
+    radiusMeters: geoCheck.radiusMeters,
+    reason: geoCheck.reason || netCheck.reason,
+    errorMessage: parts.join(' '),
+  };
+}
 
 const STORAGE_KEY_CUSTOM_LOCATIONS = 'ponto_custom_work_locations';
 

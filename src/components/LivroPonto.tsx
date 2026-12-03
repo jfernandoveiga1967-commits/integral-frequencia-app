@@ -134,8 +134,11 @@ import {
   allowedWifiSSIDs,
   allowIPValidation,
   DEFAULT_NETWORK_NAME,
+  DEFAULT_GEOFENCE_RADIUS_METERS,
   NETWORK_VALIDATION_CONFIG,
   verifySchoolNetwork,
+  verifySchoolPresence,
+  SchoolPresenceValidationResult,
   getClientPublicIP,
   OFFICIAL_WORK_LOCATIONS,
   COLEGIO_CRESCER_GEOFENCE,
@@ -148,8 +151,10 @@ export {
   allowedWifiSSIDs,
   allowIPValidation,
   DEFAULT_NETWORK_NAME,
+  DEFAULT_GEOFENCE_RADIUS_METERS,
   NETWORK_VALIDATION_CONFIG,
   verifySchoolNetwork,
+  verifySchoolPresence,
   getClientPublicIP,
   OFFICIAL_WORK_LOCATIONS,
   COLEGIO_CRESCER_GEOFENCE,
@@ -901,17 +906,19 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
   const [isRegisteringPunch, setIsRegisteringPunch] = useState<boolean>(false);
   const isRegisteringPunchRef = useRef<boolean>(false);
 
-  // Modal de Orientação e Validação de Rede Wi-Fi Institucional
+  // Modal de Orientação e Validação de Rede Wi-Fi / Geolocalização Institucional
   const [wifiModal, setWifiModal] = useState<{
     isOpen: boolean;
     clientIp?: string;
-    reason?: 'SUCCESS' | 'OUT_OF_NETWORK' | 'CELLULAR_CONNECTION' | 'OFFLINE' | 'IP_MISMATCH';
+    distanceMeters?: number;
+    radiusMeters?: number;
+    reason?: SchoolPresenceValidationResult['reason'];
     message?: string;
   } | null>(null);
 
   const setGeofenceModal = (_val: any) => setWifiModal(null);
 
-  // Configuração de Rede Wi-Fi Institucional / IPs autorizados (Firestore settings/pontoNetwork)
+  // Configuração de Rede Wi-Fi Institucional / IPs autorizados + Raio de Geolocalização (Firestore settings/pontoNetwork)
   const [pontoNetworkSettings, setPontoNetworkSettings] = useState<PontoNetworkSettings>(() => {
     try {
       const cached = localStorage.getItem('integral_ponto_network_settings');
@@ -922,6 +929,10 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             id: 'pontoNetwork',
             allowedSchoolIPs: parsed.allowedSchoolIPs,
             requireRegisteredIP: Boolean(parsed.requireRegisteredIP),
+            geofenceRadiusMeters:
+              typeof parsed.geofenceRadiusMeters === 'number'
+                ? parsed.geofenceRadiusMeters
+                : DEFAULT_GEOFENCE_RADIUS_METERS,
             updatedAt: parsed.updatedAt,
             updatedBy: parsed.updatedBy,
           };
@@ -932,6 +943,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       id: 'pontoNetwork',
       allowedSchoolIPs: [],
       requireRegisteredIP: false,
+      geofenceRadiusMeters: DEFAULT_GEOFENCE_RADIUS_METERS,
     };
   });
   const [showWifiConfigModal, setShowWifiConfigModal] = useState(false);
@@ -961,7 +973,11 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     }
   };
 
-  const handleSaveWifiConfig = async (nextIPs: string[], requireRegisteredIP: boolean) => {
+  const handleSaveWifiConfig = async (
+    nextIPs: string[],
+    requireRegisteredIP: boolean,
+    geofenceRadiusMeters?: number
+  ) => {
     if (!isAdmin) return;
     setIsSavingWifiConfig(true);
     setWifiConfigFeedback(null);
@@ -969,10 +985,14 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       const saved = await savePontoNetworkSettings({
         allowedSchoolIPs: nextIPs,
         requireRegisteredIP,
+        geofenceRadiusMeters:
+          geofenceRadiusMeters ??
+          pontoNetworkSettings.geofenceRadiusMeters ??
+          DEFAULT_GEOFENCE_RADIUS_METERS,
         updatedBy: currentUser?.name || currentUser?.email || 'Admin',
       });
       setPontoNetworkSettings(saved);
-      setWifiConfigFeedback('Configuração da rede Wi-Fi salva com sucesso.');
+      setWifiConfigFeedback('Configuração da rede Wi-Fi e geolocalização salva com sucesso.');
     } catch {
       setWifiConfigFeedback('Erro ao salvar configuração no servidor.');
     } finally {
@@ -1561,18 +1581,23 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
     setIsRegisteringPunch(true);
 
     try {
-      // Validação obrigatória da rede Wi-Fi Institucional do Colégio Crescer
-      const netCheck = await verifySchoolNetwork({
+      // Validação híbrida "IP OU Geolocalização" (Colégio Crescer)
+      const activeRadius = pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS;
+      const presenceCheck = await verifySchoolPresence({
         allowedIPs: pontoNetworkSettings.allowedSchoolIPs,
         requireRegisteredIP: pontoNetworkSettings.requireRegisteredIP,
+        user: targetUser || currentUser,
+        customRadiusMeters: activeRadius,
       });
 
-      if (!netCheck.isValid) {
+      if (!presenceCheck.isValid) {
         setWifiModal({
           isOpen: true,
-          clientIp: netCheck.clientIp,
-          reason: netCheck.reason,
-          message: netCheck.errorMessage,
+          clientIp: presenceCheck.clientIp,
+          distanceMeters: presenceCheck.distanceMeters,
+          radiusMeters: presenceCheck.radiusMeters || activeRadius,
+          reason: presenceCheck.reason,
+          message: presenceCheck.errorMessage,
         });
         return;
       }
@@ -1585,7 +1610,26 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
         freshLocal.find((r) => r.userId === selectedUserId && r.date === todayStr) ||
         monthUserRecords.find((r) => r.date === todayStr);
 
-      const resolvedNetworkName = netCheck.networkName || DEFAULT_NETWORK_NAME;
+      const isValidatedByIp = presenceCheck.method === 'ip';
+      const resolvedNetworkName = isValidatedByIp
+        ? presenceCheck.networkName || DEFAULT_NETWORK_NAME
+        : undefined;
+
+      const auditPayload = isValidatedByIp
+        ? {
+            wifiValidated: true,
+            networkName: resolvedNetworkName,
+            ...(presenceCheck.clientIp ? { clientIp: presenceCheck.clientIp } : {}),
+          }
+        : {
+            geofenceValidated: true,
+            locationId: presenceCheck.locationId,
+            locationName: presenceCheck.locationName,
+            latitude: presenceCheck.latitude,
+            longitude: presenceCheck.longitude,
+            distanceMeters: presenceCheck.distanceMeters,
+            ...(presenceCheck.clientIp ? { clientIp: presenceCheck.clientIp } : {}),
+          };
 
       const result = await registerPunch({
         userId: selectedUserId,
@@ -1594,11 +1638,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
         currentTime: currentHoursMinutes,
         existingRecord: dayRecord,
         updatedByName: currentUser?.name || targetUser?.name || 'Sistema',
-        auditData: {
-          wifiValidated: true,
-          networkName: resolvedNetworkName,
-          clientIp: netCheck.clientIp,
-        },
+        auditData: auditPayload,
       });
 
       if (!result.success || !result.updatedRecord) {
@@ -1612,9 +1652,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
 
       const recordWithAudit: PontoRecord = {
         ...result.updatedRecord,
-        wifiValidated: true,
-        networkName: resolvedNetworkName,
-        ...(netCheck.clientIp ? { clientIp: netCheck.clientIp } : {}),
+        ...auditPayload,
       };
 
       try {
@@ -2564,24 +2602,25 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                       type="button"
                       onClick={handleOpenWifiConfigModal}
                       className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-semibold bg-emerald-950/60 hover:bg-emerald-900/60 px-2 py-0.5 rounded-md border border-emerald-800/60 transition cursor-pointer"
-                      title="Validação presencial obrigatória via Wi-Fi Institucional. Clique para gerenciar os IPs autorizados da escola."
+                      title={`Validação presencial: Wi-Fi/IP Institucional ou Geolocalização (raio ${pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m). Clique para configurar.`}
                     >
                       <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
                       <span>
-                        Wi-Fi Institucional (Colégio Crescer)
+                        Wi-Fi Institucional
                         {pontoNetworkSettings.allowedSchoolIPs.length > 0
-                          ? ` • ${pontoNetworkSettings.allowedSchoolIPs.length} IP(s)`
+                          ? ` (${pontoNetworkSettings.allowedSchoolIPs.length} IP)`
                           : ''}
+                        {' '}ou GPS ({pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m)
                       </span>
                       <Settings className="w-3 h-3 text-emerald-300/80 shrink-0" />
                     </button>
                   ) : (
                     <span
                       className="inline-flex items-center gap-1 text-emerald-400 font-semibold bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-800/60"
-                      title="Validação presencial obrigatória via rede Wi-Fi Institucional do Colégio Crescer"
+                      title={`Validação presencial via Wi-Fi Institucional do Colégio Crescer ou Geolocalização (raio ${pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m)`}
                     >
                       <Wifi className="w-3 h-3 text-emerald-400 shrink-0" />
-                      Wi-Fi Institucional (Colégio Crescer)
+                      Wi-Fi Institucional ou GPS ({pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m)
                     </span>
                   )}
                 </p>
@@ -3432,10 +3471,23 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                         {(rec?.wifiValidated || rec?.geofenceValidated) && (
                           <span
                             className="inline-flex items-center gap-0.5 text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1 py-0.5 rounded shrink-0"
-                            title={`Batida com validação por Wi-Fi Institucional: ${rec.networkName || 'Wi-Fi Colégio Crescer'}${rec.clientIp ? ` (IP: ${rec.clientIp})` : ''}`}
+                            title={
+                              rec.wifiValidated
+                                ? `Batida validada por Wi-Fi Institucional: ${rec.networkName || 'Wi-Fi Colégio Crescer'}${rec.clientIp ? ` (IP: ${rec.clientIp})` : ''}`
+                                : `Batida validada por Geolocalização: ${rec.locationName || 'Colégio Crescer'}${typeof rec.distanceMeters === 'number' ? ` (${rec.distanceMeters}m da sede)` : ''}`
+                            }
                           >
-                            <Wifi className="w-2.5 h-2.5 text-emerald-600" />
-                            Wi-Fi Institucional
+                            {rec.wifiValidated ? (
+                              <>
+                                <Wifi className="w-2.5 h-2.5 text-emerald-600" />
+                                Wi-Fi Institucional
+                              </>
+                            ) : (
+                              <>
+                                <MapPin className="w-2.5 h-2.5 text-emerald-600" />
+                                GPS Escola{typeof rec.distanceMeters === 'number' ? ` (${rec.distanceMeters}m)` : ''}
+                              </>
+                            )}
                           </span>
                         )}
                       </div>
@@ -5440,10 +5492,10 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
               </div>
               <div>
                 <h3 className="font-bold text-base text-amber-400">
-                  Fora da Rede Institucional
+                  Fora da Rede e Área Institucional
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Validação por Wi-Fi • Registro Presencial Obrigatório
+                  Wi-Fi da Escola ou Geolocalização (raio {wifiModal.radiusMeters || pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m)
                 </p>
               </div>
             </div>
@@ -5451,15 +5503,15 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
             {/* Mensagem Orientativa Principal da Diretriz */}
             <div className="bg-amber-950/40 border border-amber-800/60 rounded-xl p-4 space-y-2">
               <p className="text-sm font-bold text-amber-200 leading-snug">
-                Conecte-se à rede Wi-Fi do Colégio Crescer para registrar o ponto presencial.
+                Conecte-se ao Wi-Fi do Colégio Crescer ou autorize a localização (GPS) dentro da escola.
               </p>
               <p className="text-xs text-slate-300 leading-relaxed">
                 {wifiModal.message ||
-                  'Para garantir a presença física no colégio, as batidas de ponto só podem ser efetuadas através da conexão institucional do Colégio Crescer.'}
+                  'Para garantir a presença física no colégio, as batidas exigem conexão com a rede Wi-Fi do Colégio Crescer ou localização GPS dentro do raio permitido.'}
               </p>
             </div>
 
-            {/* Detalhes de Redes Autorizadas */}
+            {/* Detalhes de Redes Autorizadas e Localização */}
             <div className="bg-slate-800/70 border border-slate-700/60 rounded-xl p-3.5 space-y-2.5 text-xs text-slate-300">
               <span className="text-[11px] text-slate-400 block font-semibold uppercase tracking-wider">
                 Redes Wi-Fi Oficiais Autorizadas:
@@ -5478,8 +5530,13 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
 
               <div className="pt-2 border-t border-slate-700/50 space-y-1 text-[11px]">
                 <p className="text-slate-400">
-                  • Se estiver utilizando rede móvel (4G/5G de celular), ative o Wi-Fi e selecione uma das redes acima.
+                  • Se o Wi-Fi estiver indisponível, ative o <strong>GPS / Localização</strong> e permita o acesso no navegador (raio de até {wifiModal.radiusMeters || pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m da escola).
                 </p>
+                {typeof wifiModal.distanceMeters === 'number' && (
+                  <div className="text-[10px] text-amber-300 font-mono bg-slate-950/60 p-2 rounded border border-slate-800 mt-1">
+                    Distância detectada até a escola: <span className="text-white font-bold">{wifiModal.distanceMeters}m</span> (máx. {wifiModal.radiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS}m)
+                  </div>
+                )}
                 {wifiModal.clientIp && (
                   <div className="text-[10px] text-slate-400 font-mono bg-slate-950/60 p-2 rounded border border-slate-800 mt-1">
                     IP Público detectado: <span className="text-white font-bold">{wifiModal.clientIp}</span>
@@ -5498,7 +5555,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                   }}
                   className="text-[11px] text-emerald-400 hover:text-emerald-300 underline cursor-pointer"
                 >
-                  Gerenciar IPs da escola
+                  Gerenciar IPs / Raio GPS
                 </button>
               ) : (
                 <span />
@@ -5524,7 +5581,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition flex items-center space-x-1.5 cursor-pointer active:scale-95"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Verificar Wi-Fi e Tentar Novamente</span>
+                  <span>Verificar Novamente</span>
                 </button>
               </div>
             </div>
@@ -5533,7 +5590,7 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL ADMIN: CONFIGURAÇÃO DE REDE WI-FI INSTITUCIONAL / IPs AUTORIZADOS */}
+      {/* MODAL ADMIN: CONFIGURAÇÃO DE REDE WI-FI INSTITUCIONAL / GEOLOCALIZAÇÃO */}
       {/* ========================================================================= */}
       {isAdmin && showWifiConfigModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto animate-in fade-in duration-200">
@@ -5545,10 +5602,10 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-slate-100">
-                    Rede Wi-Fi Institucional (Ponto)
+                    Wi-Fi Institucional ou Geolocalização
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Defina os IPs públicos autorizados do Wi-Fi do Colégio Crescer
+                    Libera o ponto se o IP da escola bater OU se o GPS estiver dentro do raio
                   </p>
                 </div>
               </div>
@@ -5651,9 +5708,50 @@ export const LivroPonto: React.FC<LivroPontoProps> = ({
                 </div>
               ) : (
                 <p className="text-[11px] text-slate-400">
-                  Nenhum IP fixo cadastrado ainda. Com a lista vazia, dados móveis (4G/5G) são bloqueados e o IP de cada batida é registrado para auditoria. Ao adicionar o IP da escola, apenas dispositivos nessa rede poderão bater ponto.
+                  Nenhum IP fixo cadastrado ainda. Com a lista vazia, dados móveis (4G/5G) usam geolocalização e o IP de cada batida é registrado para auditoria. Ao adicionar o IP da escola, apenas dispositivos nesse IP ou dentro do raio GPS poderão bater ponto.
                 </p>
               )}
+            </div>
+
+            <div className="bg-slate-800/70 border border-slate-700/60 rounded-xl p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-slate-200 font-semibold">
+                  <MapPin className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Geolocalização Alternativa (Sede)</span>
+                </div>
+                <span className="font-mono text-[11px] text-slate-400">
+                  {COLEGIO_CRESCER_GEOFENCE.latitude}, {COLEGIO_CRESCER_GEOFENCE.longitude}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-slate-400">Raio permitido ao redor da escola:</span>
+                <div className="flex items-center gap-1.5">
+                  {[100, 120, 150].map((r) => {
+                    const activeRadius = pontoNetworkSettings.geofenceRadiusMeters || DEFAULT_GEOFENCE_RADIUS_METERS;
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        disabled={isSavingWifiConfig}
+                        onClick={() =>
+                          handleSaveWifiConfig(
+                            pontoNetworkSettings.allowedSchoolIPs,
+                            pontoNetworkSettings.requireRegisteredIP,
+                            r
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition cursor-pointer ${
+                          activeRadius === r
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-950 text-slate-400 hover:text-white border border-slate-700'
+                        }`}
+                      >
+                        {r}m
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             {wifiConfigFeedback && (

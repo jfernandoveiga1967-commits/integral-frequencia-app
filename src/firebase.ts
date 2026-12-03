@@ -3699,6 +3699,7 @@ const PONTO_NETWORK_LOCAL_KEY = 'integral_ponto_network_settings';
 export async function savePontoNetworkSettings(settings: {
   allowedSchoolIPs: string[];
   requireRegisteredIP: boolean;
+  geofenceRadiusMeters?: number;
   updatedBy?: string;
 }): Promise<PontoNetworkSettings> {
   const docRef = doc(db, 'settings', 'pontoNetwork');
@@ -3709,10 +3710,15 @@ export async function savePontoNetworkSettings(settings: {
         .filter(Boolean)
     )
   );
+  const rawRadius = Number(settings.geofenceRadiusMeters);
+  const geofenceRadiusMeters =
+    !isNaN(rawRadius) && rawRadius >= 50 && rawRadius <= 500 ? Math.round(rawRadius) : 150;
+
   const payload: PontoNetworkSettings = {
     id: 'pontoNetwork',
     allowedSchoolIPs: cleanIPs,
     requireRegisteredIP: Boolean(settings.requireRegisteredIP),
+    geofenceRadiusMeters,
     updatedAt: new Date().toISOString(),
     updatedBy: settings.updatedBy || '',
   };
@@ -3741,6 +3747,7 @@ export async function getPontoNetworkSettings(): Promise<PontoNetworkSettings> {
     id: 'pontoNetwork',
     allowedSchoolIPs: [],
     requireRegisteredIP: false,
+    geofenceRadiusMeters: 150,
   };
 
   try {
@@ -3748,12 +3755,15 @@ export async function getPontoNetworkSettings(): Promise<PontoNetworkSettings> {
     const snap = await getDoc(docRef);
     if (snap.exists()) {
       const data = snap.data();
+      const rawRadius = Number(data.geofenceRadiusMeters);
       const result: PontoNetworkSettings = {
         id: 'pontoNetwork',
         allowedSchoolIPs: Array.isArray(data.allowedSchoolIPs)
           ? data.allowedSchoolIPs.map((ip: any) => String(ip).trim()).filter(Boolean)
           : [],
         requireRegisteredIP: Boolean(data.requireRegisteredIP),
+        geofenceRadiusMeters:
+          !isNaN(rawRadius) && rawRadius >= 50 && rawRadius <= 500 ? Math.round(rawRadius) : 150,
         updatedAt: data.updatedAt,
         updatedBy: data.updatedBy,
       };
@@ -3772,10 +3782,13 @@ export async function getPontoNetworkSettings(): Promise<PontoNetworkSettings> {
       if (local) {
         const parsed = JSON.parse(local);
         if (parsed && Array.isArray(parsed.allowedSchoolIPs)) {
+          const rawRadius = Number(parsed.geofenceRadiusMeters);
           return {
             id: 'pontoNetwork',
             allowedSchoolIPs: parsed.allowedSchoolIPs,
             requireRegisteredIP: Boolean(parsed.requireRegisteredIP),
+            geofenceRadiusMeters:
+              !isNaN(rawRadius) && rawRadius >= 50 && rawRadius <= 500 ? Math.round(rawRadius) : 150,
             updatedAt: parsed.updatedAt,
             updatedBy: parsed.updatedBy,
           };
@@ -3803,12 +3816,15 @@ export function subscribePontoNetworkSettings(
       clearFirestoreQuotaExceeded();
       if (snap.exists()) {
         const data = snap.data();
+        const rawRadius = Number(data.geofenceRadiusMeters);
         const result: PontoNetworkSettings = {
           id: 'pontoNetwork',
           allowedSchoolIPs: Array.isArray(data.allowedSchoolIPs)
             ? data.allowedSchoolIPs.map((ip: any) => String(ip).trim()).filter(Boolean)
             : [],
           requireRegisteredIP: Boolean(data.requireRegisteredIP),
+          geofenceRadiusMeters:
+            !isNaN(rawRadius) && rawRadius >= 50 && rawRadius <= 500 ? Math.round(rawRadius) : 150,
           updatedAt: data.updatedAt,
           updatedBy: data.updatedBy,
         };
@@ -3823,6 +3839,7 @@ export function subscribePontoNetworkSettings(
           id: 'pontoNetwork',
           allowedSchoolIPs: [],
           requireRegisteredIP: false,
+          geofenceRadiusMeters: 150,
         });
       }
     },
