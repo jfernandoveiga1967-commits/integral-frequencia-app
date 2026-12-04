@@ -56,6 +56,8 @@ import { CardapioCulinaria } from './components/CardapioCulinaria';
 import { ManualOrientacoes } from './components/ManualOrientacoes';
 import { FinancialManagement } from './components/FinancialManagement';
 import { LoginScreen } from './components/LoginScreen';
+
+const TransporteModule = React.lazy(() => import('./modules/transporte/components/TransporteModule'));
 import { DepartureAlertBanner } from './components/DepartureAlertBanner';
 import { UserNotificationBanner } from './components/UserNotificationBanner';
 import { PedagogicalFeedbackModal } from './components/PedagogicalFeedbackModal';
@@ -2932,6 +2934,19 @@ export default function App() {
             onOpenUserProfile={() => setShowUserProfileModal(true)}
             pendingFeedbacksCount={pendingFeedbacksCount}
           />
+        )}
+
+        {/* Tab 12: Transporte Escolar (Lazy Loading, Exclusivo Administrador/Coordenação) */}
+        {activeTab === 'transporte' && isAdmin(currentUser) && (
+          <React.Suspense
+            fallback={
+              <div className="bg-white border border-slate-200 rounded-xl p-6 text-xs text-slate-600">
+                Carregando módulo Transporte Escolar...
+              </div>
+            }
+          >
+            <TransporteModule currentUser={currentUser} />
+          </React.Suspense>
         )}
       </main>
 

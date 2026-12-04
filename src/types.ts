@@ -318,7 +318,8 @@ export type TabType =
   | 'relatorio'
   | 'biblioteca'
   | 'usuarios'
-  | 'manual';
+  | 'manual'
+  | 'transporte';
 
 export interface AppTabOption {
   id: TabType;

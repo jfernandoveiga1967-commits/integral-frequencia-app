@@ -21,11 +21,12 @@ import {
   AlertTriangle,
   ExternalLink,
   Check,
+  Bus,
 } from 'lucide-react';
 import { UserProfile, TabType, UserNotification, SofiaAdminAiAlert } from '../types';
 import { ConnectionState } from '../services/syncService';
 import { LOGO_CRESCER_BASE64 } from '../utils/appLogoData';
-import { isCoordenador, isTabAllowed } from '../utils/authUtils';
+import { isAdmin, isCoordenador, isTabAllowed } from '../utils/authUtils';
 import {
   isAudioNotificationsEnabled,
   unlockAudioContextAndPlayTest,
@@ -632,6 +633,23 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Library className="w-4 h-4 text-indigo-400 shrink-0" />
                 <span>Biblioteca</span>
+              </button>
+            )}
+
+            {/* 12. Transporte Escolar (Exclusivo Administrador/Coordenação) */}
+            {isAdmin(currentUser) && (
+              <button
+                id="tab-transporte"
+                data-active={activeTab === 'transporte' ? 'true' : 'false'}
+                onClick={() => setActiveTab('transporte')}
+                className={`flex items-center space-x-1.5 px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-semibold rounded-t-lg transition-all cursor-pointer whitespace-nowrap flex-shrink-0 border-b-2 ${
+                  activeTab === 'transporte'
+                    ? 'bg-slate-800 text-amber-400 border-amber-500'
+                    : 'text-slate-300 hover:text-amber-200 hover:bg-slate-800/50 border-transparent'
+                }`}
+              >
+                <Bus className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Transporte Escolar</span>
               </button>
             )}
           </div>

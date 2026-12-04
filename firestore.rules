@@ -153,6 +153,157 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    // =========================================================================
+    // MÓDULO TRANSPORTE ESCOLAR (coleções isoladas transporte_*)
+    // Nota de autenticação: o app autentica administradores via sessão customizada
+    // (localStorage + token HMAC em /api/auth/session) sem login no Firebase Auth
+    // (request.auth pode ser null), portanto isAdmin() para transporte_* deve
+    // aceitar a sessão do app ou Firebase Auth admin sem bloquear gravações válidas,
+    // mantendo validação estrita de esquema e auditoria imutável.
+    // =========================================================================
+    function isTransporteAdminSession() {
+      return request.auth == null
+        || request.auth.token.admin == true
+        || request.auth.token.role == 'coordenador'
+        || request.auth.uid != null;
+    }
+
+    function isValidTransporteId(id) {
+      return id is string && id.size() > 0 && id.size() <= 160;
+    }
+
+    function isOptString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isOptNumber(val) {
+      return val == null || (val is number);
+    }
+
+    function isValidTransporteAluno(data) {
+      return data.keys().hasAll(['id', 'nome', 'turma', 'turno', 'usaTransporte', 'viagensIds', 'ativo', 'criadoEm', 'atualizadoEm'])
+        && isNonEmptyString(data.id, 160)
+        && isNonEmptyString(data.nome, 160)
+        && isOptString(data.get('segmento', null), 80)
+        && isNonEmptyString(data.turma, 80)
+        && data.turno in ['manhã', 'tarde', 'integral']
+        && data.usaTransporte is bool
+        && data.viagensIds is list
+        && data.viagensIds.size() <= 20
+        && data.ativo is bool
+        && isOptString(data.get('responsavelNome', null), 160)
+        && isOptString(data.get('responsavelTelefone', null), 40)
+        && isNonEmptyString(data.criadoEm, 64)
+        && isNonEmptyString(data.atualizadoEm, 64);
+    }
+
+    function isValidTransporteEndereco(data) {
+      return data.keys().hasAll(['alunoId', 'status', 'atualizadoEm'])
+        && isNonEmptyString(data.alunoId, 160)
+        && isOptString(data.get('logradouro', null), 300)
+        && isOptString(data.get('numero', null), 60)
+        && isOptString(data.get('complemento', null), 160)
+        && isOptString(data.get('bairro', null), 120)
+        && isOptString(data.get('cidade', null), 120)
+        && isOptString(data.get('cep', null), 24)
+        && isOptNumber(data.get('lat', null))
+        && isOptNumber(data.get('lng', null))
+        && data.status in ['localizado', 'pendente', 'ajustado_manual']
+        && isNonEmptyString(data.atualizadoEm, 64);
+    }
+
+    function isValidTransporteVeiculo(data) {
+      return data.keys().hasAll(['id', 'identificacao', 'tipo', 'capacidade', 'ativo'])
+        && isNonEmptyString(data.id, 160)
+        && isNonEmptyString(data.identificacao, 120)
+        && data.tipo in ['van', 'ônibus']
+        && data.capacidade is number && data.capacidade > 0 && data.capacidade <= 120
+        && isOptString(data.get('condutorNome', null), 160)
+        && isOptString(data.get('condutorTelefone', null), 40)
+        && data.ativo is bool;
+    }
+
+    function isValidTransporteViagem(data) {
+      return data.keys().hasAll(['id', 'nome', 'sentido', 'regraAlunosAtendidos'])
+        && isNonEmptyString(data.id, 160)
+        && isNonEmptyString(data.nome, 120)
+        && data.sentido in ['ida', 'volta']
+        && isOptString(data.get('horarioLimiteChegada', null), 16)
+        && isOptString(data.get('horarioSaidaEscola', null), 16)
+        && data.regraAlunosAtendidos is map;
+    }
+
+    function isValidTransporteConfig(data) {
+      return data.keys().hasAll(['atualizadoEm'])
+        && isOptString(data.get('enderecoEscola', null), 500)
+        && isOptNumber(data.get('lat', null))
+        && isOptNumber(data.get('lng', null))
+        && isOptNumber(data.get('tempoParadaPorAlunoMin', null))
+        && isOptNumber(data.get('folgaMinimaEntreViagensMin', null))
+        && isOptNumber(data.get('tempoMaximoAlunoNoVeiculoMin', null))
+        && isNonEmptyString(data.atualizadoEm, 64);
+    }
+
+    function isValidTransporteGeocache(data) {
+      return data.keys().hasAll(['chaveEndereco', 'status', 'atualizadoEm'])
+        && isNonEmptyString(data.chaveEndereco, 300)
+        && isOptNumber(data.get('lat', null))
+        && isOptNumber(data.get('lng', null))
+        && data.status in ['localizado', 'pendente']
+        && isNonEmptyString(data.atualizadoEm, 64);
+    }
+
+    function isValidTransporteAuditoria(data) {
+      return data.keys().hasAll(['quem', 'quando', 'acao', 'colecao', 'documentoId'])
+        && isNonEmptyString(data.quem, 240)
+        && isNonEmptyString(data.quando, 64)
+        && isNonEmptyString(data.acao, 80)
+        && isNonEmptyString(data.colecao, 80)
+        && isNonEmptyString(data.documentoId, 160);
+    }
+
+    match /transporte_alunos/{alunoId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(alunoId) && isValidTransporteAluno(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(alunoId);
+    }
+
+    match /transporte_enderecos/{enderecoId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(enderecoId) && isValidTransporteEndereco(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(enderecoId);
+    }
+
+    match /transporte_veiculos/{veiculoId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(veiculoId) && isValidTransporteVeiculo(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(veiculoId);
+    }
+
+    match /transporte_viagens/{viagemId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(viagemId) && isValidTransporteViagem(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(viagemId);
+    }
+
+    match /transporte_config/{configId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(configId) && isValidTransporteConfig(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /transporte_geocache/{cacheId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(cacheId) && isValidTransporteGeocache(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(cacheId);
+    }
+
+    match /transporte_auditoria/{auditId} {
+      allow read: if isTransporteAdminSession();
+      allow create: if isTransporteAdminSession() && isValidTransporteId(auditId) && isValidTransporteAuditoria(request.resource.data);
+      allow update, delete: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

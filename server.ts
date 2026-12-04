@@ -62,6 +62,7 @@ import {
   WRITE_SOFIA_TOOLS,
 } from './src/services/sofiaToolValidation';
 import type { SofiaAdminAiAlert } from './src/types';
+import { createTransporteRouter } from './src/modules/transporte/server/transporteRoutes';
 
 dotenv.config();
 
@@ -563,6 +564,9 @@ app.post('/api/auth/logout', (_req, res) => {
 
 // Middleware obrigatório para TODAS as rotas /api/sofia/* (inclusive admin-status e chat)
 app.use('/api/sofia', requireAdminSession);
+
+// Rotas isoladas do módulo Transporte Escolar (protegidas pela mesma sessão administrativa)
+app.use('/api/transporte', requireAdminSession, createTransporteRouter(getServerFirestoreDb));
 
 // Status administrativo da Sofia (cota/créditos/modelo/último erro para banner/painel admin)
 app.get('/api/sofia/admin-status', (req, res) => {
