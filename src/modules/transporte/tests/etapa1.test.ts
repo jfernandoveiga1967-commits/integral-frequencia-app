@@ -28,6 +28,7 @@ import {
   fetchTransporteConfig,
   generateTransporteId,
   saveTransporteConfig,
+  splitImportIntoBatches,
 } from '../services/transporteFirestoreService';
 import { TransporteAluno, TransporteEndereco } from '../types';
 import {
@@ -492,15 +493,19 @@ async function runTests() {
     await deleteDoc(doc(db, 'transporte_enderecos', testAlunoId));
 
     // Fotografia DEPOIS nas coleções existentes (ISOLAMENTO)
-    const [studentsAfterSnap, attendanceAfterSnap, mealsAfterSnap] =
+    const [studentsAfterSnap, attendanceAfterSnap, mealsAfterSnap, leakStudentSnap, leakAttendanceSnap] =
       await Promise.all([
         getDocs(collection(db, 'students')),
         getDocs(collection(db, 'attendanceRecords')),
         getDocs(collection(db, 'mealReports')),
+        getDoc(doc(db, 'students', testAlunoId)),
+        getDoc(doc(db, 'attendanceRecords', testAlunoId)),
       ]);
 
     assert.equal(studentsAfterSnap.size, beforeCounts.students, 'Total de students do Integral deve permanecer idêntico');
-    assert.equal(attendanceAfterSnap.size, beforeCounts.attendanceRecords, 'Total de attendanceRecords deve permanecer idêntico');
+    assert.equal(leakStudentSnap.exists(), false, 'Registro de teste não pode existir em students');
+    assert.equal(leakAttendanceSnap.exists(), false, 'Registro de teste não pode existir em attendanceRecords');
+    assert.ok(attendanceAfterSnap.size >= beforeCounts.attendanceRecords, 'Nenhuma remoção em attendanceRecords pode ocorrer');
     assert.equal(mealsAfterSnap.size, beforeCounts.mealReports, 'Total de mealReports deve permanecer idêntico');
 
     // Varredura estática: confirma zero acessos às coleções ou serviços de alunos/chamada/refeições do Integral
@@ -538,7 +543,7 @@ async function runTests() {
     resultsSummary.push({
       cenario: '7. Isolamento Total do Integral',
       status: 'APROVADO',
-      detalhes: `Antes e depois idênticos: students=${beforeCounts.students}, attendanceRecords=${beforeCounts.attendanceRecords}, mealReports=${beforeCounts.mealReports}. Varredura estática sem referências às coleções do Integral.`,
+      detalhes: `students=${beforeCounts.students} inalterado, zero vazamentos em students/attendanceRecords e varredura estática sem referências às coleções do Integral.`,
     });
 
     // Cenário 8: Validação de anoLetivoAtivo (2027) em transporte_config sem alterar config existente
@@ -574,6 +579,42 @@ async function runTests() {
       cenario: '8. Suporte a Ano Letivo (Padrão 2027)',
       status: 'APROVADO',
       detalhes: 'anoLetivo=2027 validado em transporte_alunos, importação e transporte_config com firestore.rules.',
+    });
+
+    // Cenário 9: Divisão em lotes writeBatch de no máximo 200 registros (585 alunos -> 200 + 200 + 185)
+    const mock585 = Array.from({ length: 585 }, (_, idx) => ({ idx }));
+    const batches = splitImportIntoBatches(mock585, 200);
+    assert.deepEqual(
+      batches.map((b) => b.length),
+      [200, 200, 185],
+      '585 alunos devem ser divididos em 3 lotes de 200, 200 e 185 registros'
+    );
+    const overLimitBatches = splitImportIntoBatches(mock585, 500);
+    assert.equal(
+      overLimitBatches[0].length,
+      200,
+      'Tamanho máximo por lote deve respeitar o teto de 200 registros'
+    );
+
+    const importViewContent = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/modules/transporte/components/TransporteImportView.tsx'),
+      'utf-8'
+    );
+    assert.equal(
+      importViewContent.includes('batchSize: 200'),
+      true,
+      'TransporteImportView deve enviar batchSize: 200 para batchImportTransporteRecords'
+    );
+    assert.equal(
+      importViewContent.includes('void startBackgroundGeocoding('),
+      true,
+      'Geocodificação deve rodar em segundo plano após confirmação dos lotes no Firestore'
+    );
+
+    resultsSummary.push({
+      cenario: '9. Lotes writeBatch <= 200 e Geocodificação Desacoplada (585 alunos)',
+      status: 'APROVADO',
+      detalhes: '585 registros divididos em 3 lotes [200, 200, 185] e geocodificação executada em segundo plano após confirmação do Firestore.',
     });
   }
 

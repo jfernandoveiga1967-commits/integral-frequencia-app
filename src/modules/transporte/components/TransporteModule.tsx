@@ -31,7 +31,7 @@ import {
   fetchTransporteConfig,
   getActorLabel,
 } from '../services/transporteFirestoreService';
-import { resolveAnoLetivoAtivo } from '../utils/viagensDefaults';
+import { normalizeAnoLetivo, resolveAnoLetivoAtivo } from '../utils/viagensDefaults';
 import { TransporteDashboard, TransporteSubTab } from './TransporteDashboard';
 import { TransporteAlunosView } from './TransporteAlunosView';
 import { TransporteImportView } from './TransporteImportView';
@@ -136,9 +136,16 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
 
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
 
-  const pendentesCount = alunos.filter((a) => {
+  const alunosDoAnoAtivo = alunos.filter(
+    (a) => normalizeAnoLetivo(a.anoLetivo, anoLetivoAtivo) === anoLetivoAtivo
+  );
+
+  const enderecosByAlunoId = new Map<string, TransporteEndereco>();
+  enderecos.forEach((e) => enderecosByAlunoId.set(e.alunoId, e));
+
+  const pendentesCount = alunosDoAnoAtivo.filter((a) => {
     if (!a.ativo || !a.usaTransporte) return false;
-    const end = enderecos.find((e) => e.alunoId === a.id);
+    const end = enderecosByAlunoId.get(a.id);
     return !end || end.status === 'pendente';
   }).length;
 
@@ -157,7 +164,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
       id: 'alunos',
       label: 'Alunos do Transporte',
       icon: <Users className="w-4 h-4" />,
-      badge: alunos.filter((a) => a.ativo).length,
+      badge: alunosDoAnoAtivo.filter((a) => a.ativo).length,
     },
     {
       id: 'importar',

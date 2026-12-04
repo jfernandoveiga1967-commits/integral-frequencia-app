@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Download,
   RefreshCw,
+  XCircle,
 } from 'lucide-react';
 import { UserProfile } from '../../../types';
 import {
@@ -72,6 +73,9 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
   const [analysis, setAnalysis] = useState<ImportAnalysisResult | null>(null);
   const [geocodeAfterSave, setGeocodeAfterSave] = useState<boolean>(true);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isGeocodingBackground, setIsGeocodingBackground] = useState<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const cancelGeocodeRef = useRef<boolean>(false);
   const [progress, setProgress] = useState<{
     phase: 'saving' | 'geocoding' | 'done';
     processed: number;
@@ -81,6 +85,14 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
     warning: string | null;
     summaryText?: string;
   } | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      cancelGeocodeRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     setTargetAnoLetivo(anoLetivoAtivo);
@@ -281,6 +293,130 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
       return;
     }
 
+    const startBackgroundGeocoding = async (
+      toGeocode: typeof itemsToPersist,
+      baseSummary: string
+    ) => {
+      const CHUNK_SIZE = 20;
+      cancelGeocodeRef.current = false;
+      if (isMountedRef.current) {
+        setIsGeocodingBackground(true);
+        setProgress({
+          phase: 'geocoding',
+          processed: 0,
+          total: toGeocode.length,
+          cacheHits: 0,
+          unavailableCount: 0,
+          warning: null,
+          summaryText: baseSummary,
+        });
+      }
+
+      let processed = 0;
+      let cacheHits = 0;
+      let unavailableCount = 0;
+      let lastWarning: string | null = null;
+
+      try {
+        for (let i = 0; i < toGeocode.length; i += CHUNK_SIZE) {
+          if (!isMountedRef.current || cancelGeocodeRef.current) {
+            break;
+          }
+
+          const chunk = toGeocode.slice(i, i + CHUNK_SIZE);
+          try {
+            const geoRes = await geocodeAddressBatchViaServer({
+              currentUser,
+              chunkSize: CHUNK_SIZE,
+              enderecos: chunk.map((it) => ({
+                alunoId: it.aluno.id,
+                logradouro: it.endereco.logradouro,
+                numero: it.endereco.numero,
+                complemento: it.endereco.complemento,
+                bairro: it.endereco.bairro,
+                cidade: it.endereco.cidade,
+                cep: it.endereco.cep,
+                statusAtual: it.endereco.status,
+                latAtual: it.endereco.lat,
+                lngAtual: it.endereco.lng,
+                chaveCacheAtual: it.endereco.chaveCache,
+              })),
+            });
+
+            cacheHits += geoRes.cacheHits;
+            unavailableCount += geoRes.unavailableCount;
+            if (geoRes.warning) {
+              lastWarning = geoRes.warning;
+            }
+
+            const geoById = new Map(
+              geoRes.results.map((r) => [r.alunoId || '', r])
+            );
+            const chunkUpdates: TransporteEndereco[] = [];
+            chunk.forEach((it) => {
+              const match = geoById.get(it.aluno.id);
+              if (!match) return;
+              chunkUpdates.push({
+                ...it.endereco,
+                lat: match.lat,
+                lng: match.lng,
+                status: match.status,
+                chaveCache: match.chaveCache || it.endereco.chaveCache,
+                motivoPendencia:
+                  match.status === 'localizado'
+                    ? null
+                    : match.motivo || it.endereco.motivoPendencia,
+                atualizadoEm: new Date().toISOString(),
+              });
+            });
+
+            if (chunkUpdates.length > 0) {
+              await updateTransporteEnderecosBatch(chunkUpdates);
+            }
+          } catch (chunkErr: any) {
+            unavailableCount += chunk.length;
+            lastWarning =
+              chunkErr?.message ||
+              'Falha parcial ao geocodificar um bloco; alunos já estão salvos e pendentes para reconsulta.';
+          }
+
+          processed += chunk.length;
+          if (isMountedRef.current) {
+            setProgress({
+              phase: 'geocoding',
+              processed,
+              total: toGeocode.length,
+              cacheHits,
+              unavailableCount,
+              warning: lastWarning,
+              summaryText: baseSummary,
+            });
+          }
+        }
+
+        if (isMountedRef.current) {
+          await onDataUpdated().catch(() => undefined);
+        }
+      } finally {
+        if (isMountedRef.current) {
+          const stoppedEarly = cancelGeocodeRef.current && processed < toGeocode.length;
+          setIsGeocodingBackground(false);
+          setProgress({
+            phase: 'done',
+            processed,
+            total: toGeocode.length,
+            cacheHits,
+            unavailableCount,
+            warning: lastWarning,
+            summaryText: stoppedEarly
+              ? `${baseSummary} Geocodificação interrompida em ${processed}/${toGeocode.length} (os demais permanecem pendentes).`
+              : `${baseSummary} Geocodificação em segundo plano concluída.`,
+          });
+        }
+      }
+    };
+
+    const totalBatches = Math.max(1, Math.ceil(itemsToPersist.length / 200));
     setIsProcessing(true);
     setProgress({
       phase: 'saving',
@@ -291,8 +427,9 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
       warning: null,
     });
 
+    let saveConfirmed = false;
     try {
-      await runConfirmedAction(
+      saveConfirmed = await runConfirmedAction(
         async () => {
           await batchImportTransporteRecords({
             items: itemsToPersist,
@@ -303,105 +440,62 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
               atualizados,
               ignorados,
             },
-          });
-
-          let finalWarning: string | null = null;
-          let cacheHits = 0;
-          let unavailableCount = 0;
-
-          if (geocodeAfterSave) {
-            const toGeocode = itemsToPersist.filter(
-              (item) =>
-                item.endereco.status === 'pendente' &&
-                hasMinimumAddressForGeocoding(item.endereco).ok
-            );
-
-            if (toGeocode.length > 0) {
+            batchSize: 200,
+            onProgress: (p) => {
+              if (!isMountedRef.current) return;
               setProgress({
-                phase: 'geocoding',
-                processed: 0,
-                total: toGeocode.length,
+                phase: 'saving',
+                processed: p.processed,
+                total: p.total,
                 cacheHits: 0,
                 unavailableCount: 0,
                 warning: null,
+                summaryText: `Gravando lote ${p.batchIndex} de ${p.totalBatches} no Firestore...`,
               });
-
-              const geoRes = await geocodeAddressBatchViaServer({
-                currentUser,
-                chunkSize: 10,
-                enderecos: toGeocode.map((it) => ({
-                  alunoId: it.aluno.id,
-                  logradouro: it.endereco.logradouro,
-                  numero: it.endereco.numero,
-                  complemento: it.endereco.complemento,
-                  bairro: it.endereco.bairro,
-                  cidade: it.endereco.cidade,
-                  cep: it.endereco.cep,
-                  statusAtual: it.endereco.status,
-                  latAtual: it.endereco.lat,
-                  lngAtual: it.endereco.lng,
-                  chaveCacheAtual: it.endereco.chaveCache,
-                })),
-                onProgress: (p) => {
-                  setProgress({
-                    phase: 'geocoding',
-                    processed: p.processed,
-                    total: p.total,
-                    cacheHits: p.cacheHits,
-                    unavailableCount: p.unavailableCount,
-                    warning: null,
-                  });
-                },
-              });
-
-              cacheHits = geoRes.cacheHits;
-              unavailableCount = geoRes.unavailableCount;
-              finalWarning = geoRes.warning;
-
-              const geoById = new Map(
-                geoRes.results.map((r) => [r.alunoId || '', r])
-              );
-              const updatedEnderecos: TransporteEndereco[] = [];
-              toGeocode.forEach((it) => {
-                const match = geoById.get(it.aluno.id);
-                if (!match) return;
-                updatedEnderecos.push({
-                  ...it.endereco,
-                  lat: match.lat,
-                  lng: match.lng,
-                  status: match.status,
-                  chaveCache: match.chaveCache || it.endereco.chaveCache,
-                  motivoPendencia:
-                    match.status === 'localizado'
-                      ? null
-                      : match.motivo || it.endereco.motivoPendencia,
-                  atualizadoEm: new Date().toISOString(),
-                });
-              });
-
-              await updateTransporteEnderecosBatch(updatedEnderecos);
-            }
-          }
+            },
+          });
 
           await onDataUpdated();
-
-          setProgress({
-            phase: 'done',
-            processed: itemsToPersist.length,
-            total: itemsToPersist.length,
-            cacheHits,
-            unavailableCount,
-            warning: finalWarning,
-            summaryText: `Importação confirmada: ${criados} criados, ${atualizados} atualizados, ${ignorados} ignorados.`,
-          });
         },
         {
-          pendingMessage: 'Gravando importação exclusivamente em transporte_alunos e transporte_enderecos...',
-          successMessage: `Importação concluída: ${criados} criados e ${atualizados} atualizados no Transporte.`,
+          pendingMessage: `Gravando ${itemsToPersist.length} registro(s) em ${totalBatches} lote(s) de até 200 no Firestore...`,
+          successMessage: `Importação salva no Firestore em ${totalBatches} lote(s): ${criados} criados e ${atualizados} atualizados.`,
         }
       );
     } finally {
-      setIsProcessing(false);
+      if (isMountedRef.current) {
+        setIsProcessing(false);
+      }
+    }
+
+    if (!saveConfirmed || !isMountedRef.current) {
+      if (isMountedRef.current && !saveConfirmed) {
+        setProgress(null);
+      }
+      return;
+    }
+
+    const baseSummary = `Importação confirmada (${totalBatches} lote(s)): ${criados} criados, ${atualizados} atualizados, ${ignorados} ignorados.`;
+    const toGeocode = geocodeAfterSave
+      ? itemsToPersist.filter(
+          (item) =>
+            item.endereco.status === 'pendente' &&
+            hasMinimumAddressForGeocoding(item.endereco).ok
+        )
+      : [];
+
+    if (toGeocode.length > 0) {
+      void startBackgroundGeocoding(toGeocode, baseSummary);
+    } else {
+      setProgress({
+        phase: 'done',
+        processed: itemsToPersist.length,
+        total: itemsToPersist.length,
+        cacheHits: 0,
+        unavailableCount: 0,
+        warning: null,
+        summaryText: baseSummary,
+      });
     }
   };
 
@@ -629,7 +723,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                     checked={geocodeAfterSave}
                     onChange={(e) => setGeocodeAfterSave(e.target.checked)}
                   />
-                  <span>Geocodificar endereços (Google Maps / fallback Nominatim) após gravar</span>
+                  <span>Geocodificar endereços em segundo plano após gravar os lotes</span>
                 </label>
               </div>
 
@@ -687,11 +781,11 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
 
               <div className="px-4 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs text-slate-600">
-                  Confirme para gravar no Firestore. Nada foi salvo ainda.
+                  Gravação dividida em lotes de até 200 alunos no Firestore (sem aguardar geocodificação).
                 </span>
                 <button
                   type="button"
-                  disabled={isProcessing}
+                  disabled={isProcessing || isGeocodingBackground}
                   onClick={handleConfirmImport}
                   className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white text-xs font-bold cursor-pointer"
                 >
@@ -702,7 +796,9 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                   )}
                   <span>
                     {isProcessing
-                      ? 'Processando...'
+                      ? 'Gravando lotes...'
+                      : isGeocodingBackground
+                      ? 'Geocodificando em segundo plano...'
                       : 'Confirmar Gravação no Transporte'}
                   </span>
                 </button>
@@ -715,17 +811,31 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
       {/* Barra de Progresso de Gravação e Geocodificação */}
       {progress && (
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between font-bold text-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-900">
             <span>
               {progress.phase === 'saving'
-                ? 'Gravando registros no Firestore...'
+                ? progress.summaryText || 'Gravando lotes de até 200 alunos no Firestore...'
                 : progress.phase === 'geocoding'
-                ? 'Geocodificando endereços (Google Maps / Nominatim)...'
+                ? 'Geocodificando endereços em segundo plano (alunos já gravados no Firestore)...'
                 : progress.summaryText || 'Processamento concluído'}
             </span>
-            <span className="font-mono tabular-nums">
-              {progress.processed} / {progress.total}
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="font-mono tabular-nums">
+                {progress.processed} / {progress.total}
+              </span>
+              {progress.phase === 'geocoding' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelGeocodeRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Interromper geocodificação</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden">

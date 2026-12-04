@@ -42,9 +42,11 @@ import {
   normalizeCep,
 } from '../utils/viagensDefaults';
 
-const FIRESTORE_PAGE_SIZE = 200;
-const FIRESTORE_BATCH_LIMIT = 400;
+const FIRESTORE_PAGE_SIZE = 500;
+const FIRESTORE_BATCH_LIMIT = 200;
+const FIRESTORE_MAX_IMPORT_BATCH_SIZE = 200;
 const FIRESTORE_WRITE_TIMEOUT_MS = 15000;
+const FIRESTORE_BULK_WRITE_TIMEOUT_MS = 30000;
 const FIRESTORE_READ_TIMEOUT_MS = 15000;
 
 async function withFirestoreTimeout<T>(
@@ -92,15 +94,12 @@ async function commitBatchWithGuard(
   batch: WriteBatch,
   db: Firestore,
   path: string,
-  actionLabel: string
+  actionLabel: string,
+  timeoutMs: number = FIRESTORE_WRITE_TIMEOUT_MS
 ): Promise<void> {
   await ensureFirestoreReadyForWrite(db);
   try {
-    await withFirestoreTimeout(
-      batch.commit(),
-      FIRESTORE_WRITE_TIMEOUT_MS,
-      actionLabel
-    );
+    await withFirestoreTimeout(batch.commit(), timeoutMs, actionLabel);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -710,9 +709,28 @@ export async function updateTransporteEnderecosBatch(
       batch,
       db,
       'transporte_enderecos',
-      'atualizar endereços em lote'
+      'atualizar endereços em lote',
+      FIRESTORE_BULK_WRITE_TIMEOUT_MS
     );
   }
+}
+
+export function splitImportIntoBatches<T>(
+  items: T[],
+  maxPerBatch: number = FIRESTORE_MAX_IMPORT_BATCH_SIZE
+): T[][] {
+  const safeBatchSize = Math.max(
+    1,
+    Math.min(
+      FIRESTORE_MAX_IMPORT_BATCH_SIZE,
+      Number.isFinite(maxPerBatch) ? Math.trunc(maxPerBatch) : FIRESTORE_MAX_IMPORT_BATCH_SIZE
+    )
+  );
+  const slices: T[][] = [];
+  for (let i = 0; i < items.length; i += safeBatchSize) {
+    slices.push(items.slice(i, i + safeBatchSize));
+  }
+  return slices;
 }
 
 export async function batchImportTransporteRecords(
@@ -730,51 +748,94 @@ export async function batchImportTransporteRecords(
       atualizados: number;
       ignorados: number;
     };
+    batchSize?: number;
+    onProgress?: (progress: {
+      processed: number;
+      total: number;
+      batchIndex: number;
+      totalBatches: number;
+    }) => void;
   },
   db: Firestore = defaultDb
-): Promise<void> {
+): Promise<{ batchesCommitted: number }> {
   const nowIso = new Date().toISOString();
-  const operations: Array<() => Promise<void>> = [];
+  const requestedBatchSize =
+    typeof params.batchSize === 'number' && Number.isFinite(params.batchSize)
+      ? Math.trunc(params.batchSize)
+      : FIRESTORE_MAX_IMPORT_BATCH_SIZE;
+  const slices = splitImportIntoBatches(params.items, requestedBatchSize);
 
-  const ITEMS_PER_BATCH = 150;
-  for (let i = 0; i < params.items.length; i += ITEMS_PER_BATCH) {
-    const slice = params.items.slice(i, i + ITEMS_PER_BATCH);
-    operations.push(async () => {
-      const batch = writeBatch(db);
-      slice.forEach((entry) => {
-        const cleanAluno = sanitizeAlunoPayload(entry.aluno, nowIso);
-        const cleanEnd = sanitizeEnderecoPayload(
-          entry.endereco,
-          cleanAluno.id,
-          nowIso
-        );
-        batch.set(doc(db, 'transporte_alunos', cleanAluno.id), cleanAluno);
-        batch.set(doc(db, 'transporte_enderecos', cleanAluno.id), cleanEnd);
-      });
-      await commitBatchWithGuard(
-        batch,
-        db,
-        'transporte_alunos',
-        'gravar lote da importação'
+  const totalBatches = slices.length;
+  let processed = 0;
+
+  for (let batchIdx = 0; batchIdx < slices.length; batchIdx++) {
+    const slice = slices[batchIdx];
+    const isLastBatch = batchIdx === slices.length - 1;
+    const batch = writeBatch(db);
+
+    slice.forEach((entry) => {
+      const cleanAluno = sanitizeAlunoPayload(entry.aluno, nowIso);
+      const cleanEnd = sanitizeEnderecoPayload(
+        entry.endereco,
+        cleanAluno.id,
+        nowIso
       );
+      batch.set(doc(db, 'transporte_alunos', cleanAluno.id), cleanAluno);
+      batch.set(doc(db, 'transporte_enderecos', cleanAluno.id), cleanEnd);
     });
+
+    // Inclui auditoria da importação no último lote (200 * 2 + 1 = 401 <= 500 ops/batch)
+    if (isLastBatch) {
+      const auditId = generateTransporteId('aud');
+      batch.set(
+        doc(db, 'transporte_auditoria', auditId),
+        sanitizeForFirestore({
+          id: auditId,
+          quem: normalizeActorLabel(params.actor),
+          quando: nowIso,
+          acao: 'IMPORTACAO_CSV_XLSX',
+          colecao: 'transporte_alunos',
+          documentoId: `lote_${nowIso}`,
+          valorAnterior: null,
+          valorNovo: sanitizeForFirestore(params.resumoImportacao),
+        })
+      );
+    }
+
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_alunos',
+      `gravar lote ${batchIdx + 1} de ${totalBatches} da importação`,
+      FIRESTORE_BULK_WRITE_TIMEOUT_MS
+    );
+
+    processed += slice.length;
+    if (params.onProgress) {
+      params.onProgress({
+        processed,
+        total: params.items.length,
+        batchIndex: batchIdx + 1,
+        totalBatches,
+      });
+    }
   }
 
-  for (const op of operations) {
-    await op();
+  if (slices.length === 0) {
+    await recordTransporteAudit(
+      {
+        quem: normalizeActorLabel(params.actor),
+        acao: 'IMPORTACAO_CSV_XLSX',
+        colecao: 'transporte_alunos',
+        documentoId: `lote_${nowIso}`,
+        valorAnterior: null,
+        valorNovo: sanitizeForFirestore(params.resumoImportacao),
+      },
+      db
+    );
   }
 
-  await recordTransporteAudit(
-    {
-      quem: normalizeActorLabel(params.actor),
-      acao: 'IMPORTACAO_CSV_XLSX',
-      colecao: 'transporte_alunos',
-      documentoId: `lote_${nowIso}`,
-      valorAnterior: null,
-      valorNovo: sanitizeForFirestore(params.resumoImportacao),
-    },
-    db
-  );
+  return { batchesCommitted: totalBatches };
 }
 
 export async function saveTransporteVeiculo(

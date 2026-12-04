@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MapPin,
   AlertTriangle,
@@ -53,7 +53,10 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
 }) => {
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
   const [statusFilter, setStatusFilter] = useState<'pendente' | 'todos'>('pendente');
-  const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>('todos');
+  const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
+    String(anoLetivoAtivo)
+  );
+  const prevAnoAtivoRef = useRef<number>(anoLetivoAtivo);
   const [search, setSearch] = useState('');
   const [editingEndereco, setEditingEndereco] = useState<{
     aluno: TransporteAluno;
@@ -65,6 +68,15 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   } | null>(null);
   const [isSavingPin, setIsSavingPin] = useState(false);
   const [isSavingAddress, setIsSavingAddress] = useState(false);
+
+  useEffect(() => {
+    if (prevAnoAtivoRef.current !== anoLetivoAtivo) {
+      if (filterAnoLetivo === String(prevAnoAtivoRef.current)) {
+        setFilterAnoLetivo(String(anoLetivoAtivo));
+      }
+      prevAnoAtivoRef.current = anoLetivoAtivo;
+    }
+  }, [anoLetivoAtivo, filterAnoLetivo]);
 
   const enderecoByAlunoId = useMemo(() => {
     const map = new Map<string, TransporteEndereco>();
@@ -270,12 +282,13 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
             onChange={(e) => setFilterAnoLetivo(e.target.value)}
             className="px-2.5 py-2 rounded-lg text-xs font-semibold font-mono border border-slate-300 bg-white text-slate-700"
           >
-            <option value="todos">Ano: Todos</option>
             {anosDisponiveis.map((ano) => (
               <option key={ano} value={String(ano)}>
                 Ano: {ano}
+                {ano === anoLetivoAtivo ? ' (Ativo)' : ''}
               </option>
             ))}
+            <option value="todos">Ano: Todos</option>
           </select>
           <button
             type="button"
@@ -302,16 +315,27 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         </div>
       </div>
 
+      <div className="px-1 flex items-center justify-between text-xs text-slate-500 tabular-nums">
+        <span>
+          Exibindo <strong className="text-slate-800">{rows.length}</strong> registro(s) do Transporte Escolar
+          {filterAnoLetivo !== 'todos' ? ` (Ano Letivo ${filterAnoLetivo})` : ''}.
+        </span>
+      </div>
+
       {rows.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl py-12 px-4 text-center">
           <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto mb-2" />
           <p className="text-sm font-bold text-slate-900">
-            {statusFilter === 'pendente'
+            {alunos.length === 0
+              ? 'Nenhum aluno cadastrado no Transporte Escolar (0 registros).'
+              : statusFilter === 'pendente'
               ? 'Nenhuma pendência de endereço encontrada!'
               : 'Nenhum endereço ativo corresponde à busca.'}
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            Todos os alunos ativos correspondentes já possuem localização definida ou ajustada no mapa.
+            {alunos.length === 0
+              ? 'Importe uma planilha CSV/XLSX ou cadastre alunos na aba Alunos do Transporte.'
+              : 'Todos os alunos ativos correspondentes já possuem localização definida ou ajustada no mapa.'}
           </p>
         </div>
       ) : (
