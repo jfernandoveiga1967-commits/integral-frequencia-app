@@ -25,10 +25,16 @@ import {
   fetchAllTransporteAlunos,
   fetchAllTransporteAuditoria,
   fetchAllTransporteEnderecos,
+  fetchTransporteConfig,
   generateTransporteId,
+  saveTransporteConfig,
 } from '../services/transporteFirestoreService';
 import { TransporteAluno, TransporteEndereco } from '../types';
-import { normalizeAddressCacheKey } from '../utils/viagensDefaults';
+import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
+  normalizeAddressCacheKey,
+  resolveAnoLetivoAtivo,
+} from '../utils/viagensDefaults';
 
 const BASE_URL = 'http://127.0.0.1:3000';
 
@@ -157,11 +163,43 @@ async function runTests() {
     assert.equal(analysis.errors.length, 3, 'Deve relatar exatamente 3 linhas inválidas');
     assert.equal(analysis.validRows.length, 2, 'Deve manter apenas as 2 linhas estruturalmente válidas');
     assert.equal(analysis.conflicts.length, 1, 'Deve detectar 1 conflito duplicado por nome+turma');
+    assert.equal(
+      analysis.validRows[0].anoLetivo,
+      DEFAULT_ANO_LETIVO_TRANSPORTE,
+      'Importação sem coluna anoLetivo deve associar automaticamente ao padrão 2027'
+    );
+
+    // Mesma combinação nome+turma em anoLetivo diferente não deve gerar conflito entre anos
+    const crossYearAnalysis = analyzeImportRows({
+      rows: parsed.rows.slice(0, 1),
+      mapping,
+      defaultAnoLetivo: 2027,
+      existingAlunos: [
+        {
+          id: 'existing_2026',
+          nome: 'Aluno Teste Valido',
+          segmento: 'Fundamental I',
+          turma: '4º Ano A',
+          turno: 'manhã',
+          usaTransporte: true,
+          viagensIds: ['viagem_ida_manha'],
+          ativo: true,
+          anoLetivo: 2026,
+          criadoEm: '2026-01-01T00:00:00.000Z',
+          atualizadoEm: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+    assert.equal(
+      crossYearAnalysis.conflicts.length,
+      0,
+      'Aluno de 2026 não deve conflitar com importação de 2027'
+    );
 
     resultsSummary.push({
       cenario: '2. Importação com Linhas Inválidas e Conflitos',
       status: 'APROVADO',
-      detalhes: '3 erros relatados (nome ausente, turno inválido, CEP inválido), 1 conflito nome+turma detectado e zero gravações sem confirmação.',
+      detalhes: '3 erros relatados (nome ausente, turno inválido, CEP inválido), 1 conflito nome+turma+anoLetivo detectado (2027) e zero gravações sem confirmação.',
     });
   }
 
@@ -373,6 +411,7 @@ async function runTests() {
       usaTransporte: true,
       viagensIds: ['viagem_ida_manha', 'viagem_volta_1200'],
       ativo: true,
+      anoLetivo: 2027,
       criadoEm: nowIso,
       atualizadoEm: nowIso,
     };
@@ -500,6 +539,41 @@ async function runTests() {
       cenario: '7. Isolamento Total do Integral',
       status: 'APROVADO',
       detalhes: `Antes e depois idênticos: students=${beforeCounts.students}, attendanceRecords=${beforeCounts.attendanceRecords}, mealReports=${beforeCounts.mealReports}. Varredura estática sem referências às coleções do Integral.`,
+    });
+
+    // Cenário 8: Validação de anoLetivoAtivo (2027) em transporte_config sem alterar config existente
+    assert.equal(resolveAnoLetivoAtivo(null), 2027);
+    const existingCfg = await fetchTransporteConfig(db);
+    if (existingCfg) {
+      assert.equal(
+        typeof existingCfg.anoLetivoAtivo,
+        'number',
+        'transporte_config lido deve conter anoLetivoAtivo numérico'
+      );
+    } else {
+      const saved = await saveTransporteConfig(
+        {
+          config: {
+            anoLetivoAtivo: 2027,
+            enderecoEscola: '',
+            lat: null,
+            lng: null,
+            tempoParadaPorAlunoMin: null,
+            folgaMinimaEntreViagensMin: null,
+            tempoMaximoAlunoNoVeiculoMin: null,
+            atualizadoEm: new Date().toISOString(),
+          },
+          anterior: null,
+          actor: 'Teste Automatizado Ano Letivo',
+        },
+        db
+      );
+      assert.equal(saved.anoLetivoAtivo, 2027);
+    }
+    resultsSummary.push({
+      cenario: '8. Suporte a Ano Letivo (Padrão 2027)',
+      status: 'APROVADO',
+      detalhes: 'anoLetivo=2027 validado em transporte_alunos, importação e transporte_config com firestore.rules.',
     });
   }
 

@@ -17,6 +17,7 @@ export interface TransporteAluno {
   responsavelNome?: string;
   responsavelTelefone?: string;
   ativo: boolean;
+  anoLetivo: number;
   criadoEm: string;
   atualizadoEm: string;
 }
@@ -69,6 +70,7 @@ export interface TransporteViagem {
 }
 
 export interface TransporteConfig {
+  anoLetivoAtivo: number;
   enderecoEscola: string;
   lat: number | null;
   lng: number | null;
@@ -102,7 +104,8 @@ export type ImportFieldKey =
   | 'complemento'
   | 'bairro'
   | 'cidade'
-  | 'cep';
+  | 'cep'
+  | 'anoLetivo';
 
 export type ImportColumnMapping = Partial<Record<ImportFieldKey, string>>;
 
@@ -138,6 +141,7 @@ export interface ImportParsedRow {
   bairro?: string;
   cidade: string;
   cep?: string;
+  anoLetivo: number;
 }
 
 export interface ImportAnalysisResult {

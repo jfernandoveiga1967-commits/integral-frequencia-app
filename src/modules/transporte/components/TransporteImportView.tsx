@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -13,6 +13,7 @@ import {
   ImportColumnMapping,
   ImportFieldKey,
   TransporteAluno,
+  TransporteConfig,
   TransporteEndereco,
 } from '../types';
 import {
@@ -31,12 +32,17 @@ import { geocodeAddressBatchViaServer } from '../services/transporteApiService';
 import {
   buildStudentDedupeKey,
   hasMinimumAddressForGeocoding,
+  MAX_ANO_LETIVO_TRANSPORTE,
+  MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
+  normalizeAnoLetivo,
+  resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 
 interface TransporteImportViewProps {
   existingAlunos: TransporteAluno[];
   existingEnderecos: TransporteEndereco[];
+  config: TransporteConfig | null;
   currentUser?: UserProfile | null;
   runConfirmedAction: <T>(
     fn: () => Promise<T>,
@@ -52,10 +58,13 @@ interface TransporteImportViewProps {
 export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
   existingAlunos,
   existingEnderecos,
+  config,
   currentUser,
   runConfirmedAction,
   onDataUpdated,
 }) => {
+  const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
+  const [targetAnoLetivo, setTargetAnoLetivo] = useState<number>(anoLetivoAtivo);
   const [fileName, setFileName] = useState<string>('');
   const [headers, setHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<Record<string, string>[]>([]);
@@ -72,6 +81,10 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
     warning: string | null;
     summaryText?: string;
   } | null>(null);
+
+  useEffect(() => {
+    setTargetAnoLetivo(anoLetivoAtivo);
+  }, [anoLetivoAtivo]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -112,6 +125,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
       rows: rawRows,
       mapping,
       existingAlunos,
+      defaultAnoLetivo: targetAnoLetivo,
     });
     setAnalysis(result);
     setProgress(null);
@@ -138,7 +152,14 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
     );
     const existingByKey = new Map<string, TransporteAluno>();
     existingAlunos.forEach((a) => {
-      existingByKey.set(buildStudentDedupeKey(a.nome, a.turma), a);
+      existingByKey.set(
+        buildStudentDedupeKey(
+          a.nome,
+          a.turma,
+          normalizeAnoLetivo(a.anoLetivo, anoLetivoAtivo)
+        ),
+        a
+      );
     });
     const endById = new Map<string, TransporteEndereco>();
     existingEnderecos.forEach((e) => endById.set(e.alunoId, e));
@@ -162,7 +183,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
         return;
       }
 
-      const dedupeKey = buildStudentDedupeKey(row.nome, row.turma);
+      const dedupeKey = buildStudentDedupeKey(row.nome, row.turma, row.anoLetivo);
       const existingMatch =
         conflict?.resolucao === 'atualizar'
           ? existingAlunos.find((a) => a.id === conflict.alunoExistenteId) ||
@@ -195,6 +216,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
           ? { responsavelTelefone: row.responsavelTelefone }
           : {}),
         ativo: true,
+        anoLetivo: row.anoLetivo,
         criadoEm: existingMatch?.criadoEm || nowIso,
         atualizadoEm: nowIso,
       };
@@ -396,14 +418,34 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
               Grava exclusivamente nas coleções isoladas do Transporte Escolar, sem alterar a lista do Integral.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleDownloadSampleCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Baixar Modelo CSV</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 text-xs">
+              <span className="font-semibold text-indigo-900">Ano Letivo:</span>
+              <input
+                type="number"
+                aria-label="Ano Letivo da importação"
+                min={MIN_ANO_LETIVO_TRANSPORTE}
+                max={MAX_ANO_LETIVO_TRANSPORTE}
+                value={targetAnoLetivo}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (Number.isFinite(val)) {
+                    setTargetAnoLetivo(Math.trunc(val));
+                    setAnalysis(null);
+                  }
+                }}
+                className="w-20 px-1.5 py-0.5 rounded border border-indigo-300 bg-white font-mono font-bold text-slate-900 text-xs"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadSampleCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Baixar Modelo CSV</span>
+            </button>
+          </div>
         </div>
 
         <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 hover:border-indigo-400 rounded-xl p-6 cursor-pointer transition-colors bg-slate-50/50">
@@ -596,6 +638,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                   <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase text-slate-500">
                     <tr>
                       <th className="py-2 px-3">Linha</th>
+                      <th className="py-2 px-3">Ano</th>
                       <th className="py-2 px-3">Nome</th>
                       <th className="py-2 px-3">Turma / Turno</th>
                       <th className="py-2 px-3">Endereço</th>
@@ -609,6 +652,9 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                         <tr key={row.linha}>
                           <td className="py-2 px-3 font-mono tabular-nums text-slate-500">
                             {row.linha}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-800">
+                            {row.anoLetivo}
                           </td>
                           <td className="py-2 px-3 font-semibold text-slate-900">
                             {row.nome}

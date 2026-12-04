@@ -30,6 +30,12 @@ import {
   saveTransporteVeiculo,
   saveTransporteViagem,
 } from '../services/transporteFirestoreService';
+import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
+  MAX_ANO_LETIVO_TRANSPORTE,
+  MIN_ANO_LETIVO_TRANSPORTE,
+  resolveAnoLetivoAtivo,
+} from '../utils/viagensDefaults';
 import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
 
 interface TransporteSaveStatusProps {
@@ -82,7 +88,10 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
   // Viagem form
   const [viagemForm, setViagemForm] = useState<TransporteViagem | null>(null);
 
-  // Config form (nunca assume valores padrão!)
+  // Config form (Ano Letivo Ativo preenche com 2027; demais parâmetros sem valores assumidos)
+  const [anoLetivoAtivo, setAnoLetivoAtivo] = useState<string>(
+    String(resolveAnoLetivoAtivo(config))
+  );
   const [enderecoEscola, setEnderecoEscola] = useState<string>(
     config?.enderecoEscola || ''
   );
@@ -113,6 +122,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
   const [showSchoolMapPicker, setShowSchoolMapPicker] = useState(false);
 
   useEffect(() => {
+    setAnoLetivoAtivo(String(resolveAnoLetivoAtivo(config)));
     setEnderecoEscola(config?.enderecoEscola || '');
     setSchoolLat(
       config?.lat !== null && config?.lat !== undefined ? String(config.lat) : ''
@@ -768,6 +778,20 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
           try {
             const ok = await runConfirmedAction(
               async () => {
+                const anoTrimmed = anoLetivoAtivo.trim();
+                const parsedAnoAtivo = anoTrimmed
+                  ? Number(anoTrimmed)
+                  : DEFAULT_ANO_LETIVO_TRANSPORTE;
+                if (
+                  !Number.isInteger(parsedAnoAtivo) ||
+                  parsedAnoAtivo < MIN_ANO_LETIVO_TRANSPORTE ||
+                  parsedAnoAtivo > MAX_ANO_LETIVO_TRANSPORTE
+                ) {
+                  throw new Error(
+                    `Informe um Ano Letivo Ativo válido entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE} (ex.: ${DEFAULT_ANO_LETIVO_TRANSPORTE}).`
+                  );
+                }
+
                 const latNum = parseStrictOptionalNumber(
                   schoolLat,
                   'Latitude da Escola'
@@ -791,6 +815,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
 
                 const savedConfig = await saveTransporteConfig({
                   config: {
+                    anoLetivoAtivo: parsedAnoAtivo,
                     enderecoEscola: enderecoEscola.trim(),
                     lat: latNum,
                     lng: lngNum,
@@ -845,7 +870,26 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="sm:col-span-3">
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              Ano Letivo Ativo *
+            </label>
+            <input
+              type="number"
+              min={MIN_ANO_LETIVO_TRANSPORTE}
+              max={MAX_ANO_LETIVO_TRANSPORTE}
+              required
+              placeholder={String(DEFAULT_ANO_LETIVO_TRANSPORTE)}
+              value={anoLetivoAtivo}
+              onChange={(e) => setAnoLetivoAtivo(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Novos cadastros e importações usam este ano por padrão (2027).
+            </p>
+          </div>
+
+          <div className="sm:col-span-2">
             <label className="block font-semibold text-slate-700 mb-1">
               Endereço da Escola
             </label>

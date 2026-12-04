@@ -31,6 +31,7 @@ import {
   fetchTransporteConfig,
   getActorLabel,
 } from '../services/transporteFirestoreService';
+import { resolveAnoLetivoAtivo } from '../utils/viagensDefaults';
 import { TransporteDashboard, TransporteSubTab } from './TransporteDashboard';
 import { TransporteAlunosView } from './TransporteAlunosView';
 import { TransporteImportView } from './TransporteImportView';
@@ -133,6 +134,8 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
     );
   }
 
+  const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
+
   const pendentesCount = alunos.filter((a) => {
     if (!a.ativo || !a.usaTransporte) return false;
     const end = enderecos.find((e) => e.alunoId === a.id);
@@ -199,7 +202,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Cadastro isolado do Transporte Escolar • Geocodificação Google Maps / fallback Nominatim & Mapa Leaflet/OpenStreetMap • Sem vínculo com a lista do Integral
+              Ano Letivo Ativo: <strong className="font-mono text-slate-800">{anoLetivoAtivo}</strong> • Cadastro isolado do Transporte Escolar • Geocodificação Google Maps / fallback Nominatim & Mapa Leaflet/OpenStreetMap • Sem vínculo com a lista do Integral
             </p>
           </div>
         </div>
@@ -305,6 +308,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
             <TransporteImportView
               existingAlunos={alunos}
               existingEnderecos={enderecos}
+              config={config}
               currentUser={currentUser}
               runConfirmedAction={confirmedAction.execute}
               onDataUpdated={loadAllTransporteData}

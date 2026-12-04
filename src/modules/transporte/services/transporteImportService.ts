@@ -10,7 +10,11 @@ import {
 } from '../types';
 import {
   buildStudentDedupeKey,
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
   deriveDefaultViagensIds,
+  MAX_ANO_LETIVO_TRANSPORTE,
+  MIN_ANO_LETIVO_TRANSPORTE,
+  normalizeAnoLetivo,
   normalizeCep,
   normalizeTextKey,
   normalizeTransporteTurno,
@@ -89,6 +93,11 @@ export const IMPORT_FIELD_LABELS: Record<
     label: 'CEP',
     required: false,
     aliases: ['cep', 'codigo postal'],
+  },
+  anoLetivo: {
+    label: 'Ano Letivo (opcional — padrão: ano ativo)',
+    required: false,
+    aliases: ['ano letivo', 'anoletivo', 'ano escolar'],
   },
 };
 
@@ -216,15 +225,27 @@ export function analyzeImportRows(params: {
   rows: Record<string, string>[];
   mapping: ImportColumnMapping;
   existingAlunos: TransporteAluno[];
+  defaultAnoLetivo?: number;
 }): ImportAnalysisResult {
   const { rows, mapping, existingAlunos } = params;
+  const fallbackAnoLetivo = normalizeAnoLetivo(
+    params.defaultAnoLetivo,
+    DEFAULT_ANO_LETIVO_TRANSPORTE
+  );
   const errors: ImportRowError[] = [];
   const validRows: ImportParsedRow[] = [];
   const conflicts: ImportDuplicateConflict[] = [];
 
   const existingByKey = new Map<string, TransporteAluno>();
   existingAlunos.forEach((a) => {
-    existingByKey.set(buildStudentDedupeKey(a.nome, a.turma), a);
+    existingByKey.set(
+      buildStudentDedupeKey(
+        a.nome,
+        a.turma,
+        normalizeAnoLetivo(a.anoLetivo, fallbackAnoLetivo)
+      ),
+      a
+    );
   });
 
   const seenInSheet = new Map<string, number>();
@@ -249,6 +270,7 @@ export function analyzeImportRows(params: {
     const bairro = getVal('bairro');
     const cidade = getVal('cidade');
     const cepRaw = getVal('cep');
+    const anoLetivoRaw = getVal('anoLetivo');
 
     const rowErrors: string[] = [];
 
@@ -276,6 +298,22 @@ export function analyzeImportRows(params: {
     const cepDigits = cepRaw.replace(/\D/g, '');
     if (cepRaw && cepDigits.length !== 8) {
       rowErrors.push(`CEP inválido ("${cepRaw}"). Informe 8 dígitos ou deixe vazio.`);
+    }
+
+    let rowAnoLetivo = fallbackAnoLetivo;
+    if (anoLetivoRaw) {
+      const parsedAno = Number(anoLetivoRaw);
+      if (
+        !Number.isInteger(parsedAno) ||
+        parsedAno < MIN_ANO_LETIVO_TRANSPORTE ||
+        parsedAno > MAX_ANO_LETIVO_TRANSPORTE
+      ) {
+        rowErrors.push(
+          `Ano Letivo inválido ("${anoLetivoRaw}"). Use ano entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE} ou deixe vazio.`
+        );
+      } else {
+        rowAnoLetivo = parsedAno;
+      }
     }
 
     if (rowErrors.length > 0 || !turno) {
@@ -306,9 +344,10 @@ export function analyzeImportRows(params: {
       bairro: bairro || undefined,
       cidade,
       cep: normalizeCep(cepRaw) || undefined,
+      anoLetivo: rowAnoLetivo,
     };
 
-    const dedupeKey = buildStudentDedupeKey(nome, turma);
+    const dedupeKey = buildStudentDedupeKey(nome, turma, rowAnoLetivo);
     const existingMatch = existingByKey.get(dedupeKey);
     const firstSheetLine = seenInSheet.get(dedupeKey);
 

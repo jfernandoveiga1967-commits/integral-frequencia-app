@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -20,10 +20,15 @@ import {
   TransporteViagem,
 } from '../types';
 import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
   deriveDefaultViagensIds,
   hasMinimumAddressForGeocoding,
+  MAX_ANO_LETIVO_TRANSPORTE,
+  MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
+  normalizeAnoLetivo,
   normalizeCep,
+  resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 import {
   adjustTransporteEnderecoManual,
@@ -66,6 +71,7 @@ interface StudentFormState {
   responsavelNome: string;
   responsavelTelefone: string;
   ativo: boolean;
+  anoLetivo: string;
   criadoEm: string;
   logradouro: string;
   numero: string;
@@ -90,7 +96,12 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   runConfirmedAction,
   onDataUpdated,
 }) => {
+  const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
   const [search, setSearch] = useState('');
+  const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
+    String(anoLetivoAtivo)
+  );
+  const prevAnoAtivoRef = useRef<number>(anoLetivoAtivo);
   const [filterSegmento, setFilterSegmento] = useState('todos');
   const [filterTurma, setFilterTurma] = useState('todos');
   const [filterTurno, setFilterTurno] = useState('todos');
@@ -98,6 +109,15 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   const [filterViagem, setFilterViagem] = useState('todos');
   const [filterAtivo, setFilterAtivo] = useState<'ativos' | 'todos' | 'inativos'>('ativos');
   const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    if (prevAnoAtivoRef.current !== anoLetivoAtivo) {
+      if (filterAnoLetivo === String(prevAnoAtivoRef.current)) {
+        setFilterAnoLetivo(String(anoLetivoAtivo));
+      }
+      prevAnoAtivoRef.current = anoLetivoAtivo;
+    }
+  }, [anoLetivoAtivo, filterAnoLetivo]);
 
   const [formState, setFormState] = useState<StudentFormState | null>(null);
   const [isEditingExisting, setIsEditingExisting] = useState(false);
@@ -136,9 +156,21 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [alunos]);
 
+  const anosDisponiveis = useMemo(() => {
+    const set = new Set<number>([anoLetivoAtivo]);
+    alunos.forEach((a) => {
+      set.add(normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE));
+    });
+    return Array.from(set).sort((a, b) => b - a);
+  }, [alunos, anoLetivoAtivo]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return alunos.filter((a) => {
+      const alunoAno = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+      if (filterAnoLetivo !== 'todos' && String(alunoAno) !== filterAnoLetivo) {
+        return false;
+      }
       if (filterAtivo === 'ativos' && !a.ativo) return false;
       if (filterAtivo === 'inativos' && a.ativo) return false;
       if (filterSegmento !== 'todos' && a.segmento !== filterSegmento) return false;
@@ -153,7 +185,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       if (filterStatus !== 'todos' && status !== filterStatus) return false;
 
       if (q) {
-        const hay = `${a.nome} ${a.turma} ${a.segmento} ${a.responsavelNome || ''} ${end?.logradouro || ''} ${end?.bairro || ''} ${end?.cidade || ''}`.toLowerCase();
+        const hay = `${a.nome} ${a.turma} ${a.segmento} ${alunoAno} ${a.responsavelNome || ''} ${end?.logradouro || ''} ${end?.bairro || ''} ${end?.cidade || ''}`.toLowerCase();
         return hay.includes(q);
       }
       return true;
@@ -162,6 +194,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     alunos,
     enderecoByAlunoId,
     search,
+    filterAnoLetivo,
     filterAtivo,
     filterSegmento,
     filterTurma,
@@ -188,6 +221,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       responsavelNome: '',
       responsavelTelefone: '',
       ativo: true,
+      anoLetivo: String(anoLetivoAtivo),
       criadoEm: nowIso,
       logradouro: '',
       numero: '',
@@ -218,6 +252,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       responsavelNome: aluno.responsavelNome || '',
       responsavelTelefone: aluno.responsavelTelefone || '',
       ativo: aluno.ativo,
+      anoLetivo: String(normalizeAnoLetivo(aluno.anoLetivo, anoLetivoAtivo)),
       criadoEm: aluno.criadoEm,
       logradouro: end?.logradouro || '',
       numero: end?.numero || '',
@@ -256,6 +291,25 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
         ? enderecoByAlunoId.get(formState.id) || null
         : null;
 
+      const parsedAnoLetivo = Number(formState.anoLetivo.trim());
+      if (
+        !Number.isInteger(parsedAnoLetivo) ||
+        parsedAnoLetivo < MIN_ANO_LETIVO_TRANSPORTE ||
+        parsedAnoLetivo > MAX_ANO_LETIVO_TRANSPORTE
+      ) {
+        await runConfirmedAction(
+          async () => {
+            throw new Error(
+              `Informe um Ano Letivo válido entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE} (ex.: ${anoLetivoAtivo}).`
+            );
+          },
+          {
+            errorMessage: `Informe um Ano Letivo válido entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE}.`,
+          }
+        );
+        return;
+      }
+
       const nowIso = new Date().toISOString();
       const alunoPayload: TransporteAluno = {
         id: formState.id,
@@ -272,6 +326,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
           ? { responsavelTelefone: formState.responsavelTelefone.trim() }
           : {}),
         ativo: formState.ativo,
+        anoLetivo: parsedAnoLetivo,
         criadoEm: formState.criadoEm || nowIso,
         atualizadoEm: nowIso,
       };
@@ -494,7 +549,25 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
+          <select
+            aria-label="Filtrar por Ano Letivo"
+            value={filterAnoLetivo}
+            onChange={(e) => {
+              setFilterAnoLetivo(e.target.value);
+              setPage(1);
+            }}
+            className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-semibold font-mono"
+          >
+            {anosDisponiveis.map((ano) => (
+              <option key={ano} value={String(ano)}>
+                Ano: {ano}
+                {ano === anoLetivoAtivo ? ' (Ativo)' : ''}
+              </option>
+            ))}
+            <option value="todos">Ano: Todos</option>
+          </select>
+
           <select
             value={filterSegmento}
             onChange={(e) => {
@@ -663,7 +736,10 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                           )}
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          {aluno.segmento} • {aluno.turma}
+                          <span className="font-mono font-semibold text-slate-700">
+                            {normalizeAnoLetivo(aluno.anoLetivo, anoLetivoAtivo)}
+                          </span>{' '}
+                          • {aluno.segmento} • {aluno.turma}
                           {aluno.responsavelNome
                             ? ` • Resp.: ${aluno.responsavelNome}`
                             : ''}
@@ -804,7 +880,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
             </div>
 
             <div className="p-5 overflow-y-auto space-y-5 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block font-semibold text-slate-700 mb-1">
                     Nome do Aluno *
@@ -818,6 +894,26 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                     }
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg"
                   />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Ano Letivo *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min={MIN_ANO_LETIVO_TRANSPORTE}
+                    max={MAX_ANO_LETIVO_TRANSPORTE}
+                    value={formState.anoLetivo}
+                    onChange={(e) =>
+                      setFormState({ ...formState, anoLetivo: e.target.value })
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-0.5">
+                    Padrão ativo: {anoLetivoAtivo}
+                  </p>
                 </div>
 
                 <div>

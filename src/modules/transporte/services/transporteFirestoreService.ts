@@ -33,8 +33,12 @@ import {
   TransporteViagem,
 } from '../types';
 import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
   DEFAULT_TRANSPORTE_VIAGENS,
+  MAX_ANO_LETIVO_TRANSPORTE,
+  MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
+  normalizeAnoLetivo,
   normalizeCep,
 } from '../utils/viagensDefaults';
 
@@ -180,6 +184,22 @@ function sanitizeAlunoPayload(
       ? aluno.turno
       : 'manhã';
 
+  const rawAno = (aluno as unknown as Record<string, unknown>).anoLetivo;
+  let anoLetivo = DEFAULT_ANO_LETIVO_TRANSPORTE;
+  if (rawAno !== undefined && rawAno !== null && rawAno !== '') {
+    const parsedAno = Number(rawAno);
+    if (
+      !Number.isInteger(parsedAno) ||
+      parsedAno < MIN_ANO_LETIVO_TRANSPORTE ||
+      parsedAno > MAX_ANO_LETIVO_TRANSPORTE
+    ) {
+      throw new Error(
+        `Ano Letivo inválido ("${String(rawAno)}"). Informe um ano inteiro entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE}.`
+      );
+    }
+    anoLetivo = parsedAno;
+  }
+
   const base: TransporteAluno = {
     id: clampOptStr(aluno.id, 160) || generateTransporteId('taluno'),
     nome,
@@ -194,6 +214,7 @@ function sanitizeAlunoPayload(
           .slice(0, 20)
       : [],
     ativo: aluno.ativo !== false,
+    anoLetivo,
     criadoEm: clampOptStr(aluno.criadoEm, 64) || nowIso,
     atualizadoEm: nowIso,
   };
@@ -354,7 +375,12 @@ export async function fetchAllTransporteAlunos(
   db: Firestore = defaultDb
 ): Promise<TransporteAluno[]> {
   const list = await fetchCollectionPaginated<TransporteAluno>('transporte_alunos', db);
-  return list.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  return list
+    .map((a) => ({
+      ...a,
+      anoLetivo: normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
+    }))
+    .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
 }
 
 export async function fetchAllTransporteEnderecos(
@@ -397,7 +423,20 @@ export async function fetchTransporteConfig(
       'ler configurações do transporte'
     );
     if (!snap.exists()) return null;
-    return snap.data() as TransporteConfig;
+    const raw = snap.data() as Partial<TransporteConfig>;
+    return {
+      anoLetivoAtivo: normalizeAnoLetivo(
+        raw.anoLetivoAtivo,
+        DEFAULT_ANO_LETIVO_TRANSPORTE
+      ),
+      enderecoEscola: raw.enderecoEscola || '',
+      lat: raw.lat ?? null,
+      lng: raw.lng ?? null,
+      tempoParadaPorAlunoMin: raw.tempoParadaPorAlunoMin ?? null,
+      folgaMinimaEntreViagensMin: raw.folgaMinimaEntreViagensMin ?? null,
+      tempoMaximoAlunoNoVeiculoMin: raw.tempoMaximoAlunoNoVeiculoMin ?? null,
+      atualizadoEm: raw.atualizadoEm || '',
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'transporte_config/principal');
     throw error;
@@ -927,8 +966,26 @@ export async function saveTransporteConfig(
     throw new Error('Os tempos operacionais em minutos não podem ser negativos.');
   }
 
+  const rawAnoAtivo = (params.config as unknown as Record<string, unknown>)
+    .anoLetivoAtivo;
+  let anoLetivoAtivo = DEFAULT_ANO_LETIVO_TRANSPORTE;
+  if (rawAnoAtivo !== undefined && rawAnoAtivo !== null && rawAnoAtivo !== '') {
+    const parsedAno = Number(rawAnoAtivo);
+    if (
+      !Number.isInteger(parsedAno) ||
+      parsedAno < MIN_ANO_LETIVO_TRANSPORTE ||
+      parsedAno > MAX_ANO_LETIVO_TRANSPORTE
+    ) {
+      throw new Error(
+        `Ano Letivo Ativo inválido ("${String(rawAnoAtivo)}"). Informe um ano inteiro entre ${MIN_ANO_LETIVO_TRANSPORTE} e ${MAX_ANO_LETIVO_TRANSPORTE}.`
+      );
+    }
+    anoLetivoAtivo = parsedAno;
+  }
+
   const nowIso = new Date().toISOString();
   const payload: TransporteConfig = sanitizeForFirestore({
+    anoLetivoAtivo,
     enderecoEscola: clampOptStr(params.config.enderecoEscola, 500),
     lat: lat !== null ? Number(lat.toFixed(6)) : null,
     lng: lng !== null ? Number(lng.toFixed(6)) : null,

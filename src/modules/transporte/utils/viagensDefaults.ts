@@ -1,4 +1,28 @@
-import { TransporteTurno, TransporteViagem } from '../types';
+import { TransporteConfig, TransporteTurno, TransporteViagem } from '../types';
+
+export const DEFAULT_ANO_LETIVO_TRANSPORTE = 2027;
+export const MIN_ANO_LETIVO_TRANSPORTE = 2020;
+export const MAX_ANO_LETIVO_TRANSPORTE = 2100;
+
+export function normalizeAnoLetivo(
+  raw: unknown,
+  fallback: number = DEFAULT_ANO_LETIVO_TRANSPORTE
+): number {
+  if (raw === null || raw === undefined || raw === '') {
+    return fallback;
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num)) return fallback;
+  const intVal = Math.trunc(num);
+  if (intVal < MIN_ANO_LETIVO_TRANSPORTE || intVal > MAX_ANO_LETIVO_TRANSPORTE) {
+    return fallback;
+  }
+  return intVal;
+}
+
+export function resolveAnoLetivoAtivo(config?: Partial<TransporteConfig> | null): number {
+  return normalizeAnoLetivo(config?.anoLetivoAtivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+}
 
 export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
   {
@@ -177,6 +201,11 @@ export function hasMinimumAddressForGeocoding(addr: {
   return { ok: true };
 }
 
-export function buildStudentDedupeKey(nome: string, turma: string): string {
-  return `${normalizeTextKey(nome)}__${normalizeTextKey(turma)}`;
+export function buildStudentDedupeKey(
+  nome: string,
+  turma: string,
+  anoLetivo?: number | null
+): string {
+  const year = normalizeAnoLetivo(anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+  return `${normalizeTextKey(nome)}__${normalizeTextKey(turma)}__${year}`;
 }

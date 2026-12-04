@@ -19,7 +19,12 @@ import {
   getActorLabel,
   saveTransporteAlunoComEndereco,
 } from '../services/transporteFirestoreService';
-import { hasMinimumAddressForGeocoding } from '../utils/viagensDefaults';
+import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
+  hasMinimumAddressForGeocoding,
+  normalizeAnoLetivo,
+  resolveAnoLetivoAtivo,
+} from '../utils/viagensDefaults';
 import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
 
 interface TransportePendenciasViewProps {
@@ -46,7 +51,9 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   runConfirmedAction,
   onDataUpdated,
 }) => {
+  const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
   const [statusFilter, setStatusFilter] = useState<'pendente' | 'todos'>('pendente');
+  const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>('todos');
   const [search, setSearch] = useState('');
   const [editingEndereco, setEditingEndereco] = useState<{
     aluno: TransporteAluno;
@@ -65,10 +72,25 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
     return map;
   }, [enderecos]);
 
+  const anosDisponiveis = useMemo(() => {
+    const set = new Set<number>([anoLetivoAtivo]);
+    alunos.forEach((a) => {
+      set.add(normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE));
+    });
+    return Array.from(set).sort((a, b) => b - a);
+  }, [alunos, anoLetivoAtivo]);
+
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return alunos
-      .filter((a) => a.ativo && a.usaTransporte)
+      .filter((a) => {
+        if (!a.ativo || !a.usaTransporte) return false;
+        if (filterAnoLetivo !== 'todos') {
+          const ano = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+          if (String(ano) !== filterAnoLetivo) return false;
+        }
+        return true;
+      })
       .map((aluno) => {
         const endereco: TransporteEndereco = enderecoByAlunoId.get(aluno.id) || {
           alunoId: aluno.id,
@@ -93,7 +115,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         }
         return true;
       });
-  }, [alunos, enderecoByAlunoId, statusFilter, search]);
+  }, [alunos, enderecoByAlunoId, statusFilter, filterAnoLetivo, search]);
 
   const handleConfirmManualPin = async (lat: number, lng: number) => {
     if (!mapTarget) return;
@@ -241,7 +263,20 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           />
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Filtrar pendências por Ano Letivo"
+            value={filterAnoLetivo}
+            onChange={(e) => setFilterAnoLetivo(e.target.value)}
+            className="px-2.5 py-2 rounded-lg text-xs font-semibold font-mono border border-slate-300 bg-white text-slate-700"
+          >
+            <option value="todos">Ano: Todos</option>
+            {anosDisponiveis.map((ano) => (
+              <option key={ano} value={String(ano)}>
+                Ano: {ano}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             onClick={() => setStatusFilter('pendente')}
@@ -290,7 +325,10 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-bold text-slate-900">{aluno.nome}</span>
                   <span className="text-xs text-slate-500">
-                    {aluno.turma} • {aluno.turno}
+                    <strong className="font-mono text-slate-700">
+                      {normalizeAnoLetivo(aluno.anoLetivo, anoLetivoAtivo)}
+                    </strong>{' '}
+                    • {aluno.turma} • {aluno.turno}
                   </span>
                   {statusBadge(endereco.status)}
                 </div>

@@ -180,8 +180,12 @@ service cloud.firestore {
       return val == null || (val is number);
     }
 
+    function isValidAnoLetivo(val) {
+      return val is int && val >= 2020 && val <= 2100;
+    }
+
     function isValidTransporteAluno(data) {
-      return data.keys().hasAll(['id', 'nome', 'turma', 'turno', 'usaTransporte', 'viagensIds', 'ativo', 'criadoEm', 'atualizadoEm'])
+      return data.keys().hasAll(['id', 'nome', 'turma', 'turno', 'usaTransporte', 'viagensIds', 'ativo', 'anoLetivo', 'criadoEm', 'atualizadoEm'])
         && isNonEmptyString(data.id, 160)
         && isNonEmptyString(data.nome, 160)
         && isOptString(data.get('segmento', null), 80)
@@ -191,6 +195,7 @@ service cloud.firestore {
         && data.viagensIds is list
         && data.viagensIds.size() <= 20
         && data.ativo is bool
+        && isValidAnoLetivo(data.anoLetivo)
         && isOptString(data.get('responsavelNome', null), 160)
         && isOptString(data.get('responsavelTelefone', null), 40)
         && isNonEmptyString(data.criadoEm, 64)
@@ -234,7 +239,8 @@ service cloud.firestore {
     }
 
     function isValidTransporteConfig(data) {
-      return data.keys().hasAll(['atualizadoEm'])
+      return data.keys().hasAll(['anoLetivoAtivo', 'atualizadoEm'])
+        && isValidAnoLetivo(data.anoLetivoAtivo)
         && isOptString(data.get('enderecoEscola', null), 500)
         && isOptNumber(data.get('lat', null))
         && isOptNumber(data.get('lng', null))

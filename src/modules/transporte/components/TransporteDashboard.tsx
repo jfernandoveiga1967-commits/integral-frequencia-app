@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   MapPin,
@@ -8,6 +8,7 @@ import {
   Upload,
   CheckCircle2,
   History,
+  Calendar,
 } from 'lucide-react';
 import {
   TransporteAluno,
@@ -17,6 +18,11 @@ import {
   TransporteVeiculo,
   TransporteViagem,
 } from '../types';
+import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
+  normalizeAnoLetivo,
+  resolveAnoLetivoAtivo,
+} from '../utils/viagensDefaults';
 
 export type TransporteSubTab =
   | 'painel'
@@ -46,7 +52,39 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
   auditoria,
   onNavigate,
 }) => {
-  const activeAlunos = alunos.filter((a) => a.ativo && a.usaTransporte);
+  const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
+  const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
+    String(anoLetivoAtivo)
+  );
+  const prevAnoAtivoRef = useRef<number>(anoLetivoAtivo);
+
+  useEffect(() => {
+    if (prevAnoAtivoRef.current !== anoLetivoAtivo) {
+      if (filterAnoLetivo === String(prevAnoAtivoRef.current)) {
+        setFilterAnoLetivo(String(anoLetivoAtivo));
+      }
+      prevAnoAtivoRef.current = anoLetivoAtivo;
+    }
+  }, [anoLetivoAtivo, filterAnoLetivo]);
+
+  const anosDisponiveis = useMemo(() => {
+    const set = new Set<number>([anoLetivoAtivo]);
+    alunos.forEach((a) => {
+      set.add(normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE));
+    });
+    return Array.from(set).sort((a, b) => b - a);
+  }, [alunos, anoLetivoAtivo]);
+
+  const alunosDoAno = useMemo(() => {
+    if (filterAnoLetivo === 'todos') return alunos;
+    return alunos.filter(
+      (a) =>
+        String(normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE)) ===
+        filterAnoLetivo
+    );
+  }, [alunos, filterAnoLetivo]);
+
+  const activeAlunos = alunosDoAno.filter((a) => a.ativo && a.usaTransporte);
   const activeAlunoIds = new Set(activeAlunos.map((a) => a.id));
 
   const enderecosAtivos = enderecos.filter((e) => activeAlunoIds.has(e.alunoId));
@@ -88,6 +126,39 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Filtro de Ano Letivo do Painel */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs text-slate-600">
+          <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
+          <span>
+            Indicadores filtrados por Ano Letivo (ativo nas configurações:{' '}
+            <strong className="font-mono text-slate-900">{anoLetivoAtivo}</strong>)
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          <label
+            htmlFor="painel-ano-letivo-filter"
+            className="font-semibold text-slate-700 whitespace-nowrap"
+          >
+            Ano Letivo:
+          </label>
+          <select
+            id="painel-ano-letivo-filter"
+            value={filterAnoLetivo}
+            onChange={(e) => setFilterAnoLetivo(e.target.value)}
+            className="px-3 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-semibold font-mono"
+          >
+            {anosDisponiveis.map((ano) => (
+              <option key={ano} value={String(ano)}>
+                {ano}
+                {ano === anoLetivoAtivo ? ' (Ativo)' : ''}
+              </option>
+            ))}
+            <option value="todos">Todos os anos</option>
+          </select>
+        </div>
+      </div>
+
       {/* KPI Grid — Superfície plana de elevação única com números tabulares */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -100,7 +171,7 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
               {activeAlunos.length}
             </span>
             <span className="text-xs text-slate-500 tabular-nums">
-              de {alunos.length} cadastrados
+              de {alunosDoAno.length} cadastrados
             </span>
           </div>
           <button
