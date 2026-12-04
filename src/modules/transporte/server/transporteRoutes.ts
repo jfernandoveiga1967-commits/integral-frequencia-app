@@ -20,7 +20,17 @@ export function createFirestoreGeocacheAdapter(
     },
     async set(cacheId: string, entry: GeocacheEntry): Promise<void> {
       const db = getDb();
-      await setDoc(doc(db, 'transporte_geocache', cacheId), entry);
+      const payload: Record<string, unknown> = {
+        chaveEndereco: String(entry.chaveEndereco || '').slice(0, 300),
+        lat: typeof entry.lat === 'number' && Number.isFinite(entry.lat) ? entry.lat : null,
+        lng: typeof entry.lng === 'number' && Number.isFinite(entry.lng) ? entry.lng : null,
+        status: entry.status === 'localizado' ? 'localizado' : 'pendente',
+        atualizadoEm: String(entry.atualizadoEm || new Date().toISOString()).slice(0, 64),
+      };
+      if (entry.provedor) payload.provedor = entry.provedor;
+      if (entry.precisao) payload.precisao = entry.precisao;
+      if (entry.cidadeCorrigida) payload.cidadeCorrigida = String(entry.cidadeCorrigida).slice(0, 120);
+      await setDoc(doc(db, 'transporte_geocache', cacheId), payload);
     },
   };
 }
@@ -51,6 +61,42 @@ export function createTransporteRouter(
         ? 'Google Maps Geocoding API (fallback gratuito OpenStreetMap Nominatim)'
         : 'OpenStreetMap Nominatim (fallback gratuito ativo — GOOGLE_MAPS_API_KEY não configurada)',
     });
+  });
+
+  router.post('/buscar-mapa', async (req, res) => {
+    try {
+      const queryText = String(req.body?.query || '').trim();
+      if (queryText.length < 3) {
+        return res.status(400).json({
+          success: false,
+          error: 'Informe um endereço ou CEP com pelo menos 3 caracteres para buscar no mapa.',
+        });
+      }
+
+      const found =
+        geocoder instanceof HybridTransporteGeocoder
+          ? await geocoder.searchFreeformCenter(queryText)
+          : await geocoder.searchFreeform(queryText);
+
+      if (!found) {
+        return res.status(404).json({
+          success: false,
+          error: 'Endereço ou CEP não encontrado. Tente incluir cidade/CEP ou posicione manualmente no mapa.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        lat: found.lat,
+        lng: found.lng,
+        label: found.label,
+      });
+    } catch {
+      return res.status(500).json({
+        success: false,
+        error: 'Falha ao buscar localização no mapa.',
+      });
+    }
   });
 
   router.post('/geocodificar', async (req, res) => {

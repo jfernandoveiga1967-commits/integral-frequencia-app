@@ -15,6 +15,7 @@ import {
   TransporteAluno,
   TransporteConfig,
   TransporteEndereco,
+  TransporteEnderecoPrecisao,
   TransporteEnderecoStatus,
   TransporteTurno,
   TransporteViagem,
@@ -22,12 +23,15 @@ import {
 import {
   DEFAULT_ANO_LETIVO_TRANSPORTE,
   deriveDefaultViagensIds,
+  formatMainAddressText,
   hasMinimumAddressForGeocoding,
   MAX_ANO_LETIVO_TRANSPORTE,
   MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
   normalizeAnoLetivo,
   normalizeCep,
+  parseFreeformAddressForGeocode,
+  resolveAlternativeAddressField,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 import {
@@ -82,8 +86,15 @@ interface StudentFormState {
   lat: number | null;
   lng: number | null;
   status: TransporteEnderecoStatus;
+  precisao: TransporteEnderecoPrecisao | null;
   chaveCache: string | null;
   motivoPendencia: string | null;
+  enderecoIda: string;
+  latIda: number | null;
+  lngIda: number | null;
+  enderecoVolta: string;
+  latVolta: number | null;
+  lngVolta: number | null;
   geocodeOnSave: boolean;
 }
 
@@ -125,6 +136,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     aluno: TransporteAluno;
     endereco: TransporteEndereco;
   } | null>(null);
+  const [altMapPicker, setAltMapPicker] = useState<'ida' | 'volta' | null>(null);
   const [isSavingPin, setIsSavingPin] = useState(false);
   const [isSubmittingModal, setIsSubmittingModal] = useState(false);
 
@@ -232,8 +244,15 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       lat: null,
       lng: null,
       status: 'pendente',
+      precisao: null,
       chaveCache: null,
       motivoPendencia: null,
+      enderecoIda: '',
+      latIda: null,
+      lngIda: null,
+      enderecoVolta: '',
+      latVolta: null,
+      lngVolta: null,
       geocodeOnSave: true,
     });
   };
@@ -263,8 +282,15 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       lat: end?.lat ?? null,
       lng: end?.lng ?? null,
       status: end?.status || 'pendente',
+      precisao: end?.precisao ?? null,
       chaveCache: end?.chaveCache ?? null,
       motivoPendencia: end?.motivoPendencia ?? null,
+      enderecoIda: aluno.enderecoIda || '',
+      latIda: aluno.latIda ?? null,
+      lngIda: aluno.lngIda ?? null,
+      enderecoVolta: aluno.enderecoVolta || '',
+      latVolta: aluno.latVolta ?? null,
+      lngVolta: aluno.lngVolta ?? null,
       geocodeOnSave: false,
     });
   };
@@ -311,33 +337,33 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       }
 
       const nowIso = new Date().toISOString();
-      const alunoPayload: TransporteAluno = {
-        id: formState.id,
-        nome: formState.nome.trim(),
-        segmento: formState.segmento.trim(),
-        turma: formState.turma.trim(),
-        turno: formState.turno,
-        usaTransporte: formState.usaTransporte,
-        viagensIds: formState.viagensIds,
-        ...(formState.responsavelNome.trim()
-          ? { responsavelNome: formState.responsavelNome.trim() }
-          : {}),
-        ...(formState.responsavelTelefone.trim()
-          ? { responsavelTelefone: formState.responsavelTelefone.trim() }
-          : {}),
-        ativo: formState.ativo,
-        anoLetivo: parsedAnoLetivo,
-        criadoEm: formState.criadoEm || nowIso,
-        atualizadoEm: nowIso,
+      const baseAddrObj = {
+        logradouro: formState.logradouro.trim(),
+        numero: formState.numero.trim(),
+        complemento: formState.complemento.trim(),
+        bairro: formState.bairro.trim(),
+        cidade: formState.cidade.trim(),
+        cep: normalizeCep(formState.cep),
       };
 
-      const newCacheKey = normalizeAddressCacheKey({
-        logradouro: formState.logradouro,
-        numero: formState.numero,
-        bairro: formState.bairro,
-        cidade: formState.cidade,
-        cep: formState.cep,
-      });
+      const resolvedEnderecoIda = resolveAlternativeAddressField(
+        formState.enderecoIda,
+        baseAddrObj
+      );
+      const resolvedEnderecoVolta = resolveAlternativeAddressField(
+        formState.enderecoVolta,
+        baseAddrObj
+      );
+
+      let finalLatIda = resolvedEnderecoIda ? formState.latIda : null;
+      let finalLngIda = resolvedEnderecoIda ? formState.lngIda : null;
+      let finalLatVolta = resolvedEnderecoVolta ? formState.latVolta : null;
+      let finalLngVolta = resolvedEnderecoVolta ? formState.lngVolta : null;
+
+      let finalCidade = baseAddrObj.cidade;
+      let finalPrecisao: TransporteEnderecoPrecisao | null = formState.precisao;
+
+      const newCacheKey = normalizeAddressCacheKey(baseAddrObj);
 
       const addressTextChanged =
         !anteriorEndereco || anteriorEndereco.chaveCache !== newCacheKey;
@@ -347,27 +373,37 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       let finalStatus: TransporteEnderecoStatus = addressTextChanged
         ? 'pendente'
         : formState.status;
+      if (addressTextChanged) {
+        finalPrecisao = null;
+      }
       let finalMotivo: string | null = addressTextChanged
         ? 'Aguardando geocodificação ou posicionamento manual'
         : formState.motivoPendencia;
 
-      const shouldTryGeocode =
+      const shouldTryGeocodeMain =
         formState.geocodeOnSave &&
         (addressTextChanged || finalStatus === 'pendente');
+
+      const shouldGeocodeIda =
+        formState.geocodeOnSave &&
+        Boolean(resolvedEnderecoIda) &&
+        (finalLatIda === null || finalLngIda === null);
+      const shouldGeocodeVolta =
+        formState.geocodeOnSave &&
+        Boolean(resolvedEnderecoVolta) &&
+        (finalLatVolta === null || finalLngVolta === null);
 
       const ok = await runConfirmedAction(
         async () => {
           let geocodeNotice: string | null = null;
-          if (shouldTryGeocode) {
-            const minCheck = hasMinimumAddressForGeocoding({
-              logradouro: formState.logradouro,
-              numero: formState.numero,
-              cidade: formState.cidade,
-            });
-            if (!minCheck.ok) {
+          if (shouldTryGeocodeMain) {
+            const minCheck = hasMinimumAddressForGeocoding(baseAddrObj);
+            const hasCep8 = baseAddrObj.cep.replace(/\D/g, '').length === 8;
+            if (!minCheck.ok && !hasCep8) {
               finalLat = null;
               finalLng = null;
               finalStatus = 'pendente';
+              finalPrecisao = null;
               finalMotivo = minCheck.reason || 'Endereço incompleto';
               geocodeNotice = `Salvo como pendente (${finalMotivo}).`;
             } else {
@@ -375,13 +411,13 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                 currentUser,
                 enderecos: [
                   {
-                    alunoId: alunoPayload.id,
-                    logradouro: formState.logradouro,
-                    numero: formState.numero,
-                    complemento: formState.complemento,
-                    bairro: formState.bairro,
-                    cidade: formState.cidade,
-                    cep: formState.cep,
+                    alunoId: formState.id,
+                    logradouro: baseAddrObj.logradouro,
+                    numero: baseAddrObj.numero,
+                    complemento: baseAddrObj.complemento,
+                    bairro: baseAddrObj.bairro,
+                    cidade: baseAddrObj.cidade,
+                    cep: baseAddrObj.cep,
                     statusAtual: anteriorEndereco?.status,
                     latAtual: anteriorEndereco?.lat ?? null,
                     lngAtual: anteriorEndereco?.lng ?? null,
@@ -394,6 +430,11 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                 finalLat = item.lat;
                 finalLng = item.lng;
                 finalStatus = item.status;
+                finalPrecisao =
+                  item.precisao || (item.status === 'localizado' ? 'exata' : null);
+                if (item.status === 'localizado' && item.cidadeCorrigida) {
+                  finalCidade = item.cidadeCorrigida;
+                }
                 finalMotivo = item.status === 'localizado' ? null : item.motivo || null;
                 if (item.serviceUnavailable || item.status === 'pendente') {
                   geocodeNotice = item.motivo || 'Mantido como pendente.';
@@ -402,18 +443,102 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
             }
           }
 
+          if (shouldGeocodeIda || shouldGeocodeVolta) {
+            const altPayloads = [];
+            if (shouldGeocodeIda && resolvedEnderecoIda) {
+              const parsedIda = parseFreeformAddressForGeocode(
+                resolvedEnderecoIda,
+                finalCidade || 'Campinas'
+              );
+              altPayloads.push({
+                alunoId: `${formState.id}::ida`,
+                logradouro: parsedIda.logradouro,
+                numero: parsedIda.numero,
+                bairro: parsedIda.bairro,
+                cidade: parsedIda.cidade,
+                cep: parsedIda.cep,
+              });
+            }
+            if (shouldGeocodeVolta && resolvedEnderecoVolta) {
+              const parsedVolta = parseFreeformAddressForGeocode(
+                resolvedEnderecoVolta,
+                finalCidade || 'Campinas'
+              );
+              altPayloads.push({
+                alunoId: `${formState.id}::volta`,
+                logradouro: parsedVolta.logradouro,
+                numero: parsedVolta.numero,
+                bairro: parsedVolta.bairro,
+                cidade: parsedVolta.cidade,
+                cep: parsedVolta.cep,
+              });
+            }
+            if (altPayloads.length > 0) {
+              const altRes = await geocodeAddressBatchViaServer({
+                currentUser,
+                enderecos: altPayloads,
+              });
+              const idaRes = altRes.results.find(
+                (r) => r.alunoId === `${formState.id}::ida`
+              );
+              if (idaRes && idaRes.status === 'localizado' && idaRes.lat !== null && idaRes.lng !== null) {
+                finalLatIda = idaRes.lat;
+                finalLngIda = idaRes.lng;
+              }
+              const voltaRes = altRes.results.find(
+                (r) => r.alunoId === `${formState.id}::volta`
+              );
+              if (voltaRes && voltaRes.status === 'localizado' && voltaRes.lat !== null && voltaRes.lng !== null) {
+                finalLatVolta = voltaRes.lat;
+                finalLngVolta = voltaRes.lng;
+              }
+            }
+          }
+
+          const alunoPayload: TransporteAluno = {
+            id: formState.id,
+            nome: formState.nome.trim(),
+            segmento: formState.segmento.trim(),
+            turma: formState.turma.trim(),
+            turno: formState.turno,
+            usaTransporte: formState.usaTransporte,
+            viagensIds: formState.viagensIds,
+            ...(formState.responsavelNome.trim()
+              ? { responsavelNome: formState.responsavelNome.trim() }
+              : {}),
+            ...(formState.responsavelTelefone.trim()
+              ? { responsavelTelefone: formState.responsavelTelefone.trim() }
+              : {}),
+            enderecoIda: resolvedEnderecoIda,
+            latIda: finalLatIda,
+            lngIda: finalLngIda,
+            enderecoVolta: resolvedEnderecoVolta,
+            latVolta: finalLatVolta,
+            lngVolta: finalLngVolta,
+            ativo: formState.ativo,
+            anoLetivo: parsedAnoLetivo,
+            criadoEm: formState.criadoEm || nowIso,
+            atualizadoEm: nowIso,
+          };
+
+          const finalCacheKey = normalizeAddressCacheKey({
+            ...baseAddrObj,
+            cidade: finalCidade,
+          });
+
           const enderecoPayload: TransporteEndereco = {
             alunoId: alunoPayload.id,
-            logradouro: formState.logradouro.trim(),
-            numero: formState.numero.trim(),
-            complemento: formState.complemento.trim(),
-            bairro: formState.bairro.trim(),
-            cidade: formState.cidade.trim(),
-            cep: normalizeCep(formState.cep),
+            logradouro: baseAddrObj.logradouro,
+            numero: baseAddrObj.numero,
+            complemento: baseAddrObj.complemento,
+            bairro: baseAddrObj.bairro,
+            cidade: finalCidade,
+            cep: baseAddrObj.cep,
             lat: finalLat,
             lng: finalLng,
             status: finalStatus,
-            chaveCache: newCacheKey,
+            precisao: finalPrecisao,
+            chaveCache: finalCacheKey,
             motivoPendencia: finalMotivo,
             atualizadoEm: nowIso,
           };
@@ -434,10 +559,11 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
           }
         },
         {
-          pendingMessage: shouldTryGeocode
-            ? 'Geocodificando endereço (Google Maps / fallback Nominatim) e gravando no Firestore...'
-            : 'Gravando aluno do transporte no Firestore...',
-          successMessage: `Aluno ${alunoPayload.nome} salvo com confirmação no Firestore.`,
+          pendingMessage:
+            shouldTryGeocodeMain || shouldGeocodeIda || shouldGeocodeVolta
+              ? 'Geocodificando endereço (Google Maps / fallback Nominatim) e gravando no Firestore...'
+              : 'Gravando aluno do transporte no Firestore...',
+          successMessage: `Aluno ${formState.nome.trim()} salvo com confirmação no Firestore.`,
         }
       );
 
@@ -493,13 +619,14 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     );
   };
 
-  const handleConfirmManualPin = async (lat: number, lng: number) => {
-    if (!mapTarget) return;
+  const handleConfirmManualPin = async (lat: number, lng: number): Promise<boolean> => {
+    if (!mapTarget) return false;
     setIsSavingPin(true);
     try {
       const ok = await runConfirmedAction(
         async () => {
           await adjustTransporteEnderecoManual({
+            alunoId: mapTarget.aluno.id,
             enderecoAnterior: mapTarget.endereco,
             lat,
             lng,
@@ -515,6 +642,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       if (ok) {
         setMapTarget(null);
       }
+      return ok;
     } finally {
       setIsSavingPin(false);
     }
@@ -778,6 +906,13 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                         ) : (
                           <span className="text-slate-400">Sem endereço</span>
                         )}
+                        {(aluno.enderecoIda || aluno.enderecoVolta) && (
+                          <div className="text-[10px] text-indigo-700 truncate mt-0.5 font-medium">
+                            {aluno.enderecoIda ? `Ida: ${aluno.enderecoIda}` : ''}
+                            {aluno.enderecoIda && aluno.enderecoVolta ? ' | ' : ''}
+                            {aluno.enderecoVolta ? `Volta: ${aluno.enderecoVolta}` : ''}
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-4">
@@ -791,7 +926,11 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                           }`}
                         >
                           {status === 'localizado'
-                            ? 'Localizado'
+                            ? end?.precisao === 'condominio'
+                              ? 'Localizado (Condomínio)'
+                              : end?.precisao === 'aproximada_cep'
+                              ? 'Localizado (Aprox. CEP)'
+                              : 'Localizado'
                             : status === 'ajustado_manual'
                             ? 'Ajustado manual'
                             : 'Pendente'}
@@ -1209,6 +1348,98 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                     />
                   </div>
                 </div>
+
+                {/* Endereços Alternativos de Ida e Volta (Opcional) */}
+                <div className="border-t border-slate-200 pt-4 space-y-3">
+                  <div>
+                    <span className="font-bold text-slate-800 block">
+                      Endereços Alternativos de Ida e Volta (Opcional)
+                    </span>
+                    <p className="text-[11px] text-slate-500">
+                      Deixe em branco para usar o endereço residencial principal acima. Útil quando o aluno embarca ou desembarca na casa de avós, trabalho dos pais ou outro ponto.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-slate-700">
+                        Endereço de Ida (Embarque específico)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Opcional — ex.: Rua Conceição, 220, Campinas"
+                        value={formState.enderecoIda}
+                        onChange={(e) =>
+                          setFormState({
+                            ...formState,
+                            enderecoIda: e.target.value,
+                            latIda: null,
+                            lngIda: null,
+                          })
+                        }
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      />
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-mono text-slate-500">
+                          {formState.latIda !== null && formState.lngIda !== null
+                            ? `${formState.latIda.toFixed(5)}, ${formState.lngIda.toFixed(5)}`
+                            : formState.enderecoIda.trim()
+                            ? 'Sem pino (será geocodificado ou marque no mapa)'
+                            : 'Usa endereço principal'}
+                        </span>
+                        {formState.enderecoIda.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => setAltMapPicker('ida')}
+                            className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-semibold cursor-pointer shrink-0"
+                          >
+                            <MapPin className="w-3 h-3" />
+                            <span>Mapa Ida</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block font-semibold text-slate-700">
+                        Endereço de Volta (Desembarque específico)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Opcional — ex.: Av. Francisco Glicério, 900, Campinas"
+                        value={formState.enderecoVolta}
+                        onChange={(e) =>
+                          setFormState({
+                            ...formState,
+                            enderecoVolta: e.target.value,
+                            latVolta: null,
+                            lngVolta: null,
+                          })
+                        }
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                      />
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-mono text-slate-500">
+                          {formState.latVolta !== null && formState.lngVolta !== null
+                            ? `${formState.latVolta.toFixed(5)}, ${formState.lngVolta.toFixed(5)}`
+                            : formState.enderecoVolta.trim()
+                            ? 'Sem pino (será geocodificado ou marque no mapa)'
+                            : 'Usa endereço principal'}
+                        </span>
+                        {formState.enderecoVolta.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => setAltMapPicker('volta')}
+                            className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-semibold cursor-pointer shrink-0"
+                          >
+                            <MapPin className="w-3 h-3" />
+                            <span>Mapa Volta</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1232,7 +1463,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
         </div>
       )}
 
-      {/* Mapa Interativo para ajuste manual de ponto */}
+      {/* Mapa Interativo para ajuste manual de ponto principal */}
       <TransporteLeafletMapModal
         isOpen={Boolean(mapTarget)}
         title={mapTarget ? `Posição no Mapa — ${mapTarget.aluno.nome}` : 'Mapa'}
@@ -1243,6 +1474,8 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
               }`
             : ''
         }
+        defaultSearchQuery={mapTarget ? formatMainAddressText(mapTarget.endereco) : ''}
+        currentUser={currentUser}
         initialLat={mapTarget?.endereco.lat ?? null}
         initialLng={mapTarget?.endereco.lng ?? null}
         schoolLat={config?.lat ?? null}
@@ -1250,6 +1483,50 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
         isSaving={isSavingPin}
         onConfirm={handleConfirmManualPin}
         onClose={() => setMapTarget(null)}
+      />
+
+      {/* Mapa Interativo para ponto alternativo Ida/Volta dentro do formulário */}
+      <TransporteLeafletMapModal
+        isOpen={Boolean(altMapPicker && formState)}
+        title={
+          altMapPicker === 'ida'
+            ? `Ponto de Ida Específico — ${formState?.nome || 'Aluno'}`
+            : `Ponto de Volta Específico — ${formState?.nome || 'Aluno'}`
+        }
+        subtitle={
+          altMapPicker === 'ida'
+            ? formState?.enderecoIda || ''
+            : formState?.enderecoVolta || ''
+        }
+        defaultSearchQuery={
+          altMapPicker === 'ida'
+            ? formState?.enderecoIda || ''
+            : formState?.enderecoVolta || ''
+        }
+        currentUser={currentUser}
+        initialLat={
+          altMapPicker === 'ida'
+            ? formState?.latIda ?? null
+            : formState?.latVolta ?? null
+        }
+        initialLng={
+          altMapPicker === 'ida'
+            ? formState?.lngIda ?? null
+            : formState?.lngVolta ?? null
+        }
+        schoolLat={config?.lat ?? null}
+        schoolLng={config?.lng ?? null}
+        onConfirm={(lat, lng) => {
+          setFormState((prev) => {
+            if (!prev) return null;
+            if (altMapPicker === 'ida') {
+              return { ...prev, latIda: lat, lngIda: lng };
+            }
+            return { ...prev, latVolta: lat, lngVolta: lng };
+          });
+          setAltMapPicker(null);
+        }}
+        onClose={() => setAltMapPicker(null)}
       />
     </div>
   );

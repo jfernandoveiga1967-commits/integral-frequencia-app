@@ -1,7 +1,14 @@
 import crypto from 'crypto';
-import { GeocodeRequestAddress, GeocodeResponseItem } from '../types';
 import {
+  GeocodeRequestAddress,
+  GeocodeResponseItem,
+  TransporteEnderecoPrecisao,
+} from '../types';
+import {
+  extractCepDigits,
   hasMinimumAddressForGeocoding,
+  isNumeroEnderecoValido,
+  isRmcCity,
   normalizeAddressCacheKey,
   normalizeCep,
   normalizeTextKey,
@@ -13,6 +20,8 @@ export interface GeocacheEntry {
   lng: number | null;
   status: 'localizado' | 'pendente';
   provedor?: 'google_maps' | 'nominatim';
+  precisao?: TransporteEnderecoPrecisao;
+  cidadeCorrigida?: string | null;
   atualizadoEm: string;
 }
 
@@ -27,6 +36,7 @@ export interface NominatimRawResult {
   type?: string;
   class?: string;
   addresstype?: string;
+  display_name?: string;
   importance?: number;
   address?: {
     house_number?: string;
@@ -64,7 +74,9 @@ export function hashAddressKey(chaveEndereco: string): string {
   return crypto.createHash('sha256').update(chaveEndereco).digest('hex').slice(0, 40);
 }
 
-function extractCityCandidates(addr?: NominatimRawResult['address']): string[] {
+function extractCityCandidatesWithRaw(
+  addr?: NominatimRawResult['address']
+): Array<{ norm: string; raw: string }> {
   if (!addr) return [];
   return [
     addr.city,
@@ -74,13 +86,20 @@ function extractCityCandidates(addr?: NominatimRawResult['address']): string[] {
     addr.city_district,
   ]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .map((v) => normalizeTextKey(v));
+    .map((v) => ({ norm: normalizeTextKey(v), raw: v.trim() }));
 }
 
 function isResultPreciseForAddress(
   result: NominatimRawResult,
-  expectedCity: string
-): { valid: boolean; reason?: string } {
+  expectedCity: string,
+  expectedCep?: string,
+  options?: { allowApproxCep?: boolean }
+): {
+  valid: boolean;
+  reason?: string;
+  cidadeCorrigida?: string | null;
+  precisao?: TransporteEnderecoPrecisao;
+} {
   const lat = Number(result.lat);
   const lng = Number(result.lon);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
@@ -88,55 +107,68 @@ function isResultPreciseForAddress(
   }
 
   const normalizedExpectedCity = normalizeTextKey(expectedCity);
-  const returnedCities = extractCityCandidates(result.address);
-  if (
-    returnedCities.length === 0 ||
-    !returnedCities.some(
-      (c) => c === normalizedExpectedCity || c.includes(normalizedExpectedCity) || normalizedExpectedCity.includes(c)
-    )
-  ) {
-    return {
-      valid: false,
-      reason: 'Resultado fora da cidade informada — marcado como pendente para conferência manual',
-    };
+  const expectedCepDigits = extractCepDigits(expectedCep);
+  const returnedCepDigits = extractCepDigits(result.address?.postcode);
+  const returnedCities = extractCityCandidatesWithRaw(result.address);
+
+  const exactCityMatch = returnedCities.find(
+    (c) =>
+      c.norm === normalizedExpectedCity ||
+      c.norm.includes(normalizedExpectedCity) ||
+      normalizedExpectedCity.includes(c.norm)
+  );
+
+  let cidadeCorrigida: string | null = null;
+  if (!exactCityMatch) {
+    const cepMatches =
+      expectedCepDigits.length === 8 &&
+      returnedCepDigits.length === 8 &&
+      expectedCepDigits === returnedCepDigits;
+    const rmcCandidate = returnedCities.find((c) => isRmcCity(c.norm));
+
+    if (cepMatches && rmcCandidate) {
+      cidadeCorrigida = rmcCandidate.raw;
+    } else if (
+      options?.allowApproxCep &&
+      expectedCepDigits.length === 8 &&
+      !returnedCepDigits &&
+      isRmcCity(expectedCity) &&
+      rmcCandidate
+    ) {
+      cidadeCorrigida =
+        rmcCandidate.norm !== normalizedExpectedCity ? rmcCandidate.raw : null;
+    } else {
+      return {
+        valid: false,
+        reason: 'Resultado fora da cidade informada — marcado como pendente para conferência manual',
+      };
+    }
   }
 
   const houseNumber = result.address?.house_number;
-  const broadTypes = new Set([
-    'city',
-    'town',
-    'village',
-    'municipality',
-    'administrative',
-    'state',
-    'country',
-    'suburb',
-    'neighbourhood',
-    'quarter',
-    'postcode',
-    'highway',
-    'road',
-    'residential',
-  ]);
+  if (houseNumber && String(houseNumber).trim().length > 0) {
+    return { valid: true, cidadeCorrigida, precisao: 'exata' };
+  }
 
   const addresstype = normalizeTextKey(result.addresstype || '');
   const type = normalizeTextKey(result.type || '');
-
-  if (!houseNumber || String(houseNumber).trim().length === 0) {
-    return {
-      valid: false,
-      reason: 'Resultado aproximado sem numeração exata do imóvel — mantido como pendente',
-    };
+  const condoTypes = new Set(['apartments', 'residential', 'building', 'gate', 'entrance', 'house']);
+  if (
+    (condoTypes.has(addresstype) || condoTypes.has(type)) &&
+    expectedCepDigits.length === 8 &&
+    returnedCepDigits === expectedCepDigits
+  ) {
+    return { valid: true, cidadeCorrigida, precisao: 'condominio' };
   }
 
-  if ((broadTypes.has(addresstype) || broadTypes.has(type)) && !houseNumber) {
-    return {
-      valid: false,
-      reason: 'Geocodificação aproximada em nível de via/bairro — mantido como pendente',
-    };
+  if (options?.allowApproxCep) {
+    return { valid: true, cidadeCorrigida, precisao: 'aproximada_cep' };
   }
 
-  return { valid: true };
+  return {
+    valid: false,
+    reason: 'Resultado aproximado sem numeração exata do imóvel — mantido como pendente',
+  };
 }
 
 export class NominatimGeocoder {
@@ -179,6 +211,76 @@ export class NominatimGeocoder {
     return run;
   }
 
+  private async queryNominatimParams(
+    paramsObj: Record<string, string>
+  ): Promise<NominatimRawResult[]> {
+    return this.enqueueRateLimited(async () => {
+      const params = new URLSearchParams({
+        format: 'jsonv2',
+        addressdetails: '1',
+        limit: '4',
+        countrycodes: 'br',
+        ...paramsObj,
+      });
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const response = await this.fetchImpl(
+          `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+          {
+            headers: {
+              'User-Agent': INSTITUTIONAL_USER_AGENT,
+              'Accept-Language': 'pt-BR,pt;q=0.9',
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          }
+        );
+
+        if (!response.ok) {
+          const err: any = new Error(`NOMINATIM_HTTP_${response.status}`);
+          err.httpStatus = response.status;
+          throw err;
+        }
+
+        const data = await response.json();
+        return Array.isArray(data) ? (data as NominatimRawResult[]) : [];
+      } finally {
+        clearTimeout(timeout);
+      }
+    });
+  }
+
+  async searchFreeform(queryText: string): Promise<{
+    lat: number;
+    lng: number;
+    label: string;
+  } | null> {
+    const clean = String(queryText || '').trim();
+    if (!clean) return null;
+
+    const digits = extractCepDigits(clean);
+    const params: Record<string, string> =
+      digits.length === 8 && /^[\d.\-\s]+$/.test(clean)
+        ? { postalcode: `${digits.slice(0, 5)}-${digits.slice(5)}`, country: 'Brasil' }
+        : { q: `${clean}, Brasil` };
+
+    const results = await this.queryNominatimParams(params);
+    for (const r of results) {
+      const lat = Number(r.lat);
+      const lng = Number(r.lon);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        return {
+          lat: Number(lat.toFixed(6)),
+          lng: Number(lng.toFixed(6)),
+          label: r.display_name || clean,
+        };
+      }
+    }
+    return null;
+  }
+
   async geocodeOne(input: GeocodeRequestAddress): Promise<GeocodeResponseItem> {
     const cleanInput = {
       logradouro: String(input.logradouro || '').trim(),
@@ -190,6 +292,7 @@ export class NominatimGeocoder {
     };
 
     const chaveCache = normalizeAddressCacheKey(cleanInput);
+    const cepDigits = extractCepDigits(cleanInput.cep);
 
     // 1. Se o endereço atual já estiver localizado ou ajustado manualmente e sem alteração, não reconsulta
     if (
@@ -213,7 +316,7 @@ export class NominatimGeocoder {
 
     // 2. Valida requisitos mínimos antes de qualquer consulta externa
     const minCheck = hasMinimumAddressForGeocoding(cleanInput);
-    if (!minCheck.ok) {
+    if (!minCheck.ok && cepDigits.length !== 8) {
       return {
         alunoId: input.alunoId,
         lat: null,
@@ -244,82 +347,89 @@ export class NominatimGeocoder {
           status: 'localizado',
           fromCache: true,
           chaveCache,
+          precisao: cached.precisao,
+          cidadeCorrigida: cached.cidadeCorrigida ?? undefined,
         };
       }
     } catch {
       // Falha eventual ao ler cache não impede tentativa ao serviço, sem expor PII
     }
 
-    // 4. Consulta ao Nominatim (OpenStreetMap) respeitando fila de 1 req/s
+    // 4. Consulta ao Nominatim (OpenStreetMap) com fallback em cascata
     try {
-      const results = await this.enqueueRateLimited(async () => {
-        const params = new URLSearchParams({
-          format: 'jsonv2',
-          addressdetails: '1',
-          limit: '3',
-          countrycodes: 'br',
+      let chosen: NominatimRawResult | null = null;
+      let chosenCheck: {
+        valid: boolean;
+        reason?: string;
+        cidadeCorrigida?: string | null;
+        precisao?: TransporteEnderecoPrecisao;
+      } | null = null;
+      let lastReason = 'Endereço não localizado no OpenStreetMap — ajuste manualmente no mapa';
+
+      const evaluateCandidates = (
+        candidates: NominatimRawResult[],
+        allowApproxCep: boolean
+      ) => {
+        for (const candidate of candidates) {
+          const check = isResultPreciseForAddress(
+            candidate,
+            cleanInput.cidade,
+            cleanInput.cep,
+            { allowApproxCep }
+          );
+          if (check.valid) {
+            chosen = candidate;
+            chosenCheck = check;
+            return true;
+          } else if (check.reason) {
+            lastReason = check.reason;
+          }
+        }
+        return false;
+      };
+
+      // Tentativa 1: Endereço completo
+      if (minCheck.ok) {
+        const params1: Record<string, string> = {
           street: `${cleanInput.numero} ${cleanInput.logradouro}`,
           city: cleanInput.cidade,
-        });
-        if (cleanInput.cep) {
-          params.set('postalcode', cleanInput.cep);
-        }
-
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-        try {
-          const response = await this.fetchImpl(
-            `https://nominatim.openstreetmap.org/search?${params.toString()}`,
-            {
-              headers: {
-                'User-Agent': INSTITUTIONAL_USER_AGENT,
-                'Accept-Language': 'pt-BR,pt;q=0.9',
-                Accept: 'application/json',
-              },
-              signal: controller.signal,
-            }
-          );
-
-          if (!response.ok) {
-            const err: any = new Error(`NOMINATIM_HTTP_${response.status}`);
-            err.httpStatus = response.status;
-            throw err;
-          }
-
-          const data = await response.json();
-          return Array.isArray(data) ? (data as NominatimRawResult[]) : [];
-        } finally {
-          clearTimeout(timeout);
-        }
-      });
-
-      if (!results || results.length === 0) {
-        return {
-          alunoId: input.alunoId,
-          lat: null,
-          lng: null,
-          status: 'pendente',
-          fromCache: false,
-          chaveCache,
-          motivo: 'Endereço não localizado no OpenStreetMap — ajuste manualmente no mapa',
         };
-      }
-
-      // Escolhe o primeiro resultado que atende estritamente aos critérios de precisão
-      let chosen: NominatimRawResult | null = null;
-      let lastReason = 'Resultado impreciso — mantido como pendente';
-
-      for (const candidate of results) {
-        const check = isResultPreciseForAddress(candidate, cleanInput.cidade);
-        if (check.valid) {
-          chosen = candidate;
-          break;
-        } else if (check.reason) {
-          lastReason = check.reason;
+        if (cleanInput.cep) params1.postalcode = cleanInput.cep;
+        const results1 = await this.queryNominatimParams(params1);
+        if (results1.length > 0) {
+          evaluateCandidates(results1, false);
         }
       }
 
-      if (!chosen) {
+      // Tentativa 2: CEP + Número + UF
+      if (
+        !chosen &&
+        cepDigits.length === 8 &&
+        isNumeroEnderecoValido(cleanInput.numero)
+      ) {
+        const uf =
+          cepDigits.startsWith('0') || cepDigits.startsWith('1') || isRmcCity(cleanInput.cidade)
+            ? 'SP'
+            : '';
+        const q2 = `${cleanInput.cep}, ${cleanInput.numero}${uf ? `, ${uf}` : ''}, Brasil`;
+        const results2 = await this.queryNominatimParams({ q: q2 });
+        if (results2.length > 0) {
+          evaluateCandidates(results2, false);
+        }
+      }
+
+      // Tentativa 3: Somente CEP (centróide da via -> localizado aproximado)
+      if (!chosen && cepDigits.length === 8) {
+        const results3 = await this.queryNominatimParams({
+          postalcode: cleanInput.cep,
+          country: 'Brasil',
+        });
+        if (results3.length > 0) {
+          evaluateCandidates(results3, true);
+        }
+      }
+
+      if (!chosen || !chosenCheck) {
         return {
           alunoId: input.alunoId,
           lat: null,
@@ -333,6 +443,8 @@ export class NominatimGeocoder {
 
       const lat = Number(chosen.lat);
       const lng = Number(chosen.lon);
+      const precisao: TransporteEnderecoPrecisao = chosenCheck.precisao || 'exata';
+      const cidadeCorrigida = chosenCheck.cidadeCorrigida ?? null;
 
       // Persiste resultado localizado no cache do Firestore
       await this.cache
@@ -341,6 +453,8 @@ export class NominatimGeocoder {
           lat,
           lng,
           status: 'localizado',
+          precisao,
+          cidadeCorrigida,
           atualizadoEm: new Date().toISOString(),
         })
         .catch(() => undefined);
@@ -352,6 +466,11 @@ export class NominatimGeocoder {
         status: 'localizado',
         fromCache: false,
         chaveCache,
+        precisao,
+        ...(cidadeCorrigida ? { cidadeCorrigida } : {}),
+        ...(precisao === 'aproximada_cep'
+          ? { motivo: 'Localizado aproximado pelo centróide do CEP' }
+          : {}),
       };
     } catch {
       return {

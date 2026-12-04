@@ -108,3 +108,51 @@ export async function geocodeAddressBatchViaServer(params: {
     warning: lastWarning,
   };
 }
+
+export async function searchMapCenterViaServer(params: {
+  queryText: string;
+  currentUser?: UserProfile | null;
+}): Promise<{
+  lat: number;
+  lng: number;
+  label: string;
+}> {
+  const cleanQuery = String(params.queryText || '').trim();
+  if (cleanQuery.length < 3) {
+    throw new Error('Digite um endereço ou CEP com pelo menos 3 caracteres.');
+  }
+
+  const headers = await ensureAdminServerHeaders(params.currentUser);
+  const response = await fetch('/api/transporte/buscar-mapa', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({ query: cleanQuery }),
+  });
+
+  if (response.status === 401 || response.status === 403) {
+    throw new Error(
+      'Sessão administrativa expirada ou sem permissão no servidor para buscar no mapa.'
+    );
+  }
+
+  const data = await response.json().catch(() => null);
+  if (
+    !response.ok ||
+    !data ||
+    !data.success ||
+    typeof data.lat !== 'number' ||
+    typeof data.lng !== 'number'
+  ) {
+    throw new Error(
+      data?.error ||
+        'Endereço ou CEP não encontrado. Tente incluir cidade/CEP ou clique manualmente no mapa.'
+    );
+  }
+
+  return {
+    lat: data.lat,
+    lng: data.lng,
+    label: String(data.label || cleanQuery),
+  };
+}

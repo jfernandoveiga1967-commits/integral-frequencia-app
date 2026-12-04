@@ -27,7 +27,7 @@ import {
   batchImportTransporteRecords,
   generateTransporteId,
   getActorLabel,
-  updateTransporteEnderecosBatch,
+  updateTransporteAlunosAndEnderecosBatch,
 } from '../services/transporteFirestoreService';
 import { geocodeAddressBatchViaServer } from '../services/transporteApiService';
 import {
@@ -37,6 +37,8 @@ import {
   MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
   normalizeAnoLetivo,
+  normalizeTextKey,
+  parseFreeformAddressForGeocode,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 
@@ -115,9 +117,9 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
 
   const handleDownloadSampleCsv = () => {
     const csvContent =
-      'nome;segmento;turma;turno;usa_transporte;responsavel;telefone;logradouro;numero;complemento;bairro;cidade;cep\n' +
-      'Lucas Mendes;Fundamental I;4º Ano B;manhã;Sim;Mariana Mendes;(19) 99999-0001;Rua Barão de Jaguara;901;;Centro;Campinas;13015-001\n' +
-      'Sofia Andrade;EM;2ª Série EM;manhã;Sim;Carlos Andrade;(19) 99999-0002;Avenida Norte Sul;1500;Apto 42;Cambuí;Campinas;13025-320\n';
+      'nome;segmento;turma;turno;usa_transporte;responsavel;telefone;logradouro;numero;complemento;bairro;cidade;cep;endereco_ida;endereco_volta\n' +
+      'Lucas Mendes;Fundamental I;4º Ano B;manhã;Sim;Mariana Mendes;(19) 99999-0001;Rua Barão de Jaguara;901;;Centro;Campinas;13015-001;;\n' +
+      'Sofia Andrade;EM;2ª Série EM;manhã;Sim;Carlos Andrade;(19) 99999-0002;Avenida Norte Sul;1500;Apto 42;Cambuí;Campinas;13025-320;;Rua Conceição, 220, Campinas\n';
 
     const blob = new Blob(['\uFEFF' + csvContent], {
       type: 'text/csv;charset=utf-8;',
@@ -212,6 +214,20 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
         criados += 1;
       }
 
+      const endIdaText = row.enderecoIda || null;
+      const sameIda =
+        Boolean(endIdaText) &&
+        Boolean(existingMatch?.enderecoIda) &&
+        normalizeTextKey(endIdaText || '') ===
+          normalizeTextKey(existingMatch?.enderecoIda || '');
+
+      const endVoltaText = row.enderecoVolta || null;
+      const sameVolta =
+        Boolean(endVoltaText) &&
+        Boolean(existingMatch?.enderecoVolta) &&
+        normalizeTextKey(endVoltaText || '') ===
+          normalizeTextKey(existingMatch?.enderecoVolta || '');
+
       const aluno: TransporteAluno = {
         id: alunoId,
         nome: row.nome,
@@ -227,6 +243,12 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
         ...(row.responsavelTelefone
           ? { responsavelTelefone: row.responsavelTelefone }
           : {}),
+        enderecoIda: endIdaText,
+        latIda: sameIda ? existingMatch?.latIda ?? null : null,
+        lngIda: sameIda ? existingMatch?.lngIda ?? null : null,
+        enderecoVolta: endVoltaText,
+        latVolta: sameVolta ? existingMatch?.latVolta ?? null : null,
+        lngVolta: sameVolta ? existingMatch?.lngVolta ?? null : null,
         ativo: true,
         anoLetivo: row.anoLetivo,
         criadoEm: existingMatch?.criadoEm || nowIso,
@@ -325,10 +347,13 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
 
           const chunk = toGeocode.slice(i, i + CHUNK_SIZE);
           try {
-            const geoRes = await geocodeAddressBatchViaServer({
-              currentUser,
-              chunkSize: CHUNK_SIZE,
-              enderecos: chunk.map((it) => ({
+            const mainGeoItems = chunk
+              .filter(
+                (it) =>
+                  it.endereco.status === 'pendente' &&
+                  hasMinimumAddressForGeocoding(it.endereco).ok
+              )
+              .map((it) => ({
                 alunoId: it.aluno.id,
                 logradouro: it.endereco.logradouro,
                 numero: it.endereco.numero,
@@ -340,38 +365,133 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                 latAtual: it.endereco.lat,
                 lngAtual: it.endereco.lng,
                 chaveCacheAtual: it.endereco.chaveCache,
-              })),
+              }));
+
+            const altRequests: Array<{
+              alunoId: string;
+              parsed: ReturnType<typeof parseFreeformAddressForGeocode>;
+            }> = [];
+            chunk.forEach((it) => {
+              const fallbackCity = it.endereco.cidade || 'Campinas';
+              if (
+                it.aluno.enderecoIda &&
+                (it.aluno.latIda === null || it.aluno.latIda === undefined)
+              ) {
+                altRequests.push({
+                  alunoId: `${it.aluno.id}::ida`,
+                  parsed: parseFreeformAddressForGeocode(it.aluno.enderecoIda, fallbackCity),
+                });
+              }
+              if (
+                it.aluno.enderecoVolta &&
+                (it.aluno.latVolta === null || it.aluno.latVolta === undefined)
+              ) {
+                altRequests.push({
+                  alunoId: `${it.aluno.id}::volta`,
+                  parsed: parseFreeformAddressForGeocode(it.aluno.enderecoVolta, fallbackCity),
+                });
+              }
             });
 
-            cacheHits += geoRes.cacheHits;
-            unavailableCount += geoRes.unavailableCount;
-            if (geoRes.warning) {
-              lastWarning = geoRes.warning;
+            const mainGeoRes =
+              mainGeoItems.length > 0
+                ? await geocodeAddressBatchViaServer({
+                    currentUser,
+                    chunkSize: CHUNK_SIZE,
+                    enderecos: mainGeoItems,
+                  })
+                : { results: [], cacheHits: 0, unavailableCount: 0, warning: null };
+
+            const altGeoRes =
+              altRequests.length > 0
+                ? await geocodeAddressBatchViaServer({
+                    currentUser,
+                    chunkSize: CHUNK_SIZE,
+                    enderecos: altRequests.map((req) => ({
+                      alunoId: req.alunoId,
+                      logradouro: req.parsed.logradouro,
+                      numero: req.parsed.numero,
+                      bairro: req.parsed.bairro,
+                      cidade: req.parsed.cidade,
+                      cep: req.parsed.cep,
+                    })),
+                  })
+                : { results: [], cacheHits: 0, unavailableCount: 0, warning: null };
+
+            cacheHits += mainGeoRes.cacheHits + altGeoRes.cacheHits;
+            unavailableCount += mainGeoRes.unavailableCount;
+            if (mainGeoRes.warning) {
+              lastWarning = mainGeoRes.warning;
+            } else if (altGeoRes.warning) {
+              lastWarning = altGeoRes.warning;
             }
 
             const geoById = new Map(
-              geoRes.results.map((r) => [r.alunoId || '', r])
+              mainGeoRes.results.map((r) => [r.alunoId || '', r])
             );
-            const chunkUpdates: TransporteEndereco[] = [];
+            const altByKey = new Map(
+              altGeoRes.results.map((r) => [r.alunoId || '', r])
+            );
+
+            const chunkEndUpdates: TransporteEndereco[] = [];
+            const chunkAlunoUpdates: TransporteAluno[] = [];
+
             chunk.forEach((it) => {
               const match = geoById.get(it.aluno.id);
-              if (!match) return;
-              chunkUpdates.push({
-                ...it.endereco,
-                lat: match.lat,
-                lng: match.lng,
-                status: match.status,
-                chaveCache: match.chaveCache || it.endereco.chaveCache,
-                motivoPendencia:
-                  match.status === 'localizado'
-                    ? null
-                    : match.motivo || it.endereco.motivoPendencia,
-                atualizadoEm: new Date().toISOString(),
-              });
+              if (match) {
+                chunkEndUpdates.push({
+                  ...it.endereco,
+                  cidade:
+                    match.status === 'localizado' && match.cidadeCorrigida
+                      ? match.cidadeCorrigida
+                      : it.endereco.cidade,
+                  lat: match.lat,
+                  lng: match.lng,
+                  status: match.status,
+                  precisao: match.precisao || (match.status === 'localizado' ? 'exata' : null),
+                  chaveCache: match.chaveCache || it.endereco.chaveCache,
+                  motivoPendencia:
+                    match.status === 'localizado'
+                      ? null
+                      : match.motivo || it.endereco.motivoPendencia,
+                  atualizadoEm: new Date().toISOString(),
+                });
+              }
+
+              const idaMatch = altByKey.get(`${it.aluno.id}::ida`);
+              const voltaMatch = altByKey.get(`${it.aluno.id}::volta`);
+              if (
+                (idaMatch && idaMatch.status === 'localizado' && idaMatch.lat !== null && idaMatch.lng !== null) ||
+                (voltaMatch && voltaMatch.status === 'localizado' && voltaMatch.lat !== null && voltaMatch.lng !== null)
+              ) {
+                chunkAlunoUpdates.push({
+                  ...it.aluno,
+                  latIda:
+                    idaMatch?.status === 'localizado' && idaMatch.lat !== null
+                      ? idaMatch.lat
+                      : it.aluno.latIda ?? null,
+                  lngIda:
+                    idaMatch?.status === 'localizado' && idaMatch.lng !== null
+                      ? idaMatch.lng
+                      : it.aluno.lngIda ?? null,
+                  latVolta:
+                    voltaMatch?.status === 'localizado' && voltaMatch.lat !== null
+                      ? voltaMatch.lat
+                      : it.aluno.latVolta ?? null,
+                  lngVolta:
+                    voltaMatch?.status === 'localizado' && voltaMatch.lng !== null
+                      ? voltaMatch.lng
+                      : it.aluno.lngVolta ?? null,
+                  atualizadoEm: new Date().toISOString(),
+                });
+              }
             });
 
-            if (chunkUpdates.length > 0) {
-              await updateTransporteEnderecosBatch(chunkUpdates);
+            if (chunkEndUpdates.length > 0 || chunkAlunoUpdates.length > 0) {
+              await updateTransporteAlunosAndEnderecosBatch({
+                alunos: chunkAlunoUpdates,
+                enderecos: chunkEndUpdates,
+              });
             }
           } catch (chunkErr: any) {
             unavailableCount += chunk.length;
@@ -479,8 +599,10 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
     const toGeocode = geocodeAfterSave
       ? itemsToPersist.filter(
           (item) =>
-            item.endereco.status === 'pendente' &&
-            hasMinimumAddressForGeocoding(item.endereco).ok
+            (item.endereco.status === 'pendente' &&
+              hasMinimumAddressForGeocoding(item.endereco).ok) ||
+            (Boolean(item.aluno.enderecoIda) && item.aluno.latIda == null) ||
+            (Boolean(item.aluno.enderecoVolta) && item.aluno.latVolta == null)
         )
       : [];
 
@@ -757,9 +879,18 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
                             {row.turma} • {row.turno}
                           </td>
                           <td className="py-2 px-3 text-slate-600">
-                            {row.logradouro
-                              ? `${row.logradouro}, ${row.numero || 's/n'} - ${row.cidade}`
-                              : '(Sem endereço)'}
+                            <div>
+                              {row.logradouro
+                                ? `${row.logradouro}, ${row.numero || 's/n'} - ${row.cidade}`
+                                : '(Sem endereço)'}
+                            </div>
+                            {(row.enderecoIda || row.enderecoVolta) && (
+                              <div className="text-[10px] text-indigo-700 font-medium mt-0.5">
+                                {row.enderecoIda ? `Ida alt.: ${row.enderecoIda}` : ''}
+                                {row.enderecoIda && row.enderecoVolta ? ' • ' : ''}
+                                {row.enderecoVolta ? `Volta alt.: ${row.enderecoVolta}` : ''}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2 px-3">
                             {minGeo.ok ? (

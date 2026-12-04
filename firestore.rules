@@ -198,6 +198,12 @@ service cloud.firestore {
         && isValidAnoLetivo(data.anoLetivo)
         && isOptString(data.get('responsavelNome', null), 160)
         && isOptString(data.get('responsavelTelefone', null), 40)
+        && isOptString(data.get('enderecoIda', null), 300)
+        && isOptNumber(data.get('latIda', null))
+        && isOptNumber(data.get('lngIda', null))
+        && isOptString(data.get('enderecoVolta', null), 300)
+        && isOptNumber(data.get('latVolta', null))
+        && isOptNumber(data.get('lngVolta', null))
         && isNonEmptyString(data.criadoEm, 64)
         && isNonEmptyString(data.atualizadoEm, 64);
     }
@@ -214,6 +220,9 @@ service cloud.firestore {
         && isOptNumber(data.get('lat', null))
         && isOptNumber(data.get('lng', null))
         && data.status in ['localizado', 'pendente', 'ajustado_manual']
+        && isOptString(data.get('precisao', null), 40)
+        && isOptString(data.get('chaveCache', null), 300)
+        && isOptString(data.get('motivoPendencia', null), 240)
         && isNonEmptyString(data.atualizadoEm, 64);
     }
 
@@ -255,6 +264,8 @@ service cloud.firestore {
         && isNonEmptyString(data.chaveEndereco, 300)
         && isOptNumber(data.get('lat', null))
         && isOptNumber(data.get('lng', null))
+        && isOptString(data.get('cidadeCorrigida', null), 120)
+        && isOptString(data.get('precisao', null), 40)
         && data.status in ['localizado', 'pendente']
         && isNonEmptyString(data.atualizadoEm, 64);
     }

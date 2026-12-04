@@ -45,8 +45,8 @@ import {
 const FIRESTORE_PAGE_SIZE = 500;
 const FIRESTORE_BATCH_LIMIT = 200;
 const FIRESTORE_MAX_IMPORT_BATCH_SIZE = 200;
-const FIRESTORE_WRITE_TIMEOUT_MS = 15000;
-const FIRESTORE_BULK_WRITE_TIMEOUT_MS = 30000;
+const FIRESTORE_WRITE_TIMEOUT_MS = 25000;
+const FIRESTORE_BULK_WRITE_TIMEOUT_MS = 35000;
 const FIRESTORE_READ_TIMEOUT_MS = 15000;
 
 async function withFirestoreTimeout<T>(
@@ -164,7 +164,10 @@ function clampOptStr(val: unknown, maxLen: number): string {
 
 function sanitizeOptNumber(val: unknown): number | null {
   if (val === null || val === undefined || val === '') return null;
-  const num = typeof val === 'number' ? val : Number(val);
+  const num =
+    typeof val === 'number'
+      ? val
+      : Number(String(val).trim().replace(',', '.'));
   return Number.isFinite(num) ? num : null;
 }
 
@@ -223,6 +226,20 @@ function sanitizeAlunoPayload(
   const respTel = clampOptStr(aluno.responsavelTelefone, 40);
   if (respTel) base.responsavelTelefone = respTel;
 
+  const endIda = clampOptStr(aluno.enderecoIda, 300);
+  const latIda = endIda ? sanitizeOptNumber(aluno.latIda) : null;
+  const lngIda = endIda ? sanitizeOptNumber(aluno.lngIda) : null;
+  base.enderecoIda = endIda || null;
+  base.latIda = latIda !== null ? Number(latIda.toFixed(6)) : null;
+  base.lngIda = lngIda !== null ? Number(lngIda.toFixed(6)) : null;
+
+  const endVolta = clampOptStr(aluno.enderecoVolta, 300);
+  const latVolta = endVolta ? sanitizeOptNumber(aluno.latVolta) : null;
+  const lngVolta = endVolta ? sanitizeOptNumber(aluno.lngVolta) : null;
+  base.enderecoVolta = endVolta || null;
+  base.latVolta = latVolta !== null ? Number(latVolta.toFixed(6)) : null;
+  base.lngVolta = lngVolta !== null ? Number(lngVolta.toFixed(6)) : null;
+
   return sanitizeForFirestore(base);
 }
 
@@ -231,18 +248,32 @@ function sanitizeEnderecoPayload(
   alunoId: string,
   nowIso: string
 ): TransporteEndereco {
+  const safeAlunoId = clampOptStr(alunoId || endereco.alunoId, 160);
+  if (!safeAlunoId) {
+    throw new Error('ID do aluno inválido ao gravar endereço no Firestore.');
+  }
+
   const logradouro = clampOptStr(endereco.logradouro, 300);
   const numero = clampOptStr(endereco.numero, 60);
   const complemento = clampOptStr(endereco.complemento, 160);
   const bairro = clampOptStr(endereco.bairro, 120);
   const cidade = clampOptStr(endereco.cidade, 120);
   const cep = clampOptStr(normalizeCep(endereco.cep), 24);
-  const lat = sanitizeOptNumber(endereco.lat);
-  const lng = sanitizeOptNumber(endereco.lng);
+  const latRaw = sanitizeOptNumber(endereco.lat);
+  const lngRaw = sanitizeOptNumber(endereco.lng);
+  const lat = latRaw !== null ? Number(latRaw.toFixed(6)) : null;
+  const lng = lngRaw !== null ? Number(lngRaw.toFixed(6)) : null;
   const status =
     endereco.status === 'localizado' || endereco.status === 'ajustado_manual'
       ? endereco.status
       : 'pendente';
+
+  const precisao =
+    endereco.precisao === 'exata' ||
+    endereco.precisao === 'condominio' ||
+    endereco.precisao === 'aproximada_cep'
+      ? endereco.precisao
+      : null;
 
   const chaveCache =
     clampOptStr(endereco.chaveCache, 300) ||
@@ -255,7 +286,7 @@ function sanitizeEnderecoPayload(
     });
 
   return sanitizeForFirestore({
-    alunoId: clampOptStr(alunoId, 160),
+    alunoId: safeAlunoId,
     logradouro,
     numero,
     complemento,
@@ -265,6 +296,7 @@ function sanitizeEnderecoPayload(
     lat,
     lng,
     status,
+    precisao,
     chaveCache,
     motivoPendencia:
       endereco.motivoPendencia !== undefined && endereco.motivoPendencia !== null
@@ -385,7 +417,22 @@ export async function fetchAllTransporteAlunos(
 export async function fetchAllTransporteEnderecos(
   db: Firestore = defaultDb
 ): Promise<TransporteEndereco[]> {
-  return fetchCollectionPaginated<TransporteEndereco>('transporte_enderecos', db);
+  const raw = await fetchCollectionPaginated<TransporteEndereco & { id?: string }>(
+    'transporte_enderecos',
+    db
+  );
+  return raw.map((e) => ({
+    ...e,
+    alunoId: clampOptStr(e.alunoId || e.id, 160),
+    lat: sanitizeOptNumber(e.lat),
+    lng: sanitizeOptNumber(e.lng),
+    precisao:
+      e.precisao === 'exata' ||
+      e.precisao === 'condominio' ||
+      e.precisao === 'aproximada_cep'
+        ? e.precisao
+        : null,
+  }));
 }
 
 export async function fetchAllTransporteVeiculos(
@@ -627,6 +674,7 @@ export async function deleteTransporteAluno(
 
 export async function adjustTransporteEnderecoManual(
   params: {
+    alunoId?: string;
     enderecoAnterior: TransporteEndereco;
     lat: number;
     lng: number;
@@ -634,25 +682,48 @@ export async function adjustTransporteEnderecoManual(
   },
   db: Firestore = defaultDb
 ): Promise<TransporteEndereco> {
-  if (!Number.isFinite(params.lat) || !Number.isFinite(params.lng)) {
+  const latNum = sanitizeOptNumber(params.lat);
+  const lngNum = sanitizeOptNumber(params.lng);
+  if (latNum === null || lngNum === null) {
     throw new Error('Coordenadas inválidas para ajuste manual.');
   }
-  if (params.lat < -90 || params.lat > 90 || params.lng < -180 || params.lng > 180) {
+  if (latNum < -90 || latNum > 90 || lngNum < -180 || lngNum > 180) {
     throw new Error('Coordenadas fora da faixa geográfica válida (-90..90 / -180..180).');
   }
 
+  const resolvedAlunoId = clampOptStr(
+    params.alunoId || params.enderecoAnterior?.alunoId,
+    160
+  );
+  if (!resolvedAlunoId) {
+    throw new Error('ID do aluno ausente para gravar a posição manual no Firestore.');
+  }
+
   const nowIso = new Date().toISOString();
+  const baseAnterior = params.enderecoAnterior || {
+    alunoId: resolvedAlunoId,
+    logradouro: '',
+    numero: '',
+    cidade: '',
+    lat: null,
+    lng: null,
+    status: 'pendente' as const,
+    atualizadoEm: nowIso,
+  };
+
   const atualizado = sanitizeEnderecoPayload(
     {
-      ...params.enderecoAnterior,
-      lat: Number(params.lat.toFixed(6)),
-      lng: Number(params.lng.toFixed(6)),
+      ...baseAnterior,
+      alunoId: resolvedAlunoId,
+      lat: Number(latNum.toFixed(6)),
+      lng: Number(lngNum.toFixed(6)),
       status: 'ajustado_manual',
+      precisao: 'exata',
       motivoPendencia: null,
-      chaveCache: normalizeAddressCacheKey(params.enderecoAnterior),
+      chaveCache: normalizeAddressCacheKey(baseAnterior),
       atualizadoEm: nowIso,
     },
-    params.enderecoAnterior.alunoId,
+    resolvedAlunoId,
     nowIso
   );
 
@@ -670,9 +741,9 @@ export async function adjustTransporteEnderecoManual(
       colecao: 'transporte_enderecos',
       documentoId: atualizado.alunoId,
       valorAnterior: {
-        lat: sanitizeOptNumber(params.enderecoAnterior.lat),
-        lng: sanitizeOptNumber(params.enderecoAnterior.lng),
-        status: params.enderecoAnterior.status,
+        lat: sanitizeOptNumber(baseAnterior.lat),
+        lng: sanitizeOptNumber(baseAnterior.lng),
+        status: baseAnterior.status || 'pendente',
       },
       valorNovo: {
         lat: atualizado.lat,
@@ -710,6 +781,57 @@ export async function updateTransporteEnderecosBatch(
       db,
       'transporte_enderecos',
       'atualizar endereços em lote',
+      FIRESTORE_BULK_WRITE_TIMEOUT_MS
+    );
+  }
+}
+
+export async function updateTransporteAlunosAndEnderecosBatch(
+  params: {
+    alunos?: TransporteAluno[];
+    enderecos?: TransporteEndereco[];
+  },
+  db: Firestore = defaultDb
+): Promise<void> {
+  const alunos = params.alunos || [];
+  const enderecos = params.enderecos || [];
+  if (alunos.length === 0 && enderecos.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  const ops: Array<() => { refPath: string; col: 'transporte_alunos' | 'transporte_enderecos'; id: string; data: DocumentData }> = [];
+
+  alunos.forEach((aluno) => {
+    const clean = sanitizeAlunoPayload(aluno, nowIso);
+    ops.push(() => ({
+      refPath: `transporte_alunos/${clean.id}`,
+      col: 'transporte_alunos',
+      id: clean.id,
+      data: clean,
+    }));
+  });
+
+  enderecos.forEach((end) => {
+    const clean = sanitizeEnderecoPayload(end, end.alunoId, nowIso);
+    ops.push(() => ({
+      refPath: `transporte_enderecos/${clean.alunoId}`,
+      col: 'transporte_enderecos',
+      id: clean.alunoId,
+      data: clean,
+    }));
+  });
+
+  for (let i = 0; i < ops.length; i += FIRESTORE_BATCH_LIMIT) {
+    const slice = ops.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    slice.forEach((build) => {
+      const item = build();
+      batch.set(doc(db, item.col, item.id), item.data);
+    });
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_enderecos',
+      'atualizar lote de alunos e endereços do transporte',
       FIRESTORE_BULK_WRITE_TIMEOUT_MS
     );
   }

@@ -6,6 +6,8 @@ export type TransporteVeiculoTipo = 'van' | 'ônibus';
 
 export type TransporteViagemSentido = 'ida' | 'volta';
 
+export type TransporteEnderecoPrecisao = 'exata' | 'condominio' | 'aproximada_cep';
+
 export interface TransporteAluno {
   id: string;
   nome: string;
@@ -16,6 +18,12 @@ export interface TransporteAluno {
   viagensIds: string[];
   responsavelNome?: string;
   responsavelTelefone?: string;
+  enderecoIda?: string | null;
+  latIda?: number | null;
+  lngIda?: number | null;
+  enderecoVolta?: string | null;
+  latVolta?: number | null;
+  lngVolta?: number | null;
   ativo: boolean;
   anoLetivo: number;
   criadoEm: string;
@@ -33,6 +41,7 @@ export interface TransporteEndereco {
   lat: number | null;
   lng: number | null;
   status: TransporteEnderecoStatus;
+  precisao?: TransporteEnderecoPrecisao | null;
   chaveCache?: string | null;
   motivoPendencia?: string | null;
   atualizadoEm: string;
@@ -105,6 +114,8 @@ export type ImportFieldKey =
   | 'bairro'
   | 'cidade'
   | 'cep'
+  | 'enderecoIda'
+  | 'enderecoVolta'
   | 'anoLetivo';
 
 export type ImportColumnMapping = Partial<Record<ImportFieldKey, string>>;
@@ -141,6 +152,8 @@ export interface ImportParsedRow {
   bairro?: string;
   cidade: string;
   cep?: string;
+  enderecoIda?: string;
+  enderecoVolta?: string;
   anoLetivo: number;
 }
 
@@ -173,6 +186,8 @@ export interface GeocodeResponseItem {
   fromCache: boolean;
   chaveCache: string;
   provedor?: 'google_maps' | 'nominatim' | 'cache';
+  precisao?: TransporteEnderecoPrecisao;
+  cidadeCorrigida?: string | null;
   motivo?: string;
   serviceUnavailable?: boolean;
 }

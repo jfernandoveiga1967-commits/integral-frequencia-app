@@ -18,6 +18,7 @@ import {
   normalizeCep,
   normalizeTextKey,
   normalizeTransporteTurno,
+  resolveAlternativeAddressField,
 } from '../utils/viagensDefaults';
 
 export interface SpreadsheetParseOutput {
@@ -93,6 +94,30 @@ export const IMPORT_FIELD_LABELS: Record<
     label: 'CEP',
     required: false,
     aliases: ['cep', 'codigo postal'],
+  },
+  enderecoIda: {
+    label: 'Endereço Ida (Específico)',
+    required: false,
+    aliases: [
+      'endereco ida especifico',
+      'endereco ida (especifico)',
+      'endereco ida',
+      'endereco de ida',
+      'embarque ida',
+      'ida especifico',
+    ],
+  },
+  enderecoVolta: {
+    label: 'Endereço Volta (Específico)',
+    required: false,
+    aliases: [
+      'endereco volta especifico',
+      'endereco volta (especifico)',
+      'endereco volta',
+      'endereco de volta',
+      'desembarque volta',
+      'volta especifico',
+    ],
   },
   anoLetivo: {
     label: 'Ano Letivo (opcional — padrão: ano ativo)',
@@ -174,9 +199,12 @@ export function suggestColumnMapping(headers: string[]): ImportColumnMapping {
       mapping[fieldKey] = exactMatch.raw;
       return;
     }
-    const partialMatch = normalizedHeaders.find((h) =>
-      aliases.some((alias) => alias.length >= 3 && h.norm.includes(alias))
-    );
+    const partialMatch = normalizedHeaders.find((h) => {
+      if (fieldKey === 'logradouro' && (h.norm.includes('ida') || h.norm.includes('volta'))) {
+        return false;
+      }
+      return aliases.some((alias) => alias.length >= 3 && h.norm.includes(alias));
+    });
     if (partialMatch) {
       mapping[fieldKey] = partialMatch.raw;
     }
@@ -270,6 +298,8 @@ export function analyzeImportRows(params: {
     const bairro = getVal('bairro');
     const cidade = getVal('cidade');
     const cepRaw = getVal('cep');
+    const enderecoIdaRaw = getVal('enderecoIda');
+    const enderecoVoltaRaw = getVal('enderecoVolta');
     const anoLetivoRaw = getVal('anoLetivo');
 
     const rowErrors: string[] = [];
@@ -328,6 +358,24 @@ export function analyzeImportRows(params: {
     const segmento = segmentoRaw || inferSegmentoFromTurma(turma);
     const viagensIds = deriveDefaultViagensIds(segmento, turno, turma);
 
+    const cepFormatted = normalizeCep(cepRaw) || undefined;
+    const enderecoIdaResolved = resolveAlternativeAddressField(enderecoIdaRaw, {
+      logradouro,
+      numero,
+      complemento,
+      bairro,
+      cidade,
+      cep: cepFormatted,
+    });
+    const enderecoVoltaResolved = resolveAlternativeAddressField(enderecoVoltaRaw, {
+      logradouro,
+      numero,
+      complemento,
+      bairro,
+      cidade,
+      cep: cepFormatted,
+    });
+
     const parsed: ImportParsedRow = {
       linha: lineNumber,
       nome,
@@ -343,7 +391,9 @@ export function analyzeImportRows(params: {
       complemento: complemento || undefined,
       bairro: bairro || undefined,
       cidade,
-      cep: normalizeCep(cepRaw) || undefined,
+      cep: cepFormatted,
+      enderecoIda: enderecoIdaResolved || undefined,
+      enderecoVolta: enderecoVoltaResolved || undefined,
       anoLetivo: rowAnoLetivo,
     };
 

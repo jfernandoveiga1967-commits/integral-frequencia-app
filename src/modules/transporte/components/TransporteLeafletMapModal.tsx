@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { MapPin, RotateCcw, Check, X, Compass } from 'lucide-react';
+import { MapPin, RotateCcw, Check, X, Compass, Search, Loader2, AlertCircle } from 'lucide-react';
+import { UserProfile } from '../../../types';
+import { searchMapCenterViaServer } from '../services/transporteApiService';
 
 interface TransporteLeafletMapModalProps {
   isOpen: boolean;
@@ -11,19 +13,37 @@ interface TransporteLeafletMapModalProps {
   initialLng: number | null;
   schoolLat?: number | null;
   schoolLng?: number | null;
+  /** Texto inicial sugerido para a barra de busca no mapa (ex.: endereço cadastrado do aluno) */
+  defaultSearchQuery?: string;
+  currentUser?: UserProfile | null;
+  errorMessage?: string | null;
   /** Centro apenas visual quando o ponto ainda está vazio/pendente; não grava automaticamente */
   viewportFallbackLat?: number;
   viewportFallbackLng?: number;
   isSaving?: boolean;
-  onConfirm: (lat: number, lng: number) => Promise<void> | void;
+  onConfirm: (lat: number, lng: number) => Promise<boolean | void> | boolean | void;
   onClose: () => void;
 }
 
 const DEFAULT_VIEWPORT_LAT = -22.941382;
 const DEFAULT_VIEWPORT_LNG = -47.10197;
 
+function parseDirectCoords(input: string): { lat: number; lng: number } | null {
+  const match = input
+    .trim()
+    .match(/^(-?\d{1,2}(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:[.,]\d+)?)$/);
+  if (!match) return null;
+  const lat = Number(match[1].replace(',', '.'));
+  const lng = Number(match[2].replace(',', '.'));
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
 function createPinIcon(colorHex: string, label?: string): L.DivIcon {
-  const safeLabel = label ? `<span style="position:absolute;top:-22px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,0.25);">${label}</span>` : '';
+  const safeLabel = label
+    ? `<span style="position:absolute;top:-22px;left:50%;transform:translateX(-50%);background:#0f172a;color:#fff;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,0.25);">${label}</span>`
+    : '';
   return L.divIcon({
     className: 'transporte-custom-pin',
     html: `<div style="position:relative;width:28px;height:36px;display:flex;align-items:center;justify-content:center;">
@@ -46,6 +66,9 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   initialLng,
   schoolLat,
   schoolLng,
+  defaultSearchQuery = '',
+  currentUser,
+  errorMessage = null,
   viewportFallbackLat,
   viewportFallbackLng,
   isSaving = false,
@@ -55,6 +78,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const markerRef = useRef<L.Marker | null>(null);
+  const placeMarkerRef = useRef<((lat: number, lng: number) => void) | null>(null);
 
   const hasSavedPoint =
     typeof initialLat === 'number' &&
@@ -80,12 +104,19 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   const [selectedLng, setSelectedLng] = useState<number | null>(
     hasSavedPoint ? initialLng! : null
   );
+  const [searchQuery, setSearchQuery] = useState<string>(defaultSearchQuery);
+  const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setSelectedLat(hasSavedPoint ? initialLat! : null);
     setSelectedLng(hasSavedPoint ? initialLng! : null);
-  }, [isOpen, hasSavedPoint, initialLat, initialLng]);
+    setSearchQuery(defaultSearchQuery || '');
+    setSearchFeedback(null);
+    setModalError(null);
+  }, [isOpen, hasSavedPoint, initialLat, initialLng, defaultSearchQuery]);
 
   useEffect(() => {
     if (!isOpen || !containerRef.current) return;
@@ -116,8 +147,10 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     const placeOrMoveMarker = (lat: number, lng: number) => {
       const fixedLat = Number(lat.toFixed(6));
       const fixedLng = Number(lng.toFixed(6));
+      if (!Number.isFinite(fixedLat) || !Number.isFinite(fixedLng)) return;
       setSelectedLat(fixedLat);
       setSelectedLng(fixedLng);
+      setModalError(null);
 
       if (markerRef.current) {
         markerRef.current.setLatLng([fixedLat, fixedLng]);
@@ -136,6 +169,8 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
       }
     };
 
+    placeMarkerRef.current = placeOrMoveMarker;
+
     if (hasSavedPoint) {
       placeOrMoveMarker(initialLat!, initialLng!);
     }
@@ -152,6 +187,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
 
     return () => {
       clearTimeout(resizeTimer);
+      placeMarkerRef.current = null;
       markerRef.current = null;
       map.remove();
       mapRef.current = null;
@@ -160,7 +196,53 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
 
   if (!isOpen) return null;
 
+  const handleSearchMap = async () => {
+    const clean = searchQuery.trim();
+    if (clean.length < 3 || isSearching || isSaving) {
+      if (clean.length < 3) {
+        setModalError('Digite um endereço, CEP ou coordenadas (lat, lng) para buscar no mapa.');
+      }
+      return;
+    }
+
+    setModalError(null);
+    setSearchFeedback(null);
+
+    const directCoords = parseDirectCoords(clean);
+    if (directCoords) {
+      if (mapRef.current) {
+        mapRef.current.setView([directCoords.lat, directCoords.lng], 17);
+      }
+      placeMarkerRef.current?.(directCoords.lat, directCoords.lng);
+      setSearchFeedback(
+        `Mapa centralizado nas coordenadas ${directCoords.lat.toFixed(6)}, ${directCoords.lng.toFixed(6)}. Ajuste o pino se necessário e clique em Confirmar.`
+      );
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const found = await searchMapCenterViaServer({
+        queryText: clean,
+        currentUser,
+      });
+      if (mapRef.current) {
+        mapRef.current.setView([found.lat, found.lng], 17);
+      }
+      placeMarkerRef.current?.(found.lat, found.lng);
+      setSearchFeedback(`Localizado no mapa: ${found.label}. Arraste o pino para ajuste fino se desejar.`);
+    } catch (err: any) {
+      setModalError(
+        err?.message || 'Não foi possível localizar o endereço informado. Clique manualmente no mapa.'
+      );
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
   const handleReset = () => {
+    setModalError(null);
+    setSearchFeedback(null);
     if (hasSavedPoint && mapRef.current) {
       const lat = Number(initialLat!.toFixed(6));
       const lng = Number(initialLng!.toFixed(6));
@@ -176,10 +258,33 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     }
   };
 
+  const handleConfirmClick = async () => {
+    if (selectedLat === null || selectedLng === null || isSaving) return;
+    const latNum = Number(Number(selectedLat).toFixed(6));
+    const lngNum = Number(Number(selectedLng).toFixed(6));
+    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+      setModalError('Coordenadas selecionadas inválidas. Clique novamente no mapa.');
+      return;
+    }
+    setModalError(null);
+    try {
+      const res = await onConfirm(latNum, lngNum);
+      if (res === false) {
+        setModalError(
+          'Não foi possível confirmar no Firestore. Verifique os detalhes no aviso acima ou tente novamente.'
+        );
+      }
+    } catch (err: any) {
+      setModalError(err?.message || 'Não foi possível confirmar as coordenadas no Firestore.');
+    }
+  };
+
+  const displayedError = errorMessage || modalError;
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-      <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-4xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
-        <div className="px-4 sm:px-6 py-4 bg-slate-900 text-white flex items-start justify-between gap-3">
+      <div className="bg-white rounded-2xl border border-slate-200 w-full max-w-4xl max-h-[94vh] flex flex-col shadow-2xl overflow-hidden">
+        <div className="px-4 sm:px-6 py-3.5 bg-slate-900 text-white flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <MapPin className="w-4 h-4 text-indigo-400 shrink-0" />
@@ -200,11 +305,61 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
           </button>
         </div>
 
-        <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+        {/* Barra de busca por endereço / CEP / coordenadas */}
+        <div
+          role="search"
+          className="px-4 py-2.5 bg-white border-b border-slate-200 flex flex-col sm:flex-row sm:items-center gap-2"
+        >
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void handleSearchMap();
+                }
+              }}
+              placeholder="Buscar endereço, CEP (ex.: 13015-001) ou coordenadas (lat, lng)..."
+              className="w-full pl-9 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleSearchMap()}
+            disabled={isSearching || isSaving}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer shrink-0"
+          >
+            {isSearching ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Search className="w-3.5 h-3.5" />
+            )}
+            <span>{isSearching ? 'Buscando...' : 'Buscar no Mapa'}</span>
+          </button>
+        </div>
+
+        {searchFeedback && (
+          <div className="px-4 py-1.5 bg-emerald-50 border-b border-emerald-200 text-[11px] font-medium text-emerald-800">
+            {searchFeedback}
+          </div>
+        )}
+
+        {displayedError && (
+          <div className="px-4 py-2 bg-rose-50 border-b border-rose-200 flex items-center gap-2 text-xs font-medium text-rose-800">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{displayedError}</span>
+          </div>
+        )}
+
+        <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
           <div className="flex items-center gap-2">
             <Compass className="w-4 h-4 text-indigo-600 shrink-0" />
             <span>
-              Clique no mapa para marcar ou arraste o pino azul até o portão exato do endereço.
+              Busque acima, clique no mapa para marcar ou arraste o pino azul até o portão exato.
             </span>
           </div>
           <div className="font-mono tabular-nums text-slate-800 font-semibold">
@@ -214,11 +369,11 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
           </div>
         </div>
 
-        <div className="relative flex-1 min-h-[340px] sm:min-h-[430px] bg-slate-100">
-          <div ref={containerRef} className="w-full h-full min-h-[340px] sm:min-h-[430px]" />
+        <div className="relative flex-1 min-h-[320px] sm:min-h-[410px] bg-slate-100">
+          <div ref={containerRef} className="w-full h-full min-h-[320px] sm:min-h-[410px]" />
         </div>
 
-        <div className="px-4 sm:px-6 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-4 sm:px-6 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             onClick={handleReset}
@@ -241,11 +396,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
             <button
               type="button"
               disabled={isSaving || selectedLat === null || selectedLng === null}
-              onClick={() => {
-                if (selectedLat !== null && selectedLng !== null) {
-                  onConfirm(selectedLat, selectedLng);
-                }
-              }}
+              onClick={() => void handleConfirmClick()}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition-colors cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" />

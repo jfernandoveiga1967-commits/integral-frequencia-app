@@ -616,6 +616,40 @@ async function runTests() {
       status: 'APROVADO',
       detalhes: '585 registros divididos em 3 lotes [200, 200, 185] e geocodificação executada em segundo plano após confirmação do Firestore.',
     });
+
+    // Cenário 10: Endereços Alternativos Ida/Volta (importação + equivalência ao endereço principal)
+    const altCsv =
+      'Nome;Turma;Turno;Logradouro;Número;Cidade;CEP;Endereço Ida (Específico);Endereço Volta (Específico)\n' +
+      'Beatriz Souza;5º Ano A;manhã;Rua Barão de Jaguara;901;Campinas;13015-001;Rua Barão de Jaguara, 901;Rua Conceição, 220, Campinas\n';
+    const altBuf = new TextEncoder().encode(altCsv).buffer;
+    const altParsed = parseSpreadsheetBuffer(altBuf, 'alt_ida_volta.csv');
+    const altMapping = suggestColumnMapping(altParsed.headers);
+    assert.equal(altMapping.logradouro, 'Logradouro', 'Coluna Endereço Ida/Volta não pode sobrescrever logradouro');
+    assert.equal(altMapping.enderecoIda, 'Endereço Ida (Específico)');
+    assert.equal(altMapping.enderecoVolta, 'Endereço Volta (Específico)');
+
+    const altAnalysis = analyzeImportRows({
+      rows: altParsed.rows,
+      mapping: altMapping,
+      existingAlunos: [],
+    });
+    assert.equal(altAnalysis.validRows.length, 1);
+    assert.equal(
+      altAnalysis.validRows[0].enderecoIda,
+      undefined,
+      'Endereço Ida idêntico ao endereço principal deve assumir null/undefined'
+    );
+    assert.equal(
+      altAnalysis.validRows[0].enderecoVolta,
+      'Rua Conceição, 220, Campinas',
+      'Endereço Volta distinto deve ser preservado na importação'
+    );
+
+    resultsSummary.push({
+      cenario: '10. Endereços Alternativos Ida/Volta (CSV & Normalização)',
+      status: 'APROVADO',
+      detalhes: 'Colunas Endereço Ida/Volta (Específico) mapeadas corretamente sem conflito com Logradouro; equivalência ao residencial normalizada.',
+    });
   }
 
   console.log('\n=== RESULTADOS DA VALIDAÇÃO ETAPA 1 — TRANSPORTE ESCOLAR ===');

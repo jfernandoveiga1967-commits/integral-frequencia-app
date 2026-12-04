@@ -1052,6 +1052,8 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
         isOpen={showSchoolMapPicker}
         title="Selecionar Localização da Escola"
         subtitle={enderecoEscola || 'Posicione o pino sobre o portão de embarque/desembarque'}
+        defaultSearchQuery={enderecoEscola}
+        currentUser={currentUser}
         initialLat={parseOptionalNumber(schoolLat)}
         initialLng={parseOptionalNumber(schoolLng)}
         onConfirm={(lat, lng) => {

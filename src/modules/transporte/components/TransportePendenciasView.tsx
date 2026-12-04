@@ -11,6 +11,7 @@ import {
   TransporteAluno,
   TransporteConfig,
   TransporteEndereco,
+  TransporteEnderecoPrecisao,
   TransporteEnderecoStatus,
 } from '../types';
 import { geocodeAddressBatchViaServer } from '../services/transporteApiService';
@@ -18,9 +19,12 @@ import {
   adjustTransporteEnderecoManual,
   getActorLabel,
   saveTransporteAlunoComEndereco,
+  updateTransporteEnderecosBatch,
 } from '../services/transporteFirestoreService';
 import {
   DEFAULT_ANO_LETIVO_TRANSPORTE,
+  extractCepDigits,
+  formatMainAddressText,
   hasMinimumAddressForGeocoding,
   normalizeAnoLetivo,
   resolveAnoLetivoAtivo,
@@ -68,6 +72,13 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   } | null>(null);
   const [isSavingPin, setIsSavingPin] = useState(false);
   const [isSavingAddress, setIsSavingAddress] = useState(false);
+  const [isBatchProcessing, setIsBatchProcessing] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    processed: number;
+    total: number;
+    localized: number;
+    stillPending: number;
+  } | null>(null);
 
   useEffect(() => {
     if (prevAnoAtivoRef.current !== anoLetivoAtivo) {
@@ -129,13 +140,14 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
       });
   }, [alunos, enderecoByAlunoId, statusFilter, filterAnoLetivo, search]);
 
-  const handleConfirmManualPin = async (lat: number, lng: number) => {
-    if (!mapTarget) return;
+  const handleConfirmManualPin = async (lat: number, lng: number): Promise<boolean> => {
+    if (!mapTarget) return false;
     setIsSavingPin(true);
     try {
       const ok = await runConfirmedAction(
         async () => {
           await adjustTransporteEnderecoManual({
+            alunoId: mapTarget.aluno.id,
             enderecoAnterior: mapTarget.endereco,
             lat,
             lng,
@@ -151,6 +163,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
       if (ok) {
         setMapTarget(null);
       }
+      return ok;
     } finally {
       setIsSavingPin(false);
     }
@@ -161,11 +174,12 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
     endereco: TransporteEndereco
   ) => {
     const minCheck = hasMinimumAddressForGeocoding(endereco);
-    if (!minCheck.ok) {
+    const hasCep8 = extractCepDigits(endereco.cep).length === 8;
+    if (!minCheck.ok && !hasCep8) {
       await runConfirmedAction(
         async () => {
           throw new Error(
-            `${minCheck.reason}. Complete logradouro, número e cidade antes de consultar ou ajuste manualmente no mapa.`
+            `${minCheck.reason}. Complete logradouro, número e cidade (ou CEP válido) antes de consultar ou ajuste manualmente no mapa.`
           );
         },
         { errorMessage: `${minCheck.reason}. Complete o endereço ou posicione manualmente no mapa.` }
@@ -205,11 +219,18 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           );
         }
 
+        const updatedCidade =
+          item.status === 'localizado' && item.cidadeCorrigida
+            ? item.cidadeCorrigida
+            : endereco.cidade;
+
         const updatedEndereco: TransporteEndereco = {
           ...endereco,
+          cidade: updatedCidade,
           lat: item.lat,
           lng: item.lng,
           status: item.status,
+          precisao: item.precisao || (item.status === 'localizado' ? 'exata' : null),
           chaveCache: item.chaveCache,
           motivoPendencia: item.status === 'localizado' ? null : item.motivo || null,
           atualizadoEm: new Date().toISOString(),
@@ -239,11 +260,120 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
     );
   };
 
-  const statusBadge = (status: TransporteEnderecoStatus) => {
+  const pendingEligibleRows = useMemo(
+    () =>
+      rows.filter(
+        ({ endereco }) =>
+          endereco.status === 'pendente' &&
+          (hasMinimumAddressForGeocoding(endereco).ok ||
+            extractCepDigits(endereco.cep).length === 8)
+      ),
+    [rows]
+  );
+
+  const handleBatchReprocessPending = async () => {
+    if (isBatchProcessing || pendingEligibleRows.length === 0) return;
+    setIsBatchProcessing(true);
+    const total = pendingEligibleRows.length;
+    let processed = 0;
+    let localized = 0;
+    let stillPending = 0;
+    setBatchProgress({ processed: 0, total, localized: 0, stillPending: 0 });
+
+    try {
+      await runConfirmedAction(
+        async () => {
+          const CHUNK_SIZE = 15;
+          for (let i = 0; i < pendingEligibleRows.length; i += CHUNK_SIZE) {
+            const slice = pendingEligibleRows.slice(i, i + CHUNK_SIZE);
+            const geoRes = await geocodeAddressBatchViaServer({
+              currentUser,
+              chunkSize: CHUNK_SIZE,
+              enderecos: slice.map(({ aluno, endereco }) => ({
+                alunoId: aluno.id,
+                logradouro: endereco.logradouro,
+                numero: endereco.numero,
+                complemento: endereco.complemento,
+                bairro: endereco.bairro,
+                cidade: endereco.cidade,
+                cep: endereco.cep,
+                statusAtual: endereco.status,
+                latAtual: endereco.lat,
+                lngAtual: endereco.lng,
+                chaveCacheAtual: endereco.chaveCache,
+              })),
+            });
+
+            const byId = new Map(
+              geoRes.results.map((r) => [r.alunoId || '', r])
+            );
+            const updates: TransporteEndereco[] = [];
+            slice.forEach(({ aluno, endereco }) => {
+              const match = byId.get(aluno.id);
+              if (!match) {
+                stillPending += 1;
+                return;
+              }
+              if (match.status === 'localizado') {
+                localized += 1;
+              } else {
+                stillPending += 1;
+              }
+              updates.push({
+                ...endereco,
+                cidade:
+                  match.status === 'localizado' && match.cidadeCorrigida
+                    ? match.cidadeCorrigida
+                    : endereco.cidade,
+                lat: match.lat,
+                lng: match.lng,
+                status: match.status,
+                precisao:
+                  match.precisao || (match.status === 'localizado' ? 'exata' : null),
+                chaveCache: match.chaveCache || endereco.chaveCache,
+                motivoPendencia:
+                  match.status === 'localizado'
+                    ? null
+                    : match.motivo || endereco.motivoPendencia,
+                atualizadoEm: new Date().toISOString(),
+              });
+            });
+
+            if (updates.length > 0) {
+              await updateTransporteEnderecosBatch(updates);
+            }
+
+            processed += slice.length;
+            setBatchProgress({ processed, total, localized, stillPending });
+          }
+
+          await onDataUpdated();
+          return { total, localized, stillPending };
+        },
+        {
+          pendingMessage: `Reprocessando ${total} pendência(s) com regras RMC/condomínios e fallback em cascata (intervalo 350ms)...`,
+          successMessage: `Reprocessamento concluído: ${localized} localizado(s) e ${stillPending} mantido(s) como pendente(s).`,
+        }
+      );
+    } finally {
+      setIsBatchProcessing(false);
+    }
+  };
+
+  const statusBadge = (
+    status: TransporteEnderecoStatus,
+    precisao?: TransporteEnderecoPrecisao | null
+  ) => {
     if (status === 'localizado') {
+      const label =
+        precisao === 'condominio'
+          ? 'Localizado (Condomínio)'
+          : precisao === 'aproximada_cep'
+          ? 'Localizado (Aprox. CEP)'
+          : 'Localizado';
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
-          Localizado
+          {label}
         </span>
       );
     }
@@ -312,8 +442,50 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           >
             Todos Ativos
           </button>
+          <button
+            type="button"
+            disabled={isBatchProcessing || pendingEligibleRows.length === 0}
+            onClick={() => void handleBatchReprocessPending()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isBatchProcessing ? 'animate-spin' : ''}`} />
+            <span>
+              {isBatchProcessing
+                ? `Reprocessando (${batchProgress?.processed || 0}/${batchProgress?.total || pendingEligibleRows.length})...`
+                : `Reprocessar Pendentes em Lote (${pendingEligibleRows.length})`}
+            </span>
+          </button>
         </div>
       </div>
+
+      {batchProgress && (
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-800 tabular-nums">
+            <span>
+              {isBatchProcessing
+                ? 'Reprocessando pendências (RMC/CEP, condomínios e cascata)...'
+                : 'Reprocessamento em lote concluído'}
+            </span>
+            <span>
+              {batchProgress.processed} / {batchProgress.total} • Localizados:{' '}
+              <strong className="text-emerald-700">{batchProgress.localized}</strong> • Pendentes:{' '}
+              <strong className="text-amber-700">{batchProgress.stillPending}</strong>
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+            <div
+              className="h-full bg-indigo-600 transition-all duration-300"
+              style={{
+                width: `${
+                  batchProgress.total > 0
+                    ? Math.round((batchProgress.processed / batchProgress.total) * 100)
+                    : 100
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="px-1 flex items-center justify-between text-xs text-slate-500 tabular-nums">
         <span>
@@ -354,7 +526,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
                     </strong>{' '}
                     • {aluno.turma} • {aluno.turno}
                   </span>
-                  {statusBadge(endereco.status)}
+                  {statusBadge(endereco.status, endereco.precisao)}
                 </div>
 
                 <div className="text-xs text-slate-700">
@@ -594,6 +766,8 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
               } • ${mapTarget.endereco.cidade || ''}`
             : ''
         }
+        defaultSearchQuery={mapTarget ? formatMainAddressText(mapTarget.endereco) : ''}
+        currentUser={currentUser}
         initialLat={mapTarget?.endereco.lat ?? null}
         initialLng={mapTarget?.endereco.lng ?? null}
         schoolLat={config?.lat ?? null}

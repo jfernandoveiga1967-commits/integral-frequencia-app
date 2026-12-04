@@ -209,3 +209,181 @@ export function buildStudentDedupeKey(
   const year = normalizeAnoLetivo(anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
   return `${normalizeTextKey(nome)}__${normalizeTextKey(turma)}__${year}`;
 }
+
+export const RMC_MUNICIPALITIES_NORMALIZED = new Set<string>([
+  'americana',
+  'artur nogueira',
+  'campinas',
+  'cosmopolis',
+  'engenheiro coelho',
+  'holambra',
+  'hortolandia',
+  'indaiatuba',
+  'itatiba',
+  'jaguariuna',
+  'monte mor',
+  'morungaba',
+  'nova odessa',
+  'paulinia',
+  'pedreira',
+  'santa barbara d\'oeste',
+  'santa barbara doeste',
+  'santa barbara d oeste',
+  'santo antonio de posse',
+  'sumare',
+  'valinhos',
+  'vinhedo',
+]);
+
+export function isRmcCity(cityName?: string | null): boolean {
+  const norm = normalizeTextKey(cityName || '');
+  if (!norm) return false;
+  if (RMC_MUNICIPALITIES_NORMALIZED.has(norm)) return true;
+  for (const rmc of RMC_MUNICIPALITIES_NORMALIZED) {
+    if (norm === rmc || norm.includes(rmc)) return true;
+  }
+  return false;
+}
+
+export function extractCepDigits(raw?: string | null): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+export function formatMainAddressText(addr: {
+  logradouro?: string | null;
+  numero?: string | null;
+  complemento?: string | null;
+  bairro?: string | null;
+  cidade?: string | null;
+  cep?: string | null;
+}): string {
+  const streetPart = [
+    String(addr.logradouro || '').trim(),
+    String(addr.numero || '').trim(),
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const parts = [
+    streetPart,
+    String(addr.complemento || '').trim(),
+    String(addr.bairro || '').trim(),
+    String(addr.cidade || '').trim(),
+    normalizeCep(addr.cep) ? `CEP ${normalizeCep(addr.cep)}` : '',
+  ].filter(Boolean);
+  return parts.join(' - ');
+}
+
+/**
+ * Retorna null quando o endereço alternativo não foi informado ou é equivalente ao endereço principal.
+ */
+export function resolveAlternativeAddressField(
+  alternativeRaw: string | null | undefined,
+  baseAddr: {
+    logradouro?: string | null;
+    numero?: string | null;
+    complemento?: string | null;
+    bairro?: string | null;
+    cidade?: string | null;
+    cep?: string | null;
+  }
+): string | null {
+  const clean = String(alternativeRaw || '').trim();
+  if (!clean) return null;
+
+  const stripPunct = (v: string) =>
+    normalizeTextKey(v).replace(/[,.;:/-]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const normAlt = stripPunct(clean);
+  if (!normAlt) return null;
+
+  const mainFull = stripPunct(formatMainAddressText(baseAddr));
+  const mainStreetNum = stripPunct(
+    `${baseAddr.logradouro || ''} ${baseAddr.numero || ''}`
+  );
+  const mainStreetNumCity = stripPunct(
+    `${baseAddr.logradouro || ''} ${baseAddr.numero || ''} ${baseAddr.cidade || ''}`
+  );
+  const mainStreetNumBairroCity = stripPunct(
+    `${baseAddr.logradouro || ''} ${baseAddr.numero || ''} ${baseAddr.bairro || ''} ${baseAddr.cidade || ''}`
+  );
+
+  if (
+    (mainFull && normAlt === mainFull) ||
+    (mainStreetNum && normAlt === mainStreetNum) ||
+    (mainStreetNumCity && normAlt === mainStreetNumCity) ||
+    (mainStreetNumBairroCity && normAlt === mainStreetNumBairroCity)
+  ) {
+    return null;
+  }
+
+  return clean;
+}
+
+export function parseFreeformAddressForGeocode(
+  rawAddress: string,
+  fallbackCity: string = 'Campinas'
+): {
+  logradouro: string;
+  numero: string;
+  bairro: string;
+  cidade: string;
+  cep: string;
+} {
+  let remaining = String(rawAddress || '').trim();
+  let cep = '';
+
+  const cepMatch = remaining.match(/\b(\d{5})-?(\d{3})\b/);
+  if (cepMatch) {
+    cep = `${cepMatch[1]}-${cepMatch[2]}`;
+    remaining = remaining.replace(cepMatch[0], ' ').replace(/\bCEP\b/gi, ' ');
+  }
+
+  const segments = remaining
+    .split(/\s*[-–|]\s*|\s*,\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let logradouro = segments[0] || remaining;
+  let numero = '';
+  let bairro = '';
+  let cidade = String(fallbackCity || '').trim() || 'Campinas';
+
+  // Verifica se o primeiro segmento já traz "Rua X 123"
+  const inlineNum = logradouro.match(/^(.*?)\s+(\d+[A-Za-z]?)$/);
+  if (segments.length >= 2 && /^\d+[A-Za-z]?$/.test(segments[1])) {
+    numero = segments[1];
+    if (segments.length === 3) {
+      cidade = segments[2];
+    } else if (segments.length >= 4) {
+      bairro = segments[2];
+      cidade = segments[3];
+    }
+  } else if (inlineNum) {
+    logradouro = inlineNum[1].trim();
+    numero = inlineNum[2].trim();
+    if (segments.length === 2) {
+      cidade = segments[1];
+    } else if (segments.length >= 3) {
+      bairro = segments[1];
+      cidade = segments[2];
+    }
+  } else if (segments.length >= 2) {
+    // Tenta localizar número em qualquer outro segmento
+    const numIdx = segments.findIndex((s, i) => i > 0 && /^\d+[A-Za-z]?$/.test(s));
+    if (numIdx > 0) {
+      numero = segments[numIdx];
+      if (segments[numIdx + 1]) cidade = segments[numIdx + 1];
+    } else {
+      cidade = segments[segments.length - 1] || cidade;
+    }
+  }
+
+  return {
+    logradouro: logradouro.trim(),
+    numero: numero.trim() || 's/n',
+    bairro: bairro.trim(),
+    cidade: cidade.trim(),
+    cep,
+  };
+}
+
