@@ -48,7 +48,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     regraAlunosAtendidos: {
       turnos: ['manhã'],
       segmentos: ['Infantil', 'Fundamental I', 'Fundamental II'],
-      descricao: 'Entrega alunos da manhã',
+      descricao: 'Ida da manhã (exceto Integral e Ensino Médio)',
     },
   },
   {
@@ -61,7 +61,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     regraAlunosAtendidos: {
       turnos: ['tarde'],
       segmentos: ['Infantil', 'Fundamental I', 'Fundamental II'],
-      descricao: 'Recolhe alunos da tarde',
+      descricao: 'Recolhe alunos vinculados à Ida das 12:00 (Tarde)',
     },
   },
   {
@@ -74,7 +74,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     regraAlunosAtendidos: {
       turnos: ['manhã'],
       segmentos: ['EM'],
-      descricao: 'Entrega alunos do EM',
+      descricao: 'Ensino Médio (1ª, 2ª e 3ª Série EM, exceto Integral)',
     },
   },
   {
@@ -87,7 +87,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     regraAlunosAtendidos: {
       turnos: ['tarde', 'integral'],
       segmentos: ['Infantil', 'Fundamental I', 'Fundamental II', 'EM'],
-      descricao: 'Entrega alunos da tarde e do Integral',
+      descricao: 'Integral + Ida das 12:00 (Tarde)',
     },
   },
 ];
@@ -107,9 +107,200 @@ export function isSegmentoEnsinoMedio(segmento: string, turma?: string): boolean
   return (
     normSeg === 'em' ||
     normSeg.includes('medio') ||
-    /\b(1|2|3)[ºo°]?\s*(serie|ano)?\s*em\b/.test(normTurma) ||
+    /\b(1|2|3)[ªºo°a]?\s*(serie|ano)?\s*em\b/.test(normSeg) ||
+    /\b(1|2|3)[ªºo°a]?\s*(serie|ano)?\s*em\b/.test(normTurma) ||
     normTurma.includes('ensino medio')
   );
+}
+
+export type ReturnTripKind = 'volta_1200' | 'volta_1330' | 'volta_1800';
+export type IdaTripKind = 'ida_manha' | 'ida_1200';
+
+export function classifyIdaTripKind(viagem: {
+  id?: string;
+  nome?: string;
+  sentido?: string;
+}): IdaTripKind | null {
+  if (viagem.sentido === 'volta') return null;
+  const idNorm = normalizeTextKey(viagem.id || '');
+  const nameNorm = normalizeTextKey(viagem.nome || '');
+  if (idNorm.includes('ida_1200') || nameNorm.includes('ida das 12')) {
+    return 'ida_1200';
+  }
+  if (idNorm.includes('ida_manha') || nameNorm.includes('ida da manha')) {
+    return 'ida_manha';
+  }
+  return null;
+}
+
+export function classifyReturnTripKind(viagem: {
+  id?: string;
+  nome?: string;
+  sentido?: string;
+}): ReturnTripKind | null {
+  if (viagem.sentido === 'ida') return null;
+  const idNorm = normalizeTextKey(viagem.id || '');
+  const nameNorm = normalizeTextKey(viagem.nome || '');
+  if (
+    idNorm.includes('volta_1800') ||
+    nameNorm.includes('18:00') ||
+    nameNorm.includes('volta das 18')
+  ) {
+    return 'volta_1800';
+  }
+  if (
+    idNorm.includes('volta_1330') ||
+    nameNorm.includes('13:30') ||
+    nameNorm.includes('volta das 13')
+  ) {
+    return 'volta_1330';
+  }
+  if (
+    idNorm.includes('volta_1200') ||
+    nameNorm.includes('12:00') ||
+    nameNorm.includes('volta das 12')
+  ) {
+    return 'volta_1200';
+  }
+  return null;
+}
+
+function isAnyReturnTripId(
+  viagemId: string,
+  allViagens: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'>[] = DEFAULT_TRANSPORTE_VIAGENS
+): boolean {
+  const matched = allViagens.find((v) => v.id === viagemId);
+  if (matched) {
+    return matched.sentido === 'volta' || classifyReturnTripKind(matched) !== null;
+  }
+  return classifyReturnTripKind({ id: viagemId, nome: viagemId }) !== null;
+}
+
+function hasIdaTripKind(
+  viagensIds: string[],
+  kind: IdaTripKind,
+  allViagens: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'>[] = DEFAULT_TRANSPORTE_VIAGENS
+): boolean {
+  return viagensIds.some((id) => {
+    const matched = allViagens.find((v) => v.id === id);
+    if (matched) {
+      return classifyIdaTripKind(matched) === kind;
+    }
+    return classifyIdaTripKind({ id, nome: id }) === kind;
+  });
+}
+
+export function getTripEligibilityRuleDescription(
+  viagem: Pick<TransporteViagem, 'id' | 'nome' | 'sentido' | 'regraAlunosAtendidos'>
+): string {
+  const returnKind = classifyReturnTripKind(viagem);
+  if (returnKind === 'volta_1800') {
+    return 'Integral + Ida das 12:00 (Tarde)';
+  }
+  if (returnKind === 'volta_1330') {
+    return 'Ensino Médio (exceto Integral)';
+  }
+  if (returnKind === 'volta_1200') {
+    return 'Ida da manhã (exceto Integral e EM)';
+  }
+  const idaKind = classifyIdaTripKind(viagem);
+  if (idaKind === 'ida_manha') {
+    return 'Manhã, EM e Integral';
+  }
+  if (idaKind === 'ida_1200') {
+    return 'Turno da tarde (Ida das 12:00)';
+  }
+  return viagem.regraAlunosAtendidos?.descricao || 'Vínculo direto na ficha';
+}
+
+export function evaluateStudentTripEligibility(
+  aluno: {
+    ativo?: boolean;
+    usaTransporte?: boolean;
+    segmento?: string;
+    turma?: string;
+    turno?: TransporteTurno;
+    viagensIds?: string[];
+    viagensManualOverride?: boolean;
+  },
+  viagem: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'>,
+  allViagens: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'>[] = DEFAULT_TRANSPORTE_VIAGENS
+): {
+  eligible: boolean;
+  viaManualOverride: boolean;
+} {
+  if (!aluno.ativo || !aluno.usaTransporte) {
+    return { eligible: false, viaManualOverride: false };
+  }
+
+  const viagensIds = Array.isArray(aluno.viagensIds) ? aluno.viagensIds : [];
+  const returnKind = classifyReturnTripKind(viagem);
+
+  // Para viagens de Ida ou viagens customizadas sem regra especial de Volta
+  if (!returnKind) {
+    if (viagensIds.includes(viagem.id)) {
+      return {
+        eligible: true,
+        viaManualOverride: Boolean(aluno.viagensManualOverride),
+      };
+    }
+    const idaKind = classifyIdaTripKind(viagem);
+    if (idaKind && hasIdaTripKind(viagensIds, idaKind, allViagens)) {
+      return {
+        eligible: true,
+        viaManualOverride: Boolean(aluno.viagensManualOverride),
+      };
+    }
+    return { eligible: false, viaManualOverride: false };
+  }
+
+  // Override manual explícito na ficha do aluno sempre prevalece nas viagens de Volta
+  if (aluno.viagensManualOverride === true) {
+    return {
+      eligible: viagensIds.includes(viagem.id),
+      viaManualOverride: true,
+    };
+  }
+
+  // Verifica se o aluno possui transporte de volta habilitado (ao menos uma viagem de volta ativa na ficha)
+  const hasAnyVoltaEnabled = viagensIds.some((id) =>
+    isAnyReturnTripId(id, allViagens)
+  );
+  if (!hasAnyVoltaEnabled) {
+    return { eligible: false, viaManualOverride: false };
+  }
+
+  const normSeg = normalizeTextKey(aluno.segmento || '');
+  const isIntegral =
+    aluno.turno === 'integral' || normSeg.includes('integral');
+  const isEM = isSegmentoEnsinoMedio(aluno.segmento || '', aluno.turma);
+  const hasIda1200 =
+    hasIdaTripKind(viagensIds, 'ida_1200', allViagens) ||
+    aluno.turno === 'tarde';
+  const hasIdaManha =
+    hasIdaTripKind(viagensIds, 'ida_manha', allViagens) ||
+    (!hasIdaTripKind(viagensIds, 'ida_1200', allViagens) &&
+      (aluno.turno === 'manhã' || aluno.turno === 'integral'));
+
+  if (returnKind === 'volta_1800') {
+    return {
+      eligible: isIntegral || hasIda1200,
+      viaManualOverride: false,
+    };
+  }
+
+  if (returnKind === 'volta_1330') {
+    return {
+      eligible: isEM && !isIntegral,
+      viaManualOverride: false,
+    };
+  }
+
+  // volta_1200: vinculados à Ida da manhã que NÃO sejam do Integral e NÃO sejam do Ensino Médio
+  return {
+    eligible: hasIdaManha && !isIntegral && !isEM,
+    viaManualOverride: false,
+  };
 }
 
 export function deriveDefaultViagensIds(

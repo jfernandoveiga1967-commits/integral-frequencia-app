@@ -36,6 +36,7 @@ import {
 import {
   MAX_SCHOOL_RADIUS_KM,
   ROUTE_VEHICLE_COLORS,
+  buildIdaOriginMapForYear,
   extractEligibleStudentsForTrip,
   isValidCoordPair,
   recalculateRouteMetrics,
@@ -58,6 +59,7 @@ import {
 } from '../services/transporteFirestoreService';
 import {
   formatMainAddressText,
+  getTripEligibilityRuleDescription,
   normalizeAnoLetivo,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
@@ -146,6 +148,14 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   const [manifestModalRota, setManifestModalRota] = useState<TransporteRota | null>(
     null
   );
+  const [isPrintingManifest, setIsPrintingManifest] = useState<boolean>(false);
+  const [exportingPdfRotaId, setExportingPdfRotaId] = useState<string | null>(
+    null
+  );
+  const [manifestActionNotice, setManifestActionNotice] = useState<{
+    type: 'info' | 'error';
+    text: string;
+  } | null>(null);
   const [routePathsById, setRoutePathsById] = useState<
     Record<string, Array<[number, number]>>
   >({});
@@ -229,6 +239,31 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     [activeVeiculos]
   );
 
+  const tripEligibilityByViagemId = useMemo(() => {
+    const escolaCoord =
+      config && isValidCoordPair(config.lat, config.lng)
+        ? { lat: config.lat, lng: config.lng }
+        : null;
+    const map = new Map<
+      string,
+      ReturnType<typeof extractEligibleStudentsForTrip>
+    >();
+    viagens.forEach((v) => {
+      map.set(
+        v.id,
+        extractEligibleStudentsForTrip({
+          anoLetivo: anoLetivoAtivo,
+          viagem: v,
+          alunos,
+          enderecos,
+          escola: escolaCoord,
+          allViagens: viagens,
+        })
+      );
+    });
+    return map;
+  }, [anoLetivoAtivo, viagens, alunos, enderecos, config]);
+
   const tripEligibility = useMemo(() => {
     if (!selectedViagem) {
       return {
@@ -238,17 +273,30 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         totalVinculadosViagem: 0,
       };
     }
-    return extractEligibleStudentsForTrip({
-      anoLetivo: anoLetivoAtivo,
-      viagem: selectedViagem,
-      alunos,
-      enderecos,
-      escola:
-        config && isValidCoordPair(config.lat, config.lng)
-          ? { lat: config.lat, lng: config.lng }
-          : null,
-    });
-  }, [anoLetivoAtivo, selectedViagem, alunos, enderecos, config]);
+    return (
+      tripEligibilityByViagemId.get(selectedViagem.id) || {
+        eligible: [],
+        semCoordenadas: [],
+        outliersBloqueados: [],
+        totalVinculadosViagem: 0,
+      }
+    );
+  }, [selectedViagem, tripEligibilityByViagemId]);
+
+  const rotasIdaAnoAtivo = useMemo(
+    () =>
+      rotas.filter(
+        (r) =>
+          r.sentido === 'ida' &&
+          normalizeAnoLetivo(r.anoLetivo, anoLetivoAtivo) === anoLetivoAtivo
+      ),
+    [rotas, anoLetivoAtivo]
+  );
+
+  const idaOriginByAlunoId = useMemo(
+    () => buildIdaOriginMapForYear(rotasIdaAnoAtivo, anoLetivoAtivo),
+    [rotasIdaAnoAtivo, anoLetivoAtivo]
+  );
 
   const alunoById = useMemo(() => {
     const map = new Map<string, TransporteAluno>();
@@ -647,6 +695,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             tempoMaximoAlunoNoVeiculoMin: config.tempoMaximoAlunoNoVeiculoMin,
           },
           rotasTravadas: lockedForTrip,
+          rotasIda: selectedViagem.sentido === 'volta' ? rotasIdaAnoAtivo : [],
         },
         currentUser,
       });
@@ -879,10 +928,21 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       tempoParadaPorAlunoMin: config?.tempoParadaPorAlunoMin,
     });
 
+    const updatedStop: TransporteRotaParada = movingStop.idaVeiculoId
+      ? {
+          ...movingStop,
+          manteveVeiculoIda: movingStop.idaVeiculoId === targetRota.veiculoId,
+          motivoRealocacaoVolta:
+            movingStop.idaVeiculoId === targetRota.veiculoId
+              ? null
+              : 'Transferência manual',
+        }
+      : movingStop;
+
     const updatedTarget = recalculateRouteMetrics({
       rota: {
         ...targetRota,
-        paradas: [...targetRota.paradas, movingStop],
+        paradas: [...targetRota.paradas, updatedStop],
       },
       viagem: selectedViagem,
       tempoParadaPorAlunoMin: config?.tempoParadaPorAlunoMin,
@@ -935,6 +995,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     }
 
     setLocalError(null);
+    const idaOrigin =
+      selectedViagem.sentido === 'volta'
+        ? idaOriginByAlunoId.get(studentItem.aluno.id)
+        : undefined;
     const newStop: TransporteRotaParada = {
       ordem: targetRota.paradas.length + 1,
       alunoId: studentItem.aluno.id,
@@ -952,6 +1016,18 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       distanciaAnteriorKm: 0,
       tempoDeslocamentoMin: 0,
       horarioPrevisto: '00:00',
+      ...(idaOrigin
+        ? {
+            idaVeiculoId: idaOrigin.veiculoId,
+            idaVeiculoIdentificacao: idaOrigin.veiculoIdentificacao,
+            idaCondutorNome: idaOrigin.condutorNome || null,
+            manteveVeiculoIda: idaOrigin.veiculoId === targetRota.veiculoId,
+            motivoRealocacaoVolta:
+              idaOrigin.veiculoId === targetRota.veiculoId
+                ? null
+                : 'Alocação manual',
+          }
+        : {}),
     };
 
     const updatedTarget = recalculateRouteMetrics({
@@ -981,9 +1057,24 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     );
   };
 
-  const handleExportManifestPdf = (rota: TransporteRota) => {
+  const buildManifestFileName = (rota: TransporteRota): string => {
+    const sanitizeSlug = (val: string, fallback: string) => {
+      const cleaned = String(val || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      return cleaned || fallback;
+    };
+    const veicSlug = sanitizeSlug(rota.veiculoIdentificacao, 'Veiculo');
+    const viagemSlug = sanitizeSlug(rota.viagemNome || rota.viagemId, 'Viagem');
+    return `Folha_de_Bordo_${veicSlug}_${viagemSlug}.pdf`;
+  };
+
+  const buildManifestPdfDocument = (rota: TransporteRota): jsPDF => {
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
     const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
 
     doc.setFillColor(15, 23, 42);
     doc.rect(0, 0, pageW, 24, 'F');
@@ -1036,7 +1127,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       p.responsavelNome
         ? `${p.responsavelNome}${p.responsavelTelefone ? ` (${p.responsavelTelefone})` : ''}`
         : p.responsavelTelefone || '—',
-      `${p.distanciaAnteriorKm.toFixed(2)} km`,
+      '[   ]',
+      '[   ]',
+      '[   ]',
     ]);
 
     const runAutoTable: any = (autoTable as any)?.default || autoTable;
@@ -1050,13 +1143,15 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           'Turma',
           'Endereço da Parada',
           'Responsável / Telefone',
-          'Trecho',
+          'Embarque',
+          'Desemb.',
+          'Falta',
         ],
       ],
       body: rows,
       styles: {
-        fontSize: 8.5,
-        cellPadding: 2.2,
+        fontSize: 8.2,
+        cellPadding: 2.1,
         textColor: [30, 41, 59],
       },
       headStyles: {
@@ -1065,22 +1160,145 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         fontStyle: 'bold',
       },
       columnStyles: {
-        0: { halign: 'center', cellWidth: 10 },
-        1: { halign: 'center', cellWidth: 18 },
-        2: { cellWidth: 50 },
-        3: { cellWidth: 26 },
-        4: { cellWidth: 96 },
-        5: { cellWidth: 48 },
-        6: { halign: 'right', cellWidth: 20 },
+        0: { halign: 'center', cellWidth: 9 },
+        1: { halign: 'center', cellWidth: 16 },
+        2: { cellWidth: 46 },
+        3: { cellWidth: 24 },
+        4: { cellWidth: 82 },
+        5: { cellWidth: 44 },
+        6: { halign: 'center', cellWidth: 16 },
+        7: { halign: 'center', cellWidth: 18 },
+        8: { halign: 'center', cellWidth: 14 },
       },
       alternateRowStyles: { fillColor: [248, 250, 252] },
     });
 
-    const slugVeic = rota.veiculoIdentificacao
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_');
-    const slugViagem = rota.viagemId.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    doc.save(`folha_bordo_${slugVeic}_${slugViagem}_${rota.anoLetivo}.pdf`);
+    const lastAutoY = Number((doc as any).lastAutoTable?.finalY || 56);
+    let sigY = lastAutoY + 14;
+    if (sigY + 18 > pageH - 10) {
+      doc.addPage();
+      sigY = 28;
+    }
+
+    doc.setDrawColor(100, 116, 139);
+    doc.setLineWidth(0.35);
+    doc.line(14, sigY, 108, sigY);
+    doc.line(118, sigY, 212, sigY);
+    doc.line(222, sigY, pageW - 14, sigY);
+
+    doc.setFontSize(8.5);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(51, 65, 85);
+    doc.text(
+      `Assinatura do Condutor (${rota.condutorNome || 'Condutor'})`,
+      14,
+      sigY + 4.5
+    );
+    doc.text(
+      `Assinatura do Monitor / Conferência (${rota.monitorNome || 'Monitor'})`,
+      118,
+      sigY + 4.5
+    );
+    doc.text('Data: ____/____/______', 222, sigY + 4.5);
+
+    return doc;
+  };
+
+  const triggerBlobDownload = (blobUrl: string, fileName: string) => {
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const handleExportManifestPdf = (rota: TransporteRota) => {
+    if (exportingPdfRotaId) return;
+    setExportingPdfRotaId(rota.id);
+    setManifestActionNotice(null);
+    let blobUrl: string | null = null;
+    try {
+      const doc = buildManifestPdfDocument(rota);
+      const fileName = buildManifestFileName(rota);
+      const pdfBlob = doc.output('blob');
+      blobUrl = URL.createObjectURL(pdfBlob);
+      triggerBlobDownload(blobUrl, fileName);
+      if (manifestModalRota?.id === rota.id) {
+        setManifestActionNotice({
+          type: 'info',
+          text: `PDF "${fileName}" baixado com sucesso!`,
+        });
+      }
+    } catch (err: any) {
+      const msg =
+        err?.message || 'Não foi possível gerar o arquivo PDF da Folha de Bordo.';
+      setLocalError(msg);
+      setManifestActionNotice({ type: 'error', text: msg });
+    } finally {
+      if (blobUrl) {
+        const urlToRevoke = blobUrl;
+        setTimeout(() => URL.revokeObjectURL(urlToRevoke), 15000);
+      }
+      setExportingPdfRotaId(null);
+    }
+  };
+
+  const handlePrintManifest = (rota: TransporteRota) => {
+    if (isPrintingManifest) return;
+    setIsPrintingManifest(true);
+    setManifestActionNotice(null);
+    let blobUrl: string | null = null;
+    let openedNewTab = false;
+    try {
+      const doc = buildManifestPdfDocument(rota);
+      const fileName = buildManifestFileName(rota);
+      const pdfBlob = doc.output('blob');
+      blobUrl = URL.createObjectURL(pdfBlob);
+
+      let popup: Window | null = null;
+      try {
+        popup = window.open(blobUrl, '_blank');
+        if (popup) {
+          try {
+            popup.opener = null;
+          } catch {
+            // ignore cross-origin/sandbox restriction
+          }
+        }
+      } catch {
+        popup = null;
+      }
+
+      if (popup && !popup.closed) {
+        openedNewTab = true;
+        setManifestActionNotice({
+          type: 'info',
+          text: 'Folha de Bordo gerada em PDF e aberta em nova aba para visualização e impressão.',
+        });
+      } else {
+        triggerBlobDownload(blobUrl, fileName);
+        setManifestActionNotice({
+          type: 'info',
+          text: 'PDF gerado e baixado! Abra o arquivo para imprimir.',
+        });
+      }
+    } catch (err: any) {
+      const msg =
+        err?.message ||
+        'Não foi possível gerar o PDF para impressão da Folha de Bordo.';
+      setManifestActionNotice({ type: 'error', text: msg });
+    } finally {
+      if (blobUrl) {
+        const urlToRevoke = blobUrl;
+        setTimeout(
+          () => URL.revokeObjectURL(urlToRevoke),
+          openedNewTab ? 60000 : 15000
+        );
+      }
+      setIsPrintingManifest(false);
+    }
   };
 
   const targetVehicleOptionsGlobal = buildTargetOptions();
@@ -1143,33 +1361,56 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               viagem.sentido === 'ida'
                 ? viagem.horarioLimiteChegada || '07:10'
                 : viagem.horarioSaidaEscola || '12:00';
+            const summary = tripEligibilityByViagemId.get(viagem.id);
+            const eligibleCount = summary ? summary.eligible.length : 0;
+            const totalVinculados = summary ? summary.totalVinculadosViagem : 0;
+            const ruleDescription = getTripEligibilityRuleDescription(viagem);
             return (
               <button
                 key={viagem.id}
                 type="button"
                 onClick={() => setSelectedViagemId(viagem.id)}
-                className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                className={`text-left p-3 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
                   isSelected
                     ? 'bg-slate-900 border-slate-900 text-white'
                     : 'bg-slate-50/80 border-slate-200 text-slate-800 hover:bg-white hover:border-slate-300'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold truncate">{viagem.nome}</span>
-                  <span
-                    className={`font-mono tabular-nums text-[11px] font-bold shrink-0 ${
-                      isSelected ? 'text-amber-300' : 'text-indigo-600'
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold truncate">{viagem.nome}</span>
+                    <span
+                      className={`font-mono tabular-nums text-[11px] font-bold shrink-0 ${
+                        isSelected ? 'text-amber-300' : 'text-indigo-600'
+                      }`}
+                    >
+                      {horario}
+                    </span>
+                  </div>
+                  <div
+                    className={`mt-1 text-[11px] leading-snug ${
+                      isSelected ? 'text-slate-300' : 'text-slate-600'
                     }`}
                   >
-                    {horario}
-                  </span>
+                    {ruleDescription}
+                  </div>
                 </div>
-                <div
-                  className={`mt-1 text-[11px] ${
-                    isSelected ? 'text-slate-300' : 'text-slate-500'
-                  }`}
-                >
-                  {viagem.sentido === 'ida' ? 'Recolha → Escola' : 'Escola → Entrega'}
+                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-current/10 text-[11px]">
+                  <span
+                    className={
+                      isSelected ? 'text-slate-400' : 'text-slate-500'
+                    }
+                  >
+                    {viagem.sentido === 'ida' ? 'Recolha → Escola' : 'Escola → Entrega'}
+                  </span>
+                  <span
+                    className={`font-mono tabular-nums font-bold ${
+                      isSelected ? 'text-emerald-300' : 'text-slate-800'
+                    }`}
+                    title={`${eligibleCount} com endereço válido de ${totalVinculados} elegíveis pela regra`}
+                  >
+                    {totalVinculados} elegíveis
+                  </span>
                 </div>
               </button>
             );
@@ -1793,7 +2034,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
 
                       <button
                         type="button"
-                        onClick={() => setManifestModalRota(rota)}
+                        onClick={() => {
+                          setManifestActionNotice(null);
+                          setManifestModalRota(rota);
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Printer className="w-3.5 h-3.5" />
@@ -1802,11 +2046,14 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
 
                       <button
                         type="button"
+                        disabled={exportingPdfRotaId === rota.id}
                         onClick={() => handleExportManifestPdf(rota)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <FileDown className="w-3.5 h-3.5" />
-                        <span>PDF</span>
+                        <span>
+                          {exportingPdfRotaId === rota.id ? 'Gerando...' : 'PDF'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1886,8 +2133,41 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                                 {parada.horarioPrevisto}
                               </td>
                               <td className="py-2.5 px-3">
-                                <div className="font-bold text-slate-900">
-                                  {parada.alunoNome}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-slate-900">
+                                    {parada.alunoNome}
+                                  </span>
+                                  {rota.sentido === 'volta' &&
+                                    parada.manteveVeiculoIda === true && (
+                                      <span
+                                        title={
+                                          parada.idaCondutorNome
+                                            ? `Condutor na Ida: ${parada.idaCondutorNome}`
+                                            : 'Manteve o mesmo veículo/condutor da Ida'
+                                        }
+                                        className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold whitespace-nowrap"
+                                      >
+                                        Mesmo condutor/van da Ida
+                                      </span>
+                                    )}
+                                  {rota.sentido === 'volta' &&
+                                    parada.manteveVeiculoIda === false &&
+                                    parada.idaVeiculoIdentificacao && (
+                                      <span
+                                        title={`Veículo original na Ida: ${parada.idaVeiculoIdentificacao}${
+                                          parada.idaCondutorNome
+                                            ? ` (${parada.idaCondutorNome})`
+                                            : ''
+                                        }`}
+                                        className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold whitespace-nowrap"
+                                      >
+                                        Realocado (Ida: {parada.idaVeiculoIdentificacao}
+                                        {parada.motivoRealocacaoVolta
+                                          ? ` · ${parada.motivoRealocacaoVolta}`
+                                          : ''}
+                                        )
+                                      </span>
+                                    )}
                                 </div>
                                 <div className="text-[11px] text-slate-500">
                                   {parada.turma}
@@ -1975,11 +2255,11 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         </div>
       )}
 
-      {/* Modal de Visualização / Impressão da Folha de Bordo (sem window.open) */}
+      {/* Modal de Visualização / Impressão da Folha de Bordo via Blob PDF */}
       {manifestModalRota && (
-        <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 print:static print:bg-white print:p-0">
-          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl print:shadow-none print:border-0 print:max-h-none">
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3 print:hidden">
+        <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h4 className="text-sm sm:text-base font-bold truncate">
                   Folha de Bordo — {manifestModalRota.veiculoIdentificacao}
@@ -1991,23 +2271,36 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={
+                    exportingPdfRotaId === manifestModalRota.id || isPrintingManifest
+                  }
                   onClick={() => handleExportManifestPdf(manifestModalRota)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                 >
                   <FileDown className="w-3.5 h-3.5" />
-                  <span>Baixar PDF</span>
+                  <span>
+                    {exportingPdfRotaId === manifestModalRota.id
+                      ? 'Gerando...'
+                      : 'Baixar PDF'}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-slate-900 hover:bg-slate-100 text-xs font-bold cursor-pointer"
+                  disabled={
+                    isPrintingManifest || exportingPdfRotaId === manifestModalRota.id
+                  }
+                  onClick={() => handlePrintManifest(manifestModalRota)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-slate-900 hover:bg-slate-100 disabled:opacity-60 text-xs font-bold cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Imprimir</span>
+                  <span>{isPrintingManifest ? 'Gerando PDF...' : 'Imprimir'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setManifestModalRota(null)}
+                  onClick={() => {
+                    setManifestActionNotice(null);
+                    setManifestModalRota(null);
+                  }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
                   aria-label="Fechar folha de bordo"
                 >
@@ -2015,6 +2308,26 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                 </button>
               </div>
             </div>
+
+            {manifestActionNotice && (
+              <div
+                className={`px-5 py-2.5 border-b text-xs font-semibold flex items-center justify-between gap-2 ${
+                  manifestActionNotice.type === 'error'
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                }`}
+              >
+                <span>{manifestActionNotice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setManifestActionNotice(null)}
+                  className="p-0.5 rounded hover:bg-black/5 cursor-pointer"
+                  aria-label="Fechar aviso"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
 
             <div className="p-5 overflow-y-auto space-y-4 text-xs text-slate-800">
               <div className="border-b border-slate-200 pb-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
@@ -2073,7 +2386,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                     <th className="py-2 px-2">Turma</th>
                     <th className="py-2 px-2">Endereço da Parada</th>
                     <th className="py-2 px-2">Responsável / Contato</th>
-                    <th className="py-2 px-2 w-20 text-center">Embarque</th>
+                    <th className="py-2 px-2 w-16 text-center">Embarque</th>
+                    <th className="py-2 px-2 w-16 text-center">Desemb.</th>
+                    <th className="py-2 px-2 w-14 text-center">Falta</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
@@ -2098,10 +2413,29 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                       <td className="py-2 px-2 text-center font-mono text-slate-400">
                         [ &nbsp; ]
                       </td>
+                      <td className="py-2 px-2 text-center font-mono text-slate-400">
+                        [ &nbsp; ]
+                      </td>
+                      <td className="py-2 px-2 text-center font-mono text-slate-400">
+                        [ &nbsp; ]
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+
+              <div className="pt-8 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-6 text-[11px] text-slate-600">
+                <div className="pt-6 border-t border-slate-400">
+                  Assinatura do Condutor ({manifestModalRota.condutorNome || 'Condutor'})
+                </div>
+                <div className="pt-6 border-t border-slate-400">
+                  Assinatura do Monitor / Conferência (
+                  {manifestModalRota.monitorNome || 'Monitor'})
+                </div>
+                <div className="pt-6 border-t border-slate-400">
+                  Data: ____/____/______
+                </div>
+              </div>
             </div>
           </div>
         </div>

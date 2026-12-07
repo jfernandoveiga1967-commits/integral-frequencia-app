@@ -20,6 +20,7 @@ export interface TransporteAluno {
   turno: TransporteTurno;
   usaTransporte: boolean;
   viagensIds: string[];
+  viagensManualOverride?: boolean;
   responsavelNome?: string;
   responsavelTelefone?: string;
   enderecoIda?: string | null;
@@ -219,6 +220,11 @@ export interface TransporteRotaParada {
   distanciaAnteriorKm: number;
   tempoDeslocamentoMin: number;
   horarioPrevisto: string;
+  idaVeiculoId?: string | null;
+  idaVeiculoIdentificacao?: string | null;
+  idaCondutorNome?: string | null;
+  manteveVeiculoIda?: boolean | null;
+  motivoRealocacaoVolta?: string | null;
 }
 
 export interface TransporteRotaExcedente {
@@ -296,6 +302,7 @@ export interface RoteirizacaoOptimizeRequest {
     tempoMaximoAlunoNoVeiculoMin?: number | null;
   };
   rotasTravadas?: TransporteRota[];
+  rotasIda?: TransporteRota[];
 }
 
 export interface RoteirizacaoOptimizeResponse {

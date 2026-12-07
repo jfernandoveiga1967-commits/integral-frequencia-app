@@ -195,6 +195,7 @@ interface StudentFormState {
   turno: TransporteTurno;
   usaTransporte: boolean;
   viagensIds: string[];
+  viagensManualOverride: boolean;
   responsavelNome: string;
   responsavelTelefone: string;
   ativo: boolean;
@@ -411,6 +412,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       turno: 'manhã',
       usaTransporte: true,
       viagensIds: deriveDefaultViagensIds('Fundamental I', 'manhã'),
+      viagensManualOverride: false,
       responsavelNome: '',
       responsavelTelefone: '',
       ativo: true,
@@ -449,6 +451,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       turno: aluno.turno,
       usaTransporte: aluno.usaTransporte,
       viagensIds: Array.isArray(aluno.viagensIds) ? [...aluno.viagensIds] : [],
+      viagensManualOverride: Boolean(aluno.viagensManualOverride),
       responsavelNome: aluno.responsavelNome || '',
       responsavelTelefone: aluno.responsavelTelefone || '',
       ativo: aluno.ativo,
@@ -686,6 +689,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
             turno: formState.turno,
             usaTransporte: formState.usaTransporte,
             viagensIds: formState.viagensIds,
+            viagensManualOverride: formState.viagensManualOverride,
             ...(formState.responsavelNome.trim()
               ? { responsavelNome: formState.responsavelNome.trim() }
               : {}),
@@ -1578,10 +1582,23 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
 
               {/* Viagens Vinculadas */}
               <div className="border-t border-slate-200 pt-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-slate-800">
-                    Viagens do Aluno (editável individualmente)
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-slate-800">
+                      Viagens do Aluno (editável individualmente)
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                        formState.viagensManualOverride
+                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                          : 'bg-slate-100 text-slate-600 border border-slate-200'
+                      }`}
+                    >
+                      {formState.viagensManualOverride
+                        ? 'Override manual ativo'
+                        : 'Regra automática do perfil'}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={() =>
@@ -1594,6 +1611,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                                 prev.turno,
                                 prev.turma
                               ),
+                              viagensManualOverride: false,
                             }
                           : null
                       )
@@ -1623,7 +1641,11 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                             const nextIds = e.target.checked
                               ? [...formState.viagensIds, v.id]
                               : formState.viagensIds.filter((id) => id !== v.id);
-                            setFormState({ ...formState, viagensIds: nextIds });
+                            setFormState({
+                              ...formState,
+                              viagensIds: nextIds,
+                              viagensManualOverride: true,
+                            });
                           }}
                           className="mt-0.5 rounded border-slate-300"
                         />

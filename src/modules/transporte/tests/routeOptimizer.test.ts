@@ -557,6 +557,297 @@ function runAllTests() {
     assert.ok(singleBusRes.excedentes.length > 0);
     console.log('✓ Teste 8 passou: limite operacional de 35 km e 65 min divide rotas automaticamente');
   }
+
+  // 9. Regras oficiais de elegibilidade nas viagens de Volta + override manual
+  {
+    const V_IDA_MANHA: TransporteViagem = {
+      id: 'viagem_ida_manha',
+      nome: 'Ida da manhã',
+      sentido: 'ida',
+      horarioLimiteChegada: '07:10',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_IDA_1200: TransporteViagem = {
+      id: 'viagem_ida_1200',
+      nome: 'Ida das 12:00',
+      sentido: 'ida',
+      horarioLimiteChegada: '13:00',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1200: TransporteViagem = {
+      id: 'viagem_volta_1200',
+      nome: 'Volta das 12:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '12:00',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1330: TransporteViagem = {
+      id: 'viagem_volta_1330',
+      nome: 'Volta das 13:30',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '13:30',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1800: TransporteViagem = {
+      id: 'viagem_volta_1800',
+      nome: 'Volta das 18:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '18:00',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const allViagens = [V_IDA_MANHA, V_VOLTA_1200, V_IDA_1200, V_VOLTA_1330, V_VOLTA_1800];
+
+    const fundManha = makeAluno('f_m', 'Fund Manhã', {
+      segmento: 'Fundamental I',
+      turma: '4º Ano A',
+      turno: 'manhã',
+      viagensIds: ['viagem_ida_manha', 'viagem_volta_1200'],
+    });
+    const emManha = makeAluno('em_m', 'Aluno EM', {
+      segmento: 'EM',
+      turma: '2ª Série EM',
+      turno: 'manhã',
+      viagensIds: ['viagem_ida_manha', 'viagem_volta_1200'],
+    });
+    const integralAluno = makeAluno('int_1', 'Aluno Integral', {
+      segmento: 'Fundamental II',
+      turma: '7º Ano B',
+      turno: 'integral',
+      viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'],
+    });
+    const emIntegral = makeAluno('em_int', 'EM Integral', {
+      segmento: 'EM',
+      turma: '1ª Série EM',
+      turno: 'integral',
+      viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'],
+    });
+    const tardeAluno = makeAluno('tarde_1', 'Aluno Tarde', {
+      segmento: 'Fundamental I',
+      turma: '2º Ano C',
+      turno: 'tarde',
+      viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'],
+    });
+    const semVolta = makeAluno('so_ida', 'Só Ida', {
+      segmento: 'Fundamental I',
+      turma: '3º Ano B',
+      turno: 'manhã',
+      viagensIds: ['viagem_ida_manha'],
+    });
+    const overrideManual = makeAluno('ovr_1', 'Override Manual 18h', {
+      segmento: 'Fundamental I',
+      turma: '5º Ano A',
+      turno: 'manhã',
+      viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'],
+      viagensManualOverride: true,
+    });
+
+    const testAlunos = [
+      fundManha,
+      emManha,
+      integralAluno,
+      emIntegral,
+      tardeAluno,
+      semVolta,
+      overrideManual,
+    ];
+    const testEnderecos = testAlunos.map((a, idx) =>
+      makeEndereco(a.id, ESCOLA.lat + 0.01 * (idx + 1), ESCOLA.lng + 0.01)
+    );
+
+    const ext1200 = extractEligibleStudentsForTrip({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1200,
+      alunos: testAlunos,
+      enderecos: testEnderecos,
+      escola: ESCOLA,
+      allViagens,
+    });
+    assert.deepEqual(
+      ext1200.eligible.map((e) => e.aluno.id),
+      ['f_m'],
+      'Volta das 12:00 deve incluir apenas Ida da manhã que não seja Integral nem EM'
+    );
+
+    const ext1330 = extractEligibleStudentsForTrip({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1330,
+      alunos: testAlunos,
+      enderecos: testEnderecos,
+      escola: ESCOLA,
+      allViagens,
+    });
+    assert.deepEqual(
+      ext1330.eligible.map((e) => e.aluno.id),
+      ['em_m'],
+      'Volta das 13:30 deve incluir apenas EM que não esteja no Integral'
+    );
+
+    const ext1800 = extractEligibleStudentsForTrip({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1800,
+      alunos: testAlunos,
+      enderecos: testEnderecos,
+      escola: ESCOLA,
+      allViagens,
+    });
+    const ids1800 = ext1800.eligible.map((e) => e.aluno.id).sort();
+    assert.deepEqual(
+      ids1800,
+      ['em_int', 'int_1', 'ovr_1', 'tarde_1'],
+      'Volta das 18:00 deve incluir Integral (incl. EM Integral) + Ida das 12:00 + override manual'
+    );
+    console.log('✓ Teste 9 passou: elegibilidade automática das viagens de Volta (12:00, 13:30, 18:00) + override manual');
+  }
+
+  // 10. Afinidade Ida -> Volta (mesmo veículo/condutor) e realocação apenas da borda no overflow das 18:00
+  {
+    const V_IDA_MANHA: TransporteViagem = {
+      id: 'viagem_ida_manha',
+      nome: 'Ida da manhã',
+      sentido: 'ida',
+      horarioLimiteChegada: '07:10',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_IDA_1200: TransporteViagem = {
+      id: 'viagem_ida_1200',
+      nome: 'Ida das 12:00',
+      sentido: 'ida',
+      horarioLimiteChegada: '13:00',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1800: TransporteViagem = {
+      id: 'viagem_volta_1800',
+      nome: 'Volta das 18:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '18:00',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+
+    const van1 = makeVeiculo('van_1', 'Van 01', 4);
+    const van2 = makeVeiculo('van_2', 'Van 02', 4);
+
+    const alunos: TransporteAluno[] = [
+      makeAluno('core_1', 'Core 1', { turno: 'integral', viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'] }),
+      makeAluno('core_2', 'Core 2', { turno: 'integral', viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'] }),
+      makeAluno('core_3', 'Core 3', { turno: 'integral', viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'] }),
+      makeAluno('borda_irm1', 'Irmão Borda 1', { turno: 'tarde', viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'] }),
+      makeAluno('borda_irm2', 'Irmão Borda 2', { turno: 'tarde', viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'] }),
+      makeAluno('v2_1', 'Van2 Tarde 1', { turno: 'tarde', viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'] }),
+      makeAluno('v2_2', 'Van2 Tarde 2', { turno: 'tarde', viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'] }),
+    ];
+
+    const enderecos: TransporteEndereco[] = [
+      makeEndereco('core_1', ESCOLA.lat + 0.015, ESCOLA.lng + 0.015),
+      makeEndereco('core_2', ESCOLA.lat + 0.016, ESCOLA.lng + 0.016),
+      makeEndereco('core_3', ESCOLA.lat + 0.017, ESCOLA.lng + 0.014),
+      makeEndereco('borda_irm1', ESCOLA.lat + 0.055, ESCOLA.lng + 0.055, {
+        logradouro: 'Rua da Borda',
+        numero: '900',
+      }),
+      makeEndereco('borda_irm2', ESCOLA.lat + 0.05502, ESCOLA.lng + 0.05502, {
+        logradouro: 'Rua da Borda',
+        numero: '900',
+      }),
+      makeEndereco('v2_1', ESCOLA.lat + 0.04, ESCOLA.lng + 0.05),
+      makeEndereco('v2_2', ESCOLA.lat + 0.042, ESCOLA.lng + 0.052),
+    ];
+
+    const makeIdaRoute = (
+      veic: TransporteVeiculo,
+      viagem: TransporteViagem,
+      ids: string[]
+    ) => ({
+      id: `2027__${viagem.id}__${veic.id}`,
+      anoLetivo: 2027,
+      viagemId: viagem.id,
+      viagemNome: viagem.nome,
+      sentido: 'ida' as const,
+      veiculoId: veic.id,
+      veiculoIdentificacao: veic.identificacao,
+      veiculoTipo: veic.tipo,
+      veiculoCapacidade: veic.capacidade,
+      condutorNome: veic.condutorNome,
+      condutorTelefone: veic.condutorTelefone,
+      corHex: '#2563EB',
+      status: 'confirmada' as const,
+      horarioSaidaPrevisto: '06:40',
+      horarioChegadaPrevisto: '07:10',
+      escolaLat: ESCOLA.lat,
+      escolaLng: ESCOLA.lng,
+      totalAlunos: ids.length,
+      distanciaTotalKm: 10,
+      tempoEstimadoMin: 25,
+      paradas: ids.map((id, idx) => {
+        const end = enderecos.find((e) => e.alunoId === id)!;
+        return {
+          ordem: idx + 1,
+          alunoId: id,
+          alunoNome: id,
+          turma: 'Turma',
+          segmento: 'Fundamental I',
+          enderecoTexto: 'Rua',
+          lat: end.lat!,
+          lng: end.lng!,
+          origemCoordenada: 'principal' as const,
+          distanciaAnteriorKm: 1,
+          tempoDeslocamentoMin: 3,
+          horarioPrevisto: '07:00',
+        };
+      }),
+      criadoEm: '2026-01-10T10:00:00.000Z',
+      atualizadoEm: '2026-01-10T10:00:00.000Z',
+    });
+
+    const rotasIda = [
+      makeIdaRoute(van1, V_IDA_MANHA, ['core_1', 'core_2', 'core_3']),
+      makeIdaRoute(van1, V_IDA_1200, ['borda_irm1', 'borda_irm2']),
+      makeIdaRoute(van2, V_IDA_1200, ['v2_1', 'v2_2']),
+    ];
+
+    const voltaRes = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1800,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [van1, van2],
+      rotasIda,
+    });
+
+    assert.equal(voltaRes.totalAlocados, 7);
+    const rotaVan1 = voltaRes.rotas.find((r) => r.veiculoId === 'van_1')!;
+    const rotaVan2 = voltaRes.rotas.find((r) => r.veiculoId === 'van_2')!;
+    assert.ok(rotaVan1 && rotaVan2);
+
+    ['core_1', 'core_2', 'core_3'].forEach((id) => {
+      const stop = rotaVan1.paradas.find((p) => p.alunoId === id);
+      assert.ok(stop, `Aluno central ${id} deve permanecer na Van 01`);
+      assert.equal(stop.manteveVeiculoIda, true);
+    });
+
+    const irm1Stop = rotaVan2.paradas.find((p) => p.alunoId === 'borda_irm1');
+    const irm2Stop = rotaVan2.paradas.find((p) => p.alunoId === 'borda_irm2');
+    assert.ok(irm1Stop && irm2Stop, 'Irmãos excedentes da borda devem permanecer juntos na Van 02');
+    assert.equal(irm1Stop.manteveVeiculoIda, false);
+    assert.equal(irm1Stop.idaVeiculoIdentificacao, 'Van 01');
+    assert.equal(irm2Stop.manteveVeiculoIda, false);
+
+    ['v2_1', 'v2_2'].forEach((id) => {
+      const stop = rotaVan2.paradas.find((p) => p.alunoId === id);
+      assert.ok(stop, `Aluno ${id} deve permanecer na Van 02`);
+      assert.equal(stop.manteveVeiculoIda, true);
+    });
+
+    console.log('✓ Teste 10 passou: afinidade Ida -> Volta preserva núcleo e realoca apenas borda mantendo irmãos juntos');
+  }
 }
 
 runAllTests();

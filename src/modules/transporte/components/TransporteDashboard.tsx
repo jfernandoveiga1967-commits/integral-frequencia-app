@@ -20,6 +20,8 @@ import {
 } from '../types';
 import {
   DEFAULT_ANO_LETIVO_TRANSPORTE,
+  evaluateStudentTripEligibility,
+  getTripEligibilityRuleDescription,
   normalizeAnoLetivo,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
@@ -102,7 +104,7 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
 
   const viagensSummary = viagens.map((viagem) => {
     const alunosVinculados = activeAlunos.filter((a) =>
-      (a.viagensIds || []).includes(viagem.id)
+      evaluateStudentTripEligibility(a, viagem, viagens).eligible
     ).length;
     const saldoVagas = capacidadePorViagem - alunosVinculados;
     const horario =
@@ -115,6 +117,7 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
       alunosVinculados,
       saldoVagas,
       horario,
+      regraResumo: getTripEligibilityRuleDescription(viagem),
     };
   });
 
@@ -346,7 +349,7 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
                     <td className="py-2.5 px-4">
                       <div className="font-semibold text-slate-900">{v.nome}</div>
                       <div className="text-[11px] text-slate-500">
-                        {v.regraAlunosAtendidos?.descricao}
+                        {v.regraResumo}
                       </div>
                     </td>
                     <td className="py-2.5 px-4">

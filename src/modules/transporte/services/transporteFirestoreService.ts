@@ -217,6 +217,9 @@ function sanitizeAlunoPayload(
           .filter(Boolean)
           .slice(0, 20)
       : [],
+    ...(aluno.viagensManualOverride === true
+      ? { viagensManualOverride: true }
+      : {}),
     ativo: aluno.ativo !== false,
     anoLetivo,
     criadoEm: clampOptStr(aluno.criadoEm, 64) || nowIso,
@@ -1579,6 +1582,21 @@ function sanitizeRotaPayload(
       distanciaAnteriorKm: Number((Number(p.distanciaAnteriorKm) || 0).toFixed(2)),
       tempoDeslocamentoMin: Math.max(0, Math.round(Number(p.tempoDeslocamentoMin) || 0)),
       horarioPrevisto: clampOptStr(p.horarioPrevisto, 16) || '00:00',
+      ...(p.idaVeiculoId
+        ? { idaVeiculoId: clampOptStr(p.idaVeiculoId, 160) }
+        : {}),
+      ...(p.idaVeiculoIdentificacao
+        ? { idaVeiculoIdentificacao: clampOptStr(p.idaVeiculoIdentificacao, 120) }
+        : {}),
+      ...(p.idaCondutorNome
+        ? { idaCondutorNome: clampOptStr(p.idaCondutorNome, 160) }
+        : {}),
+      ...(typeof p.manteveVeiculoIda === 'boolean'
+        ? { manteveVeiculoIda: p.manteveVeiculoIda }
+        : {}),
+      ...(p.motivoRealocacaoVolta
+        ? { motivoRealocacaoVolta: clampOptStr(p.motivoRealocacaoVolta, 160) }
+        : {}),
     }));
 
   const rotaId =

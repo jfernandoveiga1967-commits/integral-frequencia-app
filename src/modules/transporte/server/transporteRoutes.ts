@@ -222,6 +222,7 @@ export function createTransporteRouter(
         veiculos: Array.isArray(body.veiculos) ? body.veiculos : [],
         config: body.config,
         rotasTravadas: Array.isArray(body.rotasTravadas) ? body.rotasTravadas : [],
+        rotasIda: Array.isArray(body.rotasIda) ? body.rotasIda : [],
       };
 
       const result = optimizeTripRoutes(requestPayload);

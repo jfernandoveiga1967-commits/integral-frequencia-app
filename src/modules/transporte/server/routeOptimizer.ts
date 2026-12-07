@@ -12,6 +12,8 @@ import {
   TransporteViagem,
 } from '../types';
 import {
+  DEFAULT_TRANSPORTE_VIAGENS,
+  evaluateStudentTripEligibility,
   formatMainAddressText,
   normalizeAnoLetivo,
   normalizeNumeroResidencia,
@@ -235,6 +237,7 @@ export function extractEligibleStudentsForTrip(params: {
   alunos: TransporteAluno[];
   enderecos: TransporteEndereco[];
   escola?: { lat: number | null; lng: number | null } | null;
+  allViagens?: TransporteViagem[];
 }): {
   eligible: EligibleTripStudent[];
   semCoordenadas: TransporteRotaSemCoordenada[];
@@ -245,13 +248,11 @@ export function extractEligibleStudentsForTrip(params: {
   params.enderecos.forEach((e) => enderecosByAluno.set(e.alunoId, e));
 
   const targetAno = normalizeAnoLetivo(params.anoLetivo);
+  const catalogViagens = params.allViagens || DEFAULT_TRANSPORTE_VIAGENS;
   const vinculados = params.alunos.filter(
     (a) =>
-      a.ativo &&
-      a.usaTransporte &&
       normalizeAnoLetivo(a.anoLetivo, targetAno) === targetAno &&
-      Array.isArray(a.viagensIds) &&
-      a.viagensIds.includes(params.viagem.id)
+      evaluateStudentTripEligibility(a, params.viagem, catalogViagens).eligible
   );
 
   const eligible: EligibleTripStudent[] = [];
@@ -932,17 +933,71 @@ export function recalculateRouteMetrics(params: {
   };
 }
 
+export interface IdaOriginInfo {
+  veiculoId: string;
+  veiculoIdentificacao: string;
+  condutorNome: string;
+  viagemId: string;
+}
+
+export function buildIdaOriginMapForYear(
+  rotasIda: TransporteRota[] | undefined,
+  anoLetivo: number
+): Map<string, IdaOriginInfo> {
+  const map = new Map<string, IdaOriginInfo>();
+  if (!Array.isArray(rotasIda) || rotasIda.length === 0) return map;
+
+  const targetAno = normalizeAnoLetivo(anoLetivo);
+  const sorted = [...rotasIda]
+    .filter(
+      (r) =>
+        r.sentido === 'ida' &&
+        normalizeAnoLetivo(r.anoLetivo, targetAno) === targetAno
+    )
+    .sort((a, b) => {
+      if (a.status !== b.status) {
+        return a.status === 'confirmada' ? 1 : -1;
+      }
+      return a.viagemId.localeCompare(b.viagemId, 'pt-BR');
+    });
+
+  for (const rota of sorted) {
+    for (const p of rota.paradas || []) {
+      if (!p.alunoId) continue;
+      map.set(p.alunoId, {
+        veiculoId: rota.veiculoId,
+        veiculoIdentificacao: rota.veiculoIdentificacao,
+        condutorNome: rota.condutorNome || '',
+        viagemId: rota.viagemId,
+      });
+    }
+  }
+
+  return map;
+}
+
 /**
  * Motor CVRP determinístico em 2 fases:
  *  Fase 1: Setorização angular compacta (Sweep + refinamento) respeitando capacidade,
  *          extensão máxima de 35 km e duração máxima de 65 min por rota.
+ *          Em viagens de Volta, utiliza o veículo da Ida como âncora prioritária de alocação,
+ *          mantendo alunos centrais juntos e realocando apenas o excedente geográfico (borda).
  *  Fase 2: Sequenciamento porta a porta (NN + 2-opt) com guarda anti-contrafluxo (<= 2,5 km).
  */
 export function optimizeTripRoutes(
   request: RoteirizacaoOptimizeRequest
 ): RoteirizacaoOptimizeResponse {
-  const { anoLetivo, viagem, escola, alunos, enderecos, veiculos, config, rotasTravadas } =
-    request;
+  const {
+    anoLetivo,
+    viagem,
+    escola,
+    alunos,
+    enderecos,
+    veiculos,
+    config,
+    rotasTravadas,
+    rotasIda,
+  } = request;
 
   if (!isValidCoordPair(escola?.lat, escola?.lng)) {
     throw new Error(
@@ -958,6 +1013,11 @@ export function optimizeTripRoutes(
     config.tempoParadaPorAlunoMin >= 0
       ? Math.round(config.tempoParadaPorAlunoMin)
       : DEFAULT_STOP_DWELL_MIN;
+
+  const idaOriginByAlunoId =
+    viagem.sentido === 'volta'
+      ? buildIdaOriginMapForYear(rotasIda, normalizedAno)
+      : new Map<string, IdaOriginInfo>();
 
   // 1. Extrair elegíveis bloqueando qualquer outlier fora do perímetro RMC / 45 km
   const { eligible, semCoordenadas, outliersBloqueados } =
@@ -978,34 +1038,53 @@ export function optimizeTripRoutes(
       normalizeAnoLetivo(r.anoLetivo, normalizedAno) === normalizedAno
   );
   const lockedForTrip: TransporteRota[] = rawLockedForTrip.map((r) => {
-    const cleanParadas = r.paradas.filter((p) => {
-      if (outlierIdsSet.has(p.alunoId)) return false;
-      const check = validateCoordinateInRmcPerimeter(
-        { lat: p.lat, lng: p.lng },
-        escola
-      );
-      if (!check.valid) {
-        outliersBloqueados.push({
-          alunoId: p.alunoId,
-          alunoNome: p.alunoNome,
-          turma: p.turma,
-          enderecoTexto: p.enderecoTexto,
-          lat: p.lat,
-          lng: p.lng,
-          distanciaEscolaKm: check.distanceKm,
-          origemCoordenada: p.origemCoordenada,
-          outsideRmcBox: check.outsideRmcBox,
-          outsideRadiusKm: check.outsideRadiusKm,
-          motivo:
-            check.motivo ||
-            'Coordenada fora do perímetro operacional da Região Metropolitana de Campinas.',
-        });
-        outlierIdsSet.add(p.alunoId);
-        return false;
-      }
-      return true;
-    });
-    return cleanParadas.length === r.paradas.length
+    const cleanParadas = r.paradas
+      .filter((p) => {
+        if (outlierIdsSet.has(p.alunoId)) return false;
+        const check = validateCoordinateInRmcPerimeter(
+          { lat: p.lat, lng: p.lng },
+          escola
+        );
+        if (!check.valid) {
+          outliersBloqueados.push({
+            alunoId: p.alunoId,
+            alunoNome: p.alunoNome,
+            turma: p.turma,
+            enderecoTexto: p.enderecoTexto,
+            lat: p.lat,
+            lng: p.lng,
+            distanciaEscolaKm: check.distanceKm,
+            origemCoordenada: p.origemCoordenada,
+            outsideRmcBox: check.outsideRmcBox,
+            outsideRadiusKm: check.outsideRadiusKm,
+            motivo:
+              check.motivo ||
+              'Coordenada fora do perímetro operacional da Região Metropolitana de Campinas.',
+          });
+          outlierIdsSet.add(p.alunoId);
+          return false;
+        }
+        return true;
+      })
+      .map((p) => {
+        if (viagem.sentido !== 'volta' || idaOriginByAlunoId.size === 0) {
+          return p;
+        }
+        const origin = idaOriginByAlunoId.get(p.alunoId);
+        if (!origin) return p;
+        const keptSame = origin.veiculoId === r.veiculoId;
+        return {
+          ...p,
+          idaVeiculoId: origin.veiculoId,
+          idaVeiculoIdentificacao: origin.veiculoIdentificacao,
+          idaCondutorNome: origin.condutorNome || null,
+          manteveVeiculoIda: keptSame,
+          motivoRealocacaoVolta: keptSame
+            ? null
+            : p.motivoRealocacaoVolta || 'Capacidade / setor na Volta',
+        };
+      });
+    return cleanParadas.length === r.paradas.length && viagem.sentido !== 'volta'
       ? r
       : { ...r, paradas: cleanParadas, totalAlunos: cleanParadas.length };
   });
@@ -1132,8 +1211,6 @@ export function optimizeTripRoutes(
       escola,
       dwellMin
     );
-    // Primeira parada de um veículo vazio é sempre aceita se estiver dentro do perímetro RMC (45km);
-    // a partir da 2ª parada exige extensão <= 35 km e duração <= 65 min.
     if (
       bucket.clusters.length > 0 &&
       (metrics.distanciaTotalKm > MAX_ROUTE_DISTANCE_KM ||
@@ -1156,60 +1233,80 @@ export function optimizeTripRoutes(
   };
 
   const excedentesList: TransporteRotaExcedente[] = [];
-  let bucketIdx = 0;
+  const anchoredVehicleByClusterId = new Map<string, string>();
+  const reallocationReasonByClusterId = new Map<string, string>();
 
-  // Fase 1: Alocação sequencial por Sweep angular respeitando capacidade, setor e teto de 35 km / 65 min
-  for (let cIdx = 0; cIdx < sweptClusters.length; cIdx++) {
-    const cluster = sweptClusters[cIdx];
+  const allocateClusterOverflowOrUnanchored = (
+    cluster: StopCluster,
+    excludeVehicleId?: string,
+    reasonIfMoved?: string
+  ) => {
+    let bestActiveBucket: VehicleBucket | null = null;
+    let bestActiveScore = Infinity;
+    let bestActiveMetrics: ReturnType<typeof estimateBucketRouteMetrics> | null = null;
 
-    while (
-      bucketIdx < buckets.length - 1 &&
-      buckets[bucketIdx].usedSeats >= targetLoads[bucketIdx]
-    ) {
-      bucketIdx += 1;
-    }
-
-    const primaryEval = tryEvaluateAddition(buckets[bucketIdx], cluster);
-    if (primaryEval.fits) {
-      commitToBucket(buckets[bucketIdx], cluster, primaryEval.metrics);
-      continue;
-    }
-
-    // Não coube no veículo atual (capacidade ou teto de 35km/65min): avança para próximo veículo em Sweep
-    let allocated = false;
-    for (let j = bucketIdx + 1; j < buckets.length; j++) {
-      const nextEval = tryEvaluateAddition(buckets[j], cluster);
-      if (nextEval.fits) {
-        commitToBucket(buckets[j], cluster, nextEval.metrics);
-        bucketIdx = j;
-        allocated = true;
-        break;
-      }
-    }
-    if (allocated) continue;
-
-    // Fallback em buckets anteriores que ainda tenham folga de assentos E fiquem dentro de 35 km / 65 min
-    let bestEarlierIdx = -1;
-    let bestEarlierScore = Infinity;
-    let bestEarlierMetrics: ReturnType<typeof estimateBucketRouteMetrics> | null = null;
-    for (let j = 0; j < bucketIdx; j++) {
-      const earlierEval = tryEvaluateAddition(buckets[j], cluster);
-      if (!earlierEval.fits) continue;
-      const spanPenalty = earlierEval.metrics.angularSpanRad * 10;
-      const score = earlierEval.addedKm + spanPenalty;
-      if (score < bestEarlierScore) {
-        bestEarlierScore = score;
-        bestEarlierIdx = j;
-        bestEarlierMetrics = earlierEval.metrics;
+    for (const b of buckets) {
+      if (excludeVehicleId && b.veiculo.id === excludeVehicleId) continue;
+      if (b.clusters.length === 0) continue;
+      const evalRes = tryEvaluateAddition(b, cluster);
+      if (!evalRes.fits) continue;
+      const bLat =
+        b.clusters.reduce((s, c) => s + c.lat, 0) / b.clusters.length;
+      const bLng =
+        b.clusters.reduce((s, c) => s + c.lng, 0) / b.clusters.length;
+      const centroidDistKm = estimateRoadDistanceKm(cluster, {
+        lat: bLat,
+        lng: bLng,
+      });
+      const score =
+        centroidDistKm * 1.4 +
+        evalRes.addedKm +
+        evalRes.metrics.angularSpanRad * 4;
+      if (score < bestActiveScore) {
+        bestActiveScore = score;
+        bestActiveBucket = b;
+        bestActiveMetrics = evalRes.metrics;
       }
     }
 
-    if (bestEarlierIdx !== -1 && bestEarlierMetrics) {
-      commitToBucket(buckets[bestEarlierIdx], cluster, bestEarlierMetrics);
-      continue;
+    if (bestActiveBucket && bestActiveMetrics) {
+      commitToBucket(bestActiveBucket, cluster, bestActiveMetrics);
+      if (reasonIfMoved) {
+        reallocationReasonByClusterId.set(cluster.id, reasonIfMoved);
+      }
+      return;
     }
 
-    // Não coube inteiro: tenta dividir grupo somente em veículos que respeitem 35 km / 65 min
+    const emptyCandidates = buckets
+      .filter(
+        (b) =>
+          b.clusters.length === 0 &&
+          (!excludeVehicleId || b.veiculo.id !== excludeVehicleId)
+      )
+      .sort((a, b) => a.capacidade - b.capacidade);
+
+    for (const b of emptyCandidates) {
+      const evalRes = tryEvaluateAddition(b, cluster);
+      if (evalRes.fits) {
+        commitToBucket(b, cluster, evalRes.metrics);
+        if (reasonIfMoved) {
+          reallocationReasonByClusterId.set(cluster.id, reasonIfMoved);
+        }
+        return;
+      }
+    }
+
+    if (excludeVehicleId) {
+      const origBucket = buckets.find((b) => b.veiculo.id === excludeVehicleId);
+      if (origBucket) {
+        const evalRes = tryEvaluateAddition(origBucket, cluster);
+        if (evalRes.fits) {
+          commitToBucket(origBucket, cluster, evalRes.metrics);
+          return;
+        }
+      }
+    }
+
     let studentCursor = 0;
     for (let j = 0; j < buckets.length && studentCursor < cluster.students.length; j++) {
       const free = buckets[j].capacidade - buckets[j].usedSeats;
@@ -1223,6 +1320,9 @@ export function optimizeTripRoutes(
       const subEval = tryEvaluateAddition(buckets[j], subCluster);
       if (subEval.fits) {
         commitToBucket(buckets[j], subCluster, subEval.metrics);
+        if (reasonIfMoved) {
+          reallocationReasonByClusterId.set(subCluster.id, reasonIfMoved);
+        }
         studentCursor += takeCount;
       }
     }
@@ -1243,9 +1343,200 @@ export function optimizeTripRoutes(
         });
       }
     }
+  };
+
+  if (viagem.sentido === 'volta' && idaOriginByAlunoId.size > 0) {
+    const bucketByVehicleId = new Map<string, VehicleBucket>();
+    buckets.forEach((b) => bucketByVehicleId.set(b.veiculo.id, b));
+
+    const anchoredByVehicleId = new Map<string, StopCluster[]>();
+    const unanchoredClusters: StopCluster[] = [];
+
+    for (const cluster of sweptClusters) {
+      const counts = new Map<string, number>();
+      let firstVehicleId: string | null = null;
+      for (const st of cluster.students) {
+        const origin = idaOriginByAlunoId.get(st.aluno.id);
+        if (origin) {
+          if (!firstVehicleId) firstVehicleId = origin.veiculoId;
+          counts.set(origin.veiculoId, (counts.get(origin.veiculoId) || 0) + 1);
+        }
+      }
+
+      let primaryIdaVehicleId: string | null = null;
+      let bestCount = 0;
+      counts.forEach((count, vid) => {
+        if (
+          count > bestCount ||
+          (count === bestCount && vid === firstVehicleId)
+        ) {
+          bestCount = count;
+          primaryIdaVehicleId = vid;
+        }
+      });
+
+      if (primaryIdaVehicleId && bucketByVehicleId.has(primaryIdaVehicleId)) {
+        const list = anchoredByVehicleId.get(primaryIdaVehicleId) || [];
+        list.push(cluster);
+        anchoredByVehicleId.set(primaryIdaVehicleId, list);
+      } else {
+        unanchoredClusters.push(cluster);
+      }
+    }
+
+    const overflowEdgeClusters: Array<{
+      cluster: StopCluster;
+      idaVehicleId: string;
+      reason: string;
+    }> = [];
+
+    anchoredByVehicleId.forEach((anchoredList, idaVehicleId) => {
+      const bucket = bucketByVehicleId.get(idaVehicleId)!;
+      const totalWeight = Math.max(
+        1,
+        anchoredList.reduce((s, c) => s + c.students.length, 0)
+      );
+      const coreLat =
+        anchoredList.reduce((s, c) => s + c.lat * c.students.length, 0) /
+        totalWeight;
+      const coreLng =
+        anchoredList.reduce((s, c) => s + c.lng * c.students.length, 0) /
+        totalWeight;
+      const coreCentroid = { lat: coreLat, lng: coreLng };
+
+      const sortedCoreFirst = [...anchoredList].sort((a, b) => {
+        const dA = estimateRoadDistanceKm(a, coreCentroid);
+        const dB = estimateRoadDistanceKm(b, coreCentroid);
+        if (Math.abs(dA - dB) > 1e-4) return dA - dB;
+        return a.radialKm - b.radialKm;
+      });
+
+      for (const cl of sortedCoreFirst) {
+        const evalRes = tryEvaluateAddition(bucket, cl);
+        if (evalRes.fits) {
+          commitToBucket(bucket, cl, evalRes.metrics);
+          anchoredVehicleByClusterId.set(cl.id, idaVehicleId);
+        } else {
+          const reason =
+            bucket.usedSeats + cl.students.length > bucket.capacidade
+              ? 'Capacidade na Volta'
+              : 'Extensão/tempo máximo na Volta';
+          overflowEdgeClusters.push({
+            cluster: cl,
+            idaVehicleId,
+            reason,
+          });
+        }
+      }
+    });
+
+    overflowEdgeClusters.sort(
+      (a, b) => a.cluster.angle - b.cluster.angle || a.cluster.radialKm - b.cluster.radialKm
+    );
+    for (const edge of overflowEdgeClusters) {
+      allocateClusterOverflowOrUnanchored(
+        edge.cluster,
+        edge.idaVehicleId,
+        edge.reason
+      );
+    }
+
+    const sortedUnanchored = sortClustersBySweep(unanchoredClusters);
+    for (const cl of sortedUnanchored) {
+      allocateClusterOverflowOrUnanchored(
+        cl,
+        undefined,
+        'Sem vínculo prévio na Ida'
+      );
+    }
+  } else {
+    let bucketIdx = 0;
+
+    for (let cIdx = 0; cIdx < sweptClusters.length; cIdx++) {
+      const cluster = sweptClusters[cIdx];
+
+      while (
+        bucketIdx < buckets.length - 1 &&
+        buckets[bucketIdx].usedSeats >= targetLoads[bucketIdx]
+      ) {
+        bucketIdx += 1;
+      }
+
+      const primaryEval = tryEvaluateAddition(buckets[bucketIdx], cluster);
+      if (primaryEval.fits) {
+        commitToBucket(buckets[bucketIdx], cluster, primaryEval.metrics);
+        continue;
+      }
+
+      let allocated = false;
+      for (let j = bucketIdx + 1; j < buckets.length; j++) {
+        const nextEval = tryEvaluateAddition(buckets[j], cluster);
+        if (nextEval.fits) {
+          commitToBucket(buckets[j], cluster, nextEval.metrics);
+          bucketIdx = j;
+          allocated = true;
+          break;
+        }
+      }
+      if (allocated) continue;
+
+      let bestEarlierIdx = -1;
+      let bestEarlierScore = Infinity;
+      let bestEarlierMetrics: ReturnType<typeof estimateBucketRouteMetrics> | null = null;
+      for (let j = 0; j < bucketIdx; j++) {
+        const earlierEval = tryEvaluateAddition(buckets[j], cluster);
+        if (!earlierEval.fits) continue;
+        const spanPenalty = earlierEval.metrics.angularSpanRad * 10;
+        const score = earlierEval.addedKm + spanPenalty;
+        if (score < bestEarlierScore) {
+          bestEarlierScore = score;
+          bestEarlierIdx = j;
+          bestEarlierMetrics = earlierEval.metrics;
+        }
+      }
+
+      if (bestEarlierIdx !== -1 && bestEarlierMetrics) {
+        commitToBucket(buckets[bestEarlierIdx], cluster, bestEarlierMetrics);
+        continue;
+      }
+
+      let studentCursor = 0;
+      for (let j = 0; j < buckets.length && studentCursor < cluster.students.length; j++) {
+        const free = buckets[j].capacidade - buckets[j].usedSeats;
+        if (free <= 0) continue;
+        const takeCount = Math.min(free, cluster.students.length - studentCursor);
+        const subCluster: StopCluster = {
+          ...cluster,
+          id: `${cluster.id}_s_${j}`,
+          students: cluster.students.slice(studentCursor, studentCursor + takeCount),
+        };
+        const subEval = tryEvaluateAddition(buckets[j], subCluster);
+        if (subEval.fits) {
+          commitToBucket(buckets[j], subCluster, subEval.metrics);
+          studentCursor += takeCount;
+        }
+      }
+
+      if (studentCursor < cluster.students.length) {
+        const anyFreeSeats = buckets.some((b) => b.usedSeats < b.capacidade);
+        const reason = anyFreeSeats
+          ? `Limite operacional da rota atingido (máx. ${MAX_ROUTE_DISTANCE_KM} km ou ${MAX_ROUTE_DURATION_MIN} min) para os veículos com vagas livres.`
+          : 'Capacidade máxima da frota ativa atingida para esta viagem';
+        for (let k = studentCursor; k < cluster.students.length; k++) {
+          const exc = cluster.students[k];
+          excedentesList.push({
+            alunoId: exc.aluno.id,
+            alunoNome: exc.aluno.nome,
+            turma: exc.aluno.turma,
+            enderecoTexto: exc.enderecoTexto,
+            motivo: reason,
+          });
+        }
+      }
+    }
   }
 
-  // Refinamento local preservando setores angulares compactos e o teto de 35 km / 65 min
+  // Refinamento local preservando setores angulares compactos, afinidade Ida->Volta e o teto de 35 km / 65 min
   if (buckets.length > 1) {
     const computeCentroid = (b: VehicleBucket) => {
       if (b.clusters.length === 0) return escola;
@@ -1268,8 +1559,11 @@ export function optimizeTripRoutes(
           for (let ia = 0; ia < buckets[a].clusters.length; ia++) {
             const cA = buckets[a].clusters[ia];
             const sizeA = cA.students.length;
+            const cAAnchoredHere =
+              anchoredVehicleByClusterId.get(cA.id) === buckets[a].veiculo.id;
 
-            // Tentar mover cA de a -> b
+            if (cAAnchoredHere) continue;
+
             if (
               buckets[a].clusters.length > 1 &&
               buckets[b].usedSeats + sizeA <= buckets[b].capacidade
@@ -1306,9 +1600,12 @@ export function optimizeTripRoutes(
               }
             }
 
-            // Tentar trocar cA <-> cB
             for (let ib = 0; ib < buckets[b].clusters.length; ib++) {
               const cB = buckets[b].clusters[ib];
+              const cBAnchoredHere =
+                anchoredVehicleByClusterId.get(cB.id) === buckets[b].veiculo.id;
+              if (cBAnchoredHere) continue;
+
               const sizeB = cB.students.length;
               if (
                 buckets[a].usedSeats - sizeA + sizeB <= buckets[a].capacidade &&
@@ -1381,6 +1678,21 @@ export function optimizeTripRoutes(
     const rawParadas: TransporteRotaParada[] = [];
     orderedClusters.forEach((cl) => {
       cl.students.forEach((st) => {
+        const idaOrigin =
+          viagem.sentido === 'volta'
+            ? idaOriginByAlunoId.get(st.aluno.id)
+            : undefined;
+        const manteveVeiculoIda = idaOrigin
+          ? idaOrigin.veiculoId === bucket.veiculo.id
+          : null;
+        const motivoRealocacaoVolta =
+          idaOrigin && !manteveVeiculoIda
+            ? reallocationReasonByClusterId.get(cl.id) ||
+              (st.origemCoordenada === 'volta'
+                ? 'Endereço de Volta distinto'
+                : 'Capacidade / setor na Volta')
+            : null;
+
         rawParadas.push({
           ordem: rawParadas.length + 1,
           alunoId: st.aluno.id,
@@ -1398,6 +1710,15 @@ export function optimizeTripRoutes(
           distanciaAnteriorKm: 0,
           tempoDeslocamentoMin: 0,
           horarioPrevisto: '00:00',
+          ...(idaOrigin
+            ? {
+                idaVeiculoId: idaOrigin.veiculoId,
+                idaVeiculoIdentificacao: idaOrigin.veiculoIdentificacao,
+                idaCondutorNome: idaOrigin.condutorNome || null,
+                manteveVeiculoIda,
+                motivoRealocacaoVolta,
+              }
+            : {}),
         });
       });
     });
