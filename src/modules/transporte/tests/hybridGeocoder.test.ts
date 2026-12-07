@@ -4,6 +4,11 @@ import {
   HybridTransporteGeocoder,
 } from '../server/hybridGeocoder';
 import { GeocacheAdapter, GeocacheEntry } from '../server/nominatimService';
+import {
+  isValidStreetCep,
+  normalizeNumeroResidencia,
+  stripDuplicatedNumberFromLogradouro,
+} from '../utils/viagensDefaults';
 
 function createMemoryCache(): GeocacheAdapter & { store: Map<string, GeocacheEntry> } {
   const store = new Map<string, GeocacheEntry>();
@@ -216,7 +221,7 @@ async function runHybridGeocoderTests() {
       googleMinIntervalMs: 5,
       nominatimMinIntervalMs: 5,
       fetchImpl: async (url) => {
-        if (url.includes('13270-000')) {
+        if (url.includes('Esportes') || url.includes('13270-000')) {
           return {
             ok: true,
             status: 200,
@@ -294,7 +299,7 @@ async function runHybridGeocoderTests() {
     summary.push('[APROVADO] Cidade vizinha RMC + CEP coincidente -> localizado com cidadeCorrigida; cidade fora da RMC -> pendente');
   }
 
-  // 5. Fallback em cascata (Endereço completo falha -> CEP + Número -> Somente CEP aproximado)
+  // 5. Fallback em cascata completo (Endereço completo -> Sem CEP -> CEP+Número -> Logradouro+Cidade -> Somente CEP aproximado)
   {
     const cache = createMemoryCache();
     const queriesCalled: string[] = [];
@@ -309,7 +314,7 @@ async function runHybridGeocoderTests() {
         const parsedUrl = new URL(url);
         const addressParam = parsedUrl.searchParams.get('address') || '';
 
-        // Tentativa 1 (endereço completo) e Tentativa 2 (CEP + número) retornam ZERO_RESULTS
+        // Tentativas 1, 2, 3 e 4 retornam ZERO_RESULTS
         if (addressParam.includes('Rua Inexistente') || addressParam.includes('777')) {
           return {
             ok: true,
@@ -318,7 +323,7 @@ async function runHybridGeocoderTests() {
           };
         }
 
-        // Tentativa 3 (somente CEP) retorna centróide aproximado
+        // Tentativa 5 (somente CEP válido de logradouro) retorna centróide aproximado
         return {
           ok: true,
           status: 200,
@@ -336,7 +341,7 @@ async function runHybridGeocoderTests() {
                     short_name: 'Hortolândia',
                     types: ['administrative_area_level_2'],
                   },
-                  { long_name: '13184-000', short_name: '13184-000', types: ['postal_code'] },
+                  { long_name: '13184-440', short_name: '13184-440', types: ['postal_code'] },
                 ],
               },
             ],
@@ -350,16 +355,16 @@ async function runHybridGeocoderTests() {
       logradouro: 'Rua Inexistente No Mapa',
       numero: '777',
       cidade: 'Campinas',
-      cep: '13184-000',
+      cep: '13184-440',
     });
 
-    assert.equal(queriesCalled.length, 3, 'Deve executar as 3 tentativas da cascata quando tentativas 1 e 2 retornam ZERO_RESULTS');
+    assert.equal(queriesCalled.length, 5, 'Deve executar todas as 5 etapas da cascata quando CEP é válido e etapas 1-4 retornam ZERO_RESULTS');
     assert.equal(cascadeRes.status, 'localizado');
     assert.equal(cascadeRes.precisao, 'aproximada_cep');
     assert.equal(cascadeRes.cidadeCorrigida, 'Hortolândia');
     assert.equal(cascadeRes.lat, -22.9333);
     assert.equal(cascadeRes.lng, -47.0888);
-    summary.push('[APROVADO] Fallback em cascata (Endereço -> CEP+Número -> CEP centróide) localizado como aproximada_cep');
+    summary.push('[APROVADO] Fallback em cascata (Endereço -> Sem CEP -> CEP+Número -> Rua -> CEP centróide) localizado como aproximada_cep');
   }
 
   // 6. Rate limit de 350ms entre chamadas externas em lote
@@ -515,6 +520,226 @@ async function runHybridGeocoderTests() {
     assert.equal(nominatimQuotaFallbackCalls, 2);
 
     summary.push('[APROVADO] Sem chave e OVER_QUERY_LIMIT -> fallback automático para Nominatim + cooldown');
+  }
+
+  // 8. Normalização pré-consulta (zero à esquerda, número duplicado no logradouro, CEP de condomínio/genérico ignorado)
+  {
+    assert.equal(normalizeNumeroResidencia('04'), '4');
+    assert.equal(normalizeNumeroResidencia('0012A'), '12A');
+    assert.equal(
+      stripDuplicatedNumberFromLogradouro('Rua Descampado 245', '245'),
+      'Rua Descampado'
+    );
+    assert.equal(
+      stripDuplicatedNumberFromLogradouro('Rua Descampado, nº 04', '04'),
+      'Rua Descampado'
+    );
+    assert.equal(isValidStreetCep('13098-901'), false);
+    assert.equal(isValidStreetCep('13098-999'), false);
+    assert.equal(isValidStreetCep('13100-000'), false);
+    assert.equal(isValidStreetCep('13000-001'), false);
+    assert.equal(isValidStreetCep('13100-001'), false);
+    assert.equal(isValidStreetCep('13015-001'), true);
+
+    const cache = createMemoryCache();
+    const sentQueries: Array<{ address: string; components: string }> = [];
+
+    const geocoder = new HybridTransporteGeocoder({
+      cache,
+      googleApiKey: 'test-server-key-norm',
+      googleMinIntervalMs: 5,
+      nominatimMinIntervalMs: 5,
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        sentQueries.push({
+          address: parsed.searchParams.get('address') || '',
+          components: parsed.searchParams.get('components') || '',
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'OK',
+            results: [
+              {
+                geometry: {
+                  location: { lat: -22.9111, lng: -47.0555 },
+                  location_type: 'ROOFTOP',
+                },
+                address_components: [
+                  { long_name: '245', short_name: '245', types: ['street_number'] },
+                  { long_name: 'Campinas', short_name: 'Campinas', types: ['administrative_area_level_2'] },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const dupNumRes = await geocoder.geocodeOne({
+      alunoId: 'al_dup_num',
+      logradouro: 'Rua Descampado 245',
+      numero: '245',
+      complemento: 'Casa 04',
+      bairro: 'Jardim Guarani',
+      cidade: 'Campinas',
+      cep: '13098-901',
+    });
+
+    assert.equal(dupNumRes.status, 'localizado');
+    assert.equal(sentQueries.length, 1);
+    assert.equal(
+      sentQueries[0].address,
+      'Rua Descampado, 245, Jardim Guarani, Campinas, SP, Brasil'
+    );
+    assert.equal(sentQueries[0].components, 'country:BR');
+    assert.ok(!sentQueries[0].address.includes('13098-901'));
+    assert.ok(!sentQueries[0].address.includes('245, 245'));
+
+    const zeroLeftRes = await geocoder.geocodeOne({
+      alunoId: 'al_zero_left',
+      logradouro: 'Rua dos Lírios',
+      numero: '04',
+      bairro: 'Vila Nova',
+      cidade: 'Campinas',
+      cep: '13000-001',
+    });
+    assert.equal(zeroLeftRes.status, 'localizado');
+    assert.equal(
+      sentQueries[1].address,
+      'Rua dos Lírios, 4, Vila Nova, Campinas, SP, Brasil'
+    );
+    summary.push('[APROVADO] Normalização: "04"->"4", número duplicado removido e CEP -90x/000/13000-001 ignorado');
+  }
+
+  // 9. Tentativa 2 intermediária (Logradouro + Número + Bairro + Cidade + SP sem CEP) resgata falha de CEP na Tentativa 1
+  {
+    const cache = createMemoryCache();
+    const addresses: string[] = [];
+
+    const geocoder = new HybridTransporteGeocoder({
+      cache,
+      googleApiKey: 'test-server-key-step2',
+      googleMinIntervalMs: 5,
+      nominatimMinIntervalMs: 5,
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        const addr = parsed.searchParams.get('address') || '';
+        const comp = parsed.searchParams.get('components') || '';
+        addresses.push(addr);
+
+        if (comp.includes('postal_code:')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ZERO_RESULTS', results: [] }),
+          };
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'OK',
+            results: [
+              {
+                geometry: {
+                  location: { lat: -22.8981, lng: -47.0615 },
+                  location_type: 'ROOFTOP',
+                },
+                address_components: [
+                  { long_name: '120', short_name: '120', types: ['street_number'] },
+                  { long_name: 'Campinas', short_name: 'Campinas', types: ['administrative_area_level_2'] },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const step2Res = await geocoder.geocodeOne({
+      alunoId: 'al_step2',
+      logradouro: 'Rua Paula Bueno',
+      numero: '120',
+      complemento: 'Bloco B Apto 42',
+      bairro: 'Taquaral',
+      cidade: 'Campinas',
+      cep: '13076-240',
+    });
+
+    assert.equal(step2Res.status, 'localizado');
+    assert.equal(step2Res.precisao, 'exata');
+    assert.equal(addresses.length, 2);
+    assert.ok(addresses[0].includes('CEP 13076-240'));
+    assert.equal(addresses[1], 'Rua Paula Bueno, 120, Taquaral, Campinas, SP, Brasil');
+    summary.push('[APROVADO] Tentativa 2 intermediária (sem CEP e complemento) resgatou endereço após falha da Tentativa 1');
+  }
+
+  // 10. Tentativa 4 (centróide da rua -> aproximada_rua) localiza ruas conhecidas sem número ou sem match de número
+  {
+    const cache = createMemoryCache();
+    const addresses: string[] = [];
+
+    const geocoder = new HybridTransporteGeocoder({
+      cache,
+      googleApiKey: 'test-server-key-street-centroid',
+      googleMinIntervalMs: 5,
+      nominatimMinIntervalMs: 5,
+      fetchImpl: async (url) => {
+        const parsed = new URL(url);
+        const addr = parsed.searchParams.get('address') || '';
+        addresses.push(addr);
+
+        // Tentativa com número falha; consulta somente por logradouro + bairro + cidade + SP retorna centróide de rota
+        if (addr.includes('9999')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ZERO_RESULTS', results: [] }),
+          };
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'OK',
+            results: [
+              {
+                types: ['route'],
+                geometry: {
+                  location: { lat: -22.887766, lng: -47.054321 },
+                  location_type: 'GEOMETRIC_CENTER',
+                },
+                address_components: [
+                  { long_name: 'Rua Coelho Neto', short_name: 'R. Coelho Neto', types: ['route'] },
+                  { long_name: 'Campinas', short_name: 'Campinas', types: ['administrative_area_level_2'] },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const streetRes = await geocoder.geocodeOne({
+      alunoId: 'al_coelho_neto',
+      logradouro: 'Rua Coelho Neto',
+      numero: '9999',
+      bairro: 'Vila Itapura',
+      cidade: 'Campinas',
+      cep: '13000-001',
+    });
+
+    assert.equal(streetRes.status, 'localizado');
+    assert.equal(streetRes.precisao, 'aproximada_rua');
+    assert.equal(streetRes.lat, -22.887766);
+    assert.equal(streetRes.lng, -47.054321);
+    assert.equal(addresses.length, 2);
+    assert.equal(addresses[1], 'Rua Coelho Neto, Vila Itapura, Campinas, SP, Brasil');
+    summary.push('[APROVADO] Tentativa 4 (Logradouro + Bairro + Cidade + SP) localizado como aproximada_rua');
   }
 
   console.log('\n=== TESTES UNITÁRIOS: HYBRID TRANSPORTE GEOCODER ===');

@@ -6,6 +6,7 @@ import {
   Upload,
   MapPin,
   Clock,
+  Route,
   Settings,
   RefreshCw,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   TransporteAuditoria,
   TransporteConfig,
   TransporteEndereco,
+  TransporteRota,
   TransporteVeiculo,
   TransporteViagem,
 } from '../types';
@@ -26,6 +28,7 @@ import {
   fetchAllTransporteAlunos,
   fetchAllTransporteAuditoria,
   fetchAllTransporteEnderecos,
+  fetchAllTransporteRotas,
   fetchAllTransporteVeiculos,
   fetchAllTransporteViagens,
   fetchTransporteConfig,
@@ -37,6 +40,7 @@ import { TransporteAlunosView } from './TransporteAlunosView';
 import { TransporteImportView } from './TransporteImportView';
 import { TransportePendenciasView } from './TransportePendenciasView';
 import { TransporteCadastrosView } from './TransporteCadastrosView';
+import { TransporteRoteirizacaoView } from './TransporteRoteirizacaoView';
 
 interface TransporteModuleProps {
   currentUser: UserProfile | null;
@@ -53,6 +57,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
   const [enderecos, setEnderecos] = useState<TransporteEndereco[]>([]);
   const [veiculos, setVeiculos] = useState<TransporteVeiculo[]>([]);
   const [viagens, setViagens] = useState<TransporteViagem[]>([]);
+  const [rotas, setRotas] = useState<TransporteRota[]>([]);
   const [config, setConfig] = useState<TransporteConfig | null>(null);
   const [auditoria, setAuditoria] = useState<TransporteAuditoria[]>([]);
 
@@ -68,6 +73,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
         enderecosList,
         veiculosList,
         viagensList,
+        rotasList,
         configDoc,
         auditoriaList,
       ] = await Promise.all([
@@ -77,6 +83,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
         Promise.resolve(seededViagens).then((v) =>
           v.length > 0 ? v : fetchAllTransporteViagens()
         ),
+        fetchAllTransporteRotas(),
         fetchTransporteConfig(),
         fetchAllTransporteAuditoria(),
       ]);
@@ -85,6 +92,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
       setEnderecos(enderecosList);
       setVeiculos(veiculosList);
       setViagens(viagensList);
+      setRotas(rotasList);
       setConfig(configDoc);
       setAuditoria(auditoriaList);
     } catch (err: any) {
@@ -149,6 +157,10 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
     return !end || end.status === 'pendente';
   }).length;
 
+  const rotasDoAnoCount = rotas.filter(
+    (r) => normalizeAnoLetivo(r.anoLetivo, anoLetivoAtivo) === anoLetivoAtivo
+  ).length;
+
   const navItems: Array<{
     id: TransporteSubTab;
     label: string;
@@ -188,6 +200,12 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
       icon: <Clock className="w-4 h-4" />,
     },
     {
+      id: 'roteirizacao',
+      label: 'Roteirização',
+      icon: <Route className="w-4 h-4" />,
+      badge: rotasDoAnoCount > 0 ? rotasDoAnoCount : undefined,
+    },
+    {
       id: 'config',
       label: 'Configurações',
       icon: <Settings className="w-4 h-4" />,
@@ -205,11 +223,11 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-                Transporte Escolar — Etapa 1 (Base de Dados e Mapas)
+                Transporte Escolar — Cadastros, Mapas e Roteirização
               </h2>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Ano Letivo Ativo: <strong className="font-mono text-slate-800">{anoLetivoAtivo}</strong> • Cadastro isolado do Transporte Escolar • Geocodificação Google Maps / fallback Nominatim & Mapa Leaflet/OpenStreetMap • Sem vínculo com a lista do Integral
+              Ano Letivo Ativo: <strong className="font-mono text-slate-800">{anoLetivoAtivo}</strong> • Cadastro isolado • Geocodificação Google Maps / fallback Nominatim • Rotas CVRP e Folha de Bordo em Leaflet/OSM
             </p>
           </div>
         </div>
@@ -330,6 +348,21 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
               currentUser={currentUser}
               runConfirmedAction={confirmedAction.execute}
               onDataUpdated={loadAllTransporteData}
+            />
+          )}
+
+          {subTab === 'roteirizacao' && (
+            <TransporteRoteirizacaoView
+              alunos={alunos}
+              enderecos={enderecos}
+              veiculos={veiculos}
+              viagens={viagens}
+              rotas={rotas}
+              config={config}
+              currentUser={currentUser}
+              runConfirmedAction={confirmedAction.execute}
+              onDataUpdated={loadAllTransporteData}
+              onNavigate={setSubTab}
             />
           )}
 

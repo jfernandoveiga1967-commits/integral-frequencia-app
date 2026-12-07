@@ -6,7 +6,11 @@ export type TransporteVeiculoTipo = 'van' | 'ônibus';
 
 export type TransporteViagemSentido = 'ida' | 'volta';
 
-export type TransporteEnderecoPrecisao = 'exata' | 'condominio' | 'aproximada_cep';
+export type TransporteEnderecoPrecisao =
+  | 'exata'
+  | 'condominio'
+  | 'aproximada_cep'
+  | 'aproximada_rua';
 
 export interface TransporteAluno {
   id: string;
@@ -55,11 +59,15 @@ export interface TransporteAlunoComEndereco {
 export interface TransporteVeiculo {
   id: string;
   identificacao: string;
+  placa?: string;
   tipo: TransporteVeiculoTipo;
   capacidade: number;
   condutorNome: string;
   condutorTelefone: string;
+  monitorNome?: string;
+  monitorTelefone?: string;
   ativo: boolean;
+  simulacao?: boolean;
 }
 
 export interface TransporteViagemRegra {
@@ -191,3 +199,112 @@ export interface GeocodeResponseItem {
   motivo?: string;
   serviceUnavailable?: boolean;
 }
+
+export type TransporteRotaStatus = 'rascunho' | 'confirmada';
+
+export interface TransporteRotaParada {
+  ordem: number;
+  alunoId: string;
+  alunoNome: string;
+  turma: string;
+  segmento: string;
+  responsavelNome?: string | null;
+  responsavelTelefone?: string | null;
+  enderecoTexto: string;
+  bairro?: string | null;
+  cidade?: string | null;
+  lat: number;
+  lng: number;
+  origemCoordenada: 'ida' | 'volta' | 'principal';
+  distanciaAnteriorKm: number;
+  tempoDeslocamentoMin: number;
+  horarioPrevisto: string;
+}
+
+export interface TransporteRotaExcedente {
+  alunoId: string;
+  alunoNome: string;
+  turma: string;
+  enderecoTexto: string;
+  motivo: string;
+}
+
+export interface TransporteRotaSemCoordenada {
+  alunoId: string;
+  alunoNome: string;
+  turma: string;
+  motivo: string;
+}
+
+export interface TransporteRotaOutlier {
+  alunoId: string;
+  alunoNome: string;
+  turma: string;
+  enderecoTexto: string;
+  lat: number;
+  lng: number;
+  distanciaEscolaKm: number;
+  origemCoordenada: 'ida' | 'volta' | 'principal';
+  outsideRmcBox: boolean;
+  outsideRadiusKm: boolean;
+  motivo: string;
+}
+
+export interface TransporteRota {
+  id: string;
+  anoLetivo: number;
+  viagemId: string;
+  viagemNome: string;
+  sentido: TransporteViagemSentido;
+  veiculoId: string;
+  veiculoIdentificacao: string;
+  veiculoTipo: TransporteVeiculoTipo;
+  veiculoCapacidade: number;
+  condutorNome: string;
+  condutorTelefone: string;
+  monitorNome?: string | null;
+  monitorTelefone?: string | null;
+  corHex: string;
+  status: TransporteRotaStatus;
+  horarioSaidaPrevisto: string;
+  horarioChegadaPrevisto: string;
+  escolaLat: number;
+  escolaLng: number;
+  escolaEndereco?: string | null;
+  totalAlunos: number;
+  distanciaTotalKm: number;
+  tempoEstimadoMin: number;
+  paradas: TransporteRotaParada[];
+  excedentesCount?: number;
+  criadoEm: string;
+  atualizadoEm: string;
+}
+
+export interface RoteirizacaoOptimizeRequest {
+  anoLetivo: number;
+  viagem: TransporteViagem;
+  escola: {
+    lat: number;
+    lng: number;
+    endereco?: string;
+  };
+  alunos: TransporteAluno[];
+  enderecos: TransporteEndereco[];
+  veiculos: TransporteVeiculo[];
+  config?: {
+    tempoParadaPorAlunoMin?: number | null;
+    tempoMaximoAlunoNoVeiculoMin?: number | null;
+  };
+  rotasTravadas?: TransporteRota[];
+}
+
+export interface RoteirizacaoOptimizeResponse {
+  rotas: TransporteRota[];
+  excedentes: TransporteRotaExcedente[];
+  semCoordenadas: TransporteRotaSemCoordenada[];
+  outliersBloqueados: TransporteRotaOutlier[];
+  totalElegiveis: number;
+  totalAlocados: number;
+  capacidadeTotalFrota: number;
+}
+

@@ -249,6 +249,61 @@ export function extractCepDigits(raw?: string | null): string {
   return String(raw || '').replace(/\D/g, '');
 }
 
+/**
+ * Remove zeros à esquerda de números residenciais (ex.: "04" -> "4", "0012A" -> "12A").
+ */
+export function normalizeNumeroResidencia(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/^0+(?=\d)/, '');
+}
+
+/**
+ * Remove eventual número duplicado no final do logradouro quando igual ao campo numero
+ * (ex.: "Rua Descampado 245" + numero "245" -> "Rua Descampado").
+ */
+export function stripDuplicatedNumberFromLogradouro(
+  logradouro?: string | null,
+  numero?: string | null
+): string {
+  const cleanLog = String(logradouro || '').trim();
+  const normNum = normalizeNumeroResidencia(numero);
+  if (!cleanLog || !normNum || !isNumeroEnderecoValido(normNum)) {
+    return cleanLog;
+  }
+
+  const escapedNum = normNum.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const trailingRegex = new RegExp(
+    `(?:[,\\s-]+(?:n[º°o.]*\\s*)?)0*${escapedNum}\\s*$`,
+    'i'
+  );
+  if (!trailingRegex.test(cleanLog)) {
+    return cleanLog;
+  }
+
+  const stripped = cleanLog.replace(trailingRegex, '').trim();
+  return stripped.length >= 3 ? stripped : cleanLog;
+}
+
+/**
+ * Retorna true apenas para CEP válido de logradouro.
+ * Ignora CEPs terminados em 000, 001 genérico de cidade (XX000-001) ou faixa 900-999 (especiais/condomínios).
+ */
+export function isValidStreetCep(raw?: string | null): boolean {
+  const digits = extractCepDigits(raw);
+  if (digits.length !== 8) return false;
+  if (/^(\d)\1{7}$/.test(digits)) return false;
+
+  const suffix = digits.slice(5);
+  const suffixNum = Number(suffix);
+
+  if (suffix === '000') return false;
+  if (suffixNum >= 900 && suffixNum <= 999) return false;
+  if (suffix === '001' && digits.slice(3, 5) === '00') return false;
+
+  return true;
+}
+
 export function formatMainAddressText(addr: {
   logradouro?: string | null;
   numero?: string | null;

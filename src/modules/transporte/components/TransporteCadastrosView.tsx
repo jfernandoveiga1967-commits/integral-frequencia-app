@@ -9,6 +9,8 @@ import {
   Clock,
   Settings,
   History,
+  Layers,
+  Eraser,
   X,
 } from 'lucide-react';
 import { UserProfile } from '../../../types';
@@ -23,9 +25,12 @@ import {
   TransporteViagemSentido,
 } from '../types';
 import {
+  clearSimulatedTransporteFleet,
   deleteTransporteVeiculo,
+  generateSimulatedTransporteFleet,
   generateTransporteId,
   getActorLabel,
+  isSimulatedTransporteVeiculo,
   saveTransporteConfig,
   saveTransporteVeiculo,
   saveTransporteViagem,
@@ -171,38 +176,122 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
   // MODO 1: VEÍCULOS E CONDUTORES
   // =========================================================================
   if (mode === 'veiculos') {
+    const simulatedCount = veiculos.filter((v) =>
+      isSimulatedTransporteVeiculo(v)
+    ).length;
+    const realCount = veiculos.length - simulatedCount;
+    const isBusy = Boolean(isSaving || saveStatus?.isPending);
+
     return (
       <div className="space-y-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
               Veículos e Condutores ({veiculos.length})
             </h3>
             <p className="text-xs text-slate-500">
               Os veículos ativos compõem a capacidade disponível em cada viagem do dia.
+              {simulatedCount > 0 && (
+                <span className="ml-1.5 font-mono text-slate-700">
+                  ({realCount} reais · {simulatedCount} de simulação)
+                </span>
+              )}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              setVeiculoForm({
-                isEdit: false,
-                data: {
-                  id: generateTransporteId('veic'),
-                  identificacao: '',
-                  tipo: 'van',
-                  capacidade: 15,
-                  condutorNome: '',
-                  condutorTelefone: '',
-                  ativo: true,
-                },
-              })
-            }
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Novo Veículo</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={async () => {
+                if (isBusy) return;
+                setIsSaving(true);
+                try {
+                  await runConfirmedAction(
+                    async () => {
+                      const res = await generateSimulatedTransporteFleet({
+                        actor: getActorLabel(currentUser),
+                      });
+                      await onDataUpdated();
+                      return res;
+                    },
+                    {
+                      pendingMessage:
+                        'Gerando frota de teste (50 Vans + 2 Ônibus) no Firestore...',
+                      successMessage:
+                        'Frota de teste criada no Firestore: 50 Vans (Van 01 a 50) + 2 Ônibus (Ônibus 01 e 02).',
+                    }
+                  );
+                } finally {
+                  setIsSaving(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 disabled:cursor-not-allowed text-indigo-800 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Gerar Frota de Teste (50 Vans + 2 Ônibus)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy || simulatedCount === 0}
+              onClick={async () => {
+                if (isBusy || simulatedCount === 0) return;
+                setIsSaving(true);
+                try {
+                  await runConfirmedAction(
+                    async () => {
+                      const res = await clearSimulatedTransporteFleet({
+                        veiculos,
+                        actor: getActorLabel(currentUser),
+                      });
+                      await onDataUpdated();
+                      return res;
+                    },
+                    {
+                      pendingMessage:
+                        'Removendo veículos de simulação no Firestore...',
+                      successMessage: `${simulatedCount} veículo(s) de simulação removido(s). Cadastros reais e alunos preservados.`,
+                    }
+                  );
+                } finally {
+                  setIsSaving(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 disabled:opacity-50 disabled:cursor-not-allowed text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>
+                Limpar Frota de Teste
+                {simulatedCount > 0 ? ` (${simulatedCount})` : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() =>
+                setVeiculoForm({
+                  isEdit: false,
+                  data: {
+                    id: generateTransporteId('veic'),
+                    identificacao: '',
+                    placa: '',
+                    tipo: 'van',
+                    capacidade: 15,
+                    condutorNome: '',
+                    condutorTelefone: '',
+                    monitorNome: '',
+                    monitorTelefone: '',
+                    ativo: true,
+                  },
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Novo Veículo</span>
+            </button>
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -224,19 +313,35 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     <th className="py-2.5 px-4">Identificação</th>
                     <th className="py-2.5 px-4">Tipo</th>
                     <th className="py-2.5 px-4 text-right">Capacidade</th>
-                    <th className="py-2.5 px-4">Condutor</th>
+                    <th className="py-2.5 px-4">Condutor / Monitor</th>
                     <th className="py-2.5 px-4">Status</th>
                     <th className="py-2.5 px-4 text-right">Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {veiculos.map((v) => (
+                  {veiculos.map((v) => {
+                    const isSim = isSimulatedTransporteVeiculo(v);
+                    return (
                     <tr
                       key={v.id}
                       className={`hover:bg-slate-50/70 ${!v.ativo ? 'opacity-60' : ''}`}
                     >
-                      <td className="py-2.5 px-4 font-bold text-slate-900">
-                        {v.identificacao}
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-slate-900">
+                            {v.identificacao}
+                          </span>
+                          {isSim && (
+                            <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                              Simulação
+                            </span>
+                          )}
+                        </div>
+                        {v.placa && (
+                          <div className="text-[11px] font-mono text-slate-500">
+                            Placa: {v.placa}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 capitalize text-slate-700">
                         {v.tipo}
@@ -249,6 +354,12 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                         {v.condutorTelefone && (
                           <div className="text-[11px] text-slate-500 font-mono">
                             {v.condutorTelefone}
+                          </div>
+                        )}
+                        {v.monitorNome && (
+                          <div className="text-[11px] text-slate-600 mt-0.5">
+                            Monitor: {v.monitorNome}
+                            {v.monitorTelefone ? ` (${v.monitorTelefone})` : ''}
                           </div>
                         )}
                       </td>
@@ -332,7 +443,8 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -356,8 +468,11 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                         veiculo: {
                           ...veiculoForm.data,
                           identificacao: veiculoForm.data.identificacao.trim(),
+                          placa: (veiculoForm.data.placa || '').trim().toUpperCase(),
                           condutorNome: veiculoForm.data.condutorNome.trim(),
                           condutorTelefone: veiculoForm.data.condutorTelefone.trim(),
+                          monitorNome: (veiculoForm.data.monitorNome || '').trim(),
+                          monitorTelefone: (veiculoForm.data.monitorTelefone || '').trim(),
                           capacidade: Number(veiculoForm.data.capacidade) || 1,
                         },
                         anterior,
@@ -391,14 +506,14 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
+                <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Identificação (Placa ou Apelido) *
+                    Identificação *
                   </label>
                   <input
                     type="text"
                     required
-                    placeholder="Ex.: Van 01 - ABC1D23"
+                    placeholder="Ex.: Van 01"
                     value={veiculoForm.data.identificacao}
                     onChange={(e) =>
                       setVeiculoForm({
@@ -407,6 +522,24 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                       })
                     }
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Placa (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex.: ABC-1D23"
+                    value={veiculoForm.data.placa || ''}
+                    onChange={(e) =>
+                      setVeiculoForm({
+                        ...veiculoForm,
+                        data: { ...veiculoForm.data, placa: e.target.value },
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase"
                   />
                 </div>
 
@@ -485,6 +618,43 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                         data: {
                           ...veiculoForm.data,
                           condutorTelefone: e.target.value,
+                        },
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Nome do Monitor (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={veiculoForm.data.monitorNome || ''}
+                    onChange={(e) =>
+                      setVeiculoForm({
+                        ...veiculoForm,
+                        data: { ...veiculoForm.data, monitorNome: e.target.value },
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Telefone do Monitor (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={veiculoForm.data.monitorTelefone || ''}
+                    onChange={(e) =>
+                      setVeiculoForm({
+                        ...veiculoForm,
+                        data: {
+                          ...veiculoForm.data,
+                          monitorTelefone: e.target.value,
                         },
                       })
                     }

@@ -6,7 +6,48 @@ import {
   NominatimGeocoder,
 } from './nominatimService';
 import { HybridTransporteGeocoder } from './hybridGeocoder';
-import { GeocodeRequestAddress } from '../types';
+import {
+  isValidCoordPair,
+  optimizeTripRoutes,
+} from './routeOptimizer';
+import {
+  GeocodeRequestAddress,
+  RoteirizacaoOptimizeRequest,
+} from '../types';
+
+function decodeGooglePolyline(encoded: string): Array<[number, number]> {
+  const points: Array<[number, number]> = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (index < encoded.length) {
+    let shift = 0;
+    let result = 0;
+    let byte = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dLat = result & 1 ? ~(result >> 1) : result >> 1;
+    lat += dLat;
+
+    shift = 0;
+    result = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20 && index < encoded.length);
+    const dLng = result & 1 ? ~(result >> 1) : result >> 1;
+    lng += dLng;
+
+    points.push([Number((lat / 1e5).toFixed(6)), Number((lng / 1e5).toFixed(6))]);
+  }
+
+  return points;
+}
 
 export function createFirestoreGeocacheAdapter(
   getDb: () => Firestore
@@ -46,6 +87,9 @@ export function createTransporteRouter(
       cache: createFirestoreGeocacheAdapter(getDb),
     });
 
+  // Cache em memória limitado para polilinhas do Google Directions (evita custo repetido ao alternar filtros)
+  const geometryMemoryCache = new Map<string, Array<[number, number]>>();
+
   router.get('/status', (_req, res) => {
     const googleActive =
       geocoder instanceof HybridTransporteGeocoder
@@ -55,8 +99,9 @@ export function createTransporteRouter(
     return res.json({
       success: true,
       module: 'transporte-escolar',
-      etapa: 1,
+      etapa: 2,
       googleMapsConfigured: googleActive,
+      directionsEnabled: Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim()),
       geocoder: googleActive
         ? 'Google Maps Geocoding API (fallback gratuito OpenStreetMap Nominatim)'
         : 'OpenStreetMap Nominatim (fallback gratuito ativo — GOOGLE_MAPS_API_KEY não configurada)',
@@ -143,6 +188,147 @@ export function createTransporteRouter(
       return res.status(500).json({
         success: false,
         error: 'Falha interna ao processar solicitação de geocodificação.',
+      });
+    }
+  });
+
+  router.post('/roteirizar', (req, res) => {
+    try {
+      const body = (req.body || {}) as Partial<RoteirizacaoOptimizeRequest>;
+      if (!body.viagem || !body.viagem.id) {
+        return res.status(400).json({
+          success: false,
+          error: 'Selecione uma viagem válida para gerar as rotas.',
+        });
+      }
+      if (!body.escola || !isValidCoordPair(body.escola.lat, body.escola.lng)) {
+        return res.status(400).json({
+          success: false,
+          error:
+            'Coordenadas da escola não configuradas. Defina a localização da escola em Configurações antes de roteirizar.',
+        });
+      }
+
+      const requestPayload: RoteirizacaoOptimizeRequest = {
+        anoLetivo: Number(body.anoLetivo) || 2027,
+        viagem: body.viagem,
+        escola: {
+          lat: Number(body.escola.lat),
+          lng: Number(body.escola.lng),
+          endereco: body.escola.endereco ? String(body.escola.endereco) : undefined,
+        },
+        alunos: Array.isArray(body.alunos) ? body.alunos : [],
+        enderecos: Array.isArray(body.enderecos) ? body.enderecos : [],
+        veiculos: Array.isArray(body.veiculos) ? body.veiculos : [],
+        config: body.config,
+        rotasTravadas: Array.isArray(body.rotasTravadas) ? body.rotasTravadas : [],
+      };
+
+      const result = optimizeTripRoutes(requestPayload);
+      return res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      return res.status(400).json({
+        success: false,
+        error: err?.message || 'Não foi possível gerar as rotas para a viagem selecionada.',
+      });
+    }
+  });
+
+  router.post('/roteirizar/geometria', async (req, res) => {
+    try {
+      const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+      const points = rawPoints
+        .filter((p: any) => p && isValidCoordPair(Number(p.lat), Number(p.lng)))
+        .map((p: any) => ({
+          lat: Number(Number(p.lat).toFixed(6)),
+          lng: Number(Number(p.lng).toFixed(6)),
+        }));
+
+      if (points.length < 2) {
+        return res.status(400).json({
+          success: false,
+          error: 'Informe ao menos 2 pontos válidos para traçar a geometria da rota.',
+        });
+      }
+
+      const fallbackPath: Array<[number, number]> = points.map((p) => [p.lat, p.lng]);
+      const apiKey = process.env.GOOGLE_MAPS_API_KEY?.trim();
+
+      if (!apiKey || points.length > 27) {
+        return res.json({
+          success: true,
+          provider: 'straight',
+          path: fallbackPath,
+        });
+      }
+
+      const cacheKey = points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join('|');
+      const cached = geometryMemoryCache.get(cacheKey);
+      if (cached) {
+        return res.json({
+          success: true,
+          provider: 'google_directions',
+          path: cached,
+        });
+      }
+
+      const origin = `${points[0].lat},${points[0].lng}`;
+      const destination = `${points[points.length - 1].lat},${points[points.length - 1].lng}`;
+      const middle = points.slice(1, -1);
+
+      const url = new URL('https://maps.googleapis.com/maps/api/directions/json');
+      url.searchParams.set('origin', origin);
+      url.searchParams.set('destination', destination);
+      url.searchParams.set('mode', 'driving');
+      url.searchParams.set('language', 'pt-BR');
+      url.searchParams.set('key', apiKey);
+      if (middle.length > 0) {
+        url.searchParams.set(
+          'waypoints',
+          middle.map((p) => `${p.lat},${p.lng}`).join('|')
+        );
+      }
+
+      const resp = await fetch(url.toString(), { method: 'GET' });
+      if (!resp.ok) {
+        return res.json({
+          success: true,
+          provider: 'straight',
+          path: fallbackPath,
+        });
+      }
+
+      const data = await resp.json().catch(() => null);
+      const encoded = data?.routes?.[0]?.overview_polyline?.points;
+      if (data?.status === 'OK' && typeof encoded === 'string' && encoded.length > 0) {
+        const decoded = decodeGooglePolyline(encoded);
+        if (decoded.length >= 2) {
+          if (geometryMemoryCache.size >= 200) {
+            const oldestKey = geometryMemoryCache.keys().next().value;
+            if (oldestKey) geometryMemoryCache.delete(oldestKey);
+          }
+          geometryMemoryCache.set(cacheKey, decoded);
+          return res.json({
+            success: true,
+            provider: 'google_directions',
+            path: decoded,
+          });
+        }
+      }
+
+      return res.json({
+        success: true,
+        provider: 'straight',
+        path: fallbackPath,
+      });
+    } catch {
+      return res.json({
+        success: true,
+        provider: 'straight',
+        path: [],
       });
     }
   });

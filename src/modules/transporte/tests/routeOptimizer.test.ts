@@ -1,0 +1,562 @@
+import assert from 'node:assert/strict';
+import {
+  MAX_RADIAL_BACKTRACK_KM,
+  MAX_ROUTE_DISTANCE_KM,
+  MAX_ROUTE_DURATION_MIN,
+  MAX_SCHOOL_RADIUS_KM,
+  extractEligibleStudentsForTrip,
+  haversineDistanceKm,
+  optimizeTripRoutes,
+  recalculateRouteMetrics,
+  validateCoordinateInRmcPerimeter,
+} from '../server/routeOptimizer';
+import {
+  TransporteAluno,
+  TransporteEndereco,
+  TransporteVeiculo,
+  TransporteViagem,
+} from '../types';
+
+const ESCOLA = {
+  lat: -22.941382,
+  lng: -47.10197,
+  endereco: 'Rua da Escola, 100 - Campinas/SP',
+};
+
+const VIAGEM_IDA: TransporteViagem = {
+  id: 'ida_manha',
+  nome: 'Ida da manhã',
+  sentido: 'ida',
+  horarioLimiteChegada: '07:10',
+  horarioSaidaEscola: null,
+  regraAlunosAtendidos: { descricao: 'Alunos manhã e integral' },
+  ordem: 1,
+};
+
+const VIAGEM_VOLTA: TransporteViagem = {
+  id: 'volta_1200',
+  nome: 'Volta das 12:00',
+  sentido: 'volta',
+  horarioLimiteChegada: null,
+  horarioSaidaEscola: '12:00',
+  regraAlunosAtendidos: { descricao: 'Alunos manhã' },
+  ordem: 2,
+};
+
+function makeAluno(
+  id: string,
+  nome: string,
+  overrides: Partial<TransporteAluno> = {}
+): TransporteAluno {
+  const now = '2026-01-10T10:00:00.000Z';
+  return {
+    id,
+    nome,
+    segmento: 'Fundamental I',
+    turma: '3º Ano A',
+    turno: 'manhã',
+    usaTransporte: true,
+    viagensIds: ['ida_manha', 'volta_1200'],
+    ativo: true,
+    anoLetivo: 2027,
+    criadoEm: now,
+    atualizadoEm: now,
+    ...overrides,
+  };
+}
+
+function makeEndereco(
+  alunoId: string,
+  lat: number | null,
+  lng: number | null,
+  overrides: Partial<TransporteEndereco> = {}
+): TransporteEndereco {
+  return {
+    alunoId,
+    logradouro: `Rua Exemplo ${alunoId}`,
+    numero: '100',
+    bairro: 'Centro',
+    cidade: 'Campinas',
+    lat,
+    lng,
+    status: lat !== null && lng !== null ? 'localizado' : 'pendente',
+    atualizadoEm: '2026-01-10T10:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeVeiculo(
+  id: string,
+  identificacao: string,
+  capacidade: number,
+  ativo = true
+): TransporteVeiculo {
+  return {
+    id,
+    identificacao,
+    tipo: capacidade >= 20 ? 'ônibus' : 'van',
+    capacidade,
+    condutorNome: `Motorista ${identificacao}`,
+    condutorTelefone: '(19) 99999-0000',
+    monitorNome: `Monitor ${identificacao}`,
+    monitorTelefone: '(19) 98888-0000',
+    ativo,
+  };
+}
+
+function runAllTests() {
+  // 1. Respeito estrito à capacidade dos veículos + excedentes explícitos
+  {
+    const alunos: TransporteAluno[] = [];
+    const enderecos: TransporteEndereco[] = [];
+    for (let i = 1; i <= 14; i++) {
+      const id = `al_${i}`;
+      alunos.push(makeAluno(id, `Aluno ${String(i).padStart(2, '0')}`));
+      const angle = (i / 14) * Math.PI * 2;
+      enderecos.push(
+        makeEndereco(
+          id,
+          ESCOLA.lat + Math.sin(angle) * 0.025,
+          ESCOLA.lng + Math.cos(angle) * 0.025
+        )
+      );
+    }
+
+    const veiculos: TransporteVeiculo[] = [
+      makeVeiculo('v1', 'Van 01', 6, true),
+      makeVeiculo('v2', 'Van 02', 5, true),
+      makeVeiculo('v_inativa', 'Van Reserva Inativa', 15, false),
+    ];
+
+    const result = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+
+    assert.equal(result.totalElegiveis, 14);
+    assert.equal(result.capacidadeTotalFrota, 11);
+    assert.equal(result.totalAlocados, 11);
+    assert.equal(result.excedentes.length, 3);
+    assert.ok(result.rotas.every((r) => r.veiculoId !== 'v_inativa'));
+    result.rotas.forEach((rota) => {
+      assert.ok(
+        rota.paradas.length <= rota.veiculoCapacidade,
+        `Capacidade violada em ${rota.veiculoIdentificacao}: ${rota.paradas.length}/${rota.veiculoCapacidade}`
+      );
+      assert.equal(rota.totalAlunos, rota.paradas.length);
+    });
+    console.log('✓ Teste 1 passou: capacidade estrita + excedentes explícitos + frota inativa ignorada');
+  }
+
+  // 2. Uso de latIda/lngIda na Ida e latVolta/lngVolta na Volta com fallback e isolamento por anoLetivo
+  {
+    const a1 = makeAluno('a_ida_volta', 'Lucas Dual', {
+      anoLetivo: 2027,
+      enderecoIda: 'Rua da Vó, 10',
+      latIda: -22.910001,
+      lngIda: -47.080001,
+      enderecoVolta: 'Av do Pai, 500',
+      latVolta: -22.960001,
+      lngVolta: -47.120001,
+    });
+    const a2 = makeAluno('a_fallback', 'Marina Principal', { anoLetivo: 2027 });
+    const aOutroAno = makeAluno('a_2026', 'Pedro 2026', { anoLetivo: 2026 });
+    const aSemCoord = makeAluno('a_pendente', 'Bia Pendente', { anoLetivo: 2027 });
+
+    const enderecos = [
+      makeEndereco('a_ida_volta', -22.95, -47.09),
+      makeEndereco('a_fallback', -22.93, -47.11),
+      makeEndereco('a_2026', -22.92, -47.11),
+      makeEndereco('a_pendente', null, null),
+    ];
+
+    const idaExtraction = extractEligibleStudentsForTrip({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      alunos: [a1, a2, aOutroAno, aSemCoord],
+      enderecos,
+    });
+
+    assert.equal(idaExtraction.eligible.length, 2, 'Somente ano 2027 com coord entra na Ida');
+    assert.equal(idaExtraction.semCoordenadas.length, 1);
+    const lucasIda = idaExtraction.eligible.find((x) => x.aluno.id === 'a_ida_volta')!;
+    assert.equal(lucasIda.origemCoordenada, 'ida');
+    assert.equal(lucasIda.enderecoTexto, 'Rua da Vó, 10');
+    assert.ok(Math.abs(lucasIda.lat - -22.910001) < 1e-6);
+
+    const marinaIda = idaExtraction.eligible.find((x) => x.aluno.id === 'a_fallback')!;
+    assert.equal(marinaIda.origemCoordenada, 'principal');
+
+    const voltaExtraction = extractEligibleStudentsForTrip({
+      anoLetivo: 2027,
+      viagem: VIAGEM_VOLTA,
+      alunos: [a1, a2, aOutroAno, aSemCoord],
+      enderecos,
+    });
+    const lucasVolta = voltaExtraction.eligible.find((x) => x.aluno.id === 'a_ida_volta')!;
+    assert.equal(lucasVolta.origemCoordenada, 'volta');
+    assert.equal(lucasVolta.enderecoTexto, 'Av do Pai, 500');
+    assert.ok(Math.abs(lucasVolta.lat - -22.960001) < 1e-6);
+    console.log('✓ Teste 2 passou: latIda/lngIda, latVolta/lngVolta, fallback principal e isolamento por anoLetivo');
+  }
+
+  // 3. Sentido Ida (mais distante -> Escola no horário limite) vs Sentido Volta (Escola -> entrega crescente)
+  {
+    const perto = makeAluno('perto', 'Aluno Perto');
+    const medio = makeAluno('medio', 'Aluno Médio');
+    const longe = makeAluno('longe', 'Aluno Longe');
+
+    const enderecos = [
+      makeEndereco('perto', ESCOLA.lat + 0.005, ESCOLA.lng + 0.005),
+      makeEndereco('medio', ESCOLA.lat + 0.02, ESCOLA.lng + 0.02),
+      makeEndereco('longe', ESCOLA.lat + 0.045, ESCOLA.lng + 0.045),
+    ];
+    const veiculos = [makeVeiculo('v1', 'Van Única', 15)];
+
+    const idaRes = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos: [perto, medio, longe],
+      enderecos,
+      veiculos,
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+
+    assert.equal(idaRes.rotas.length, 1);
+    const rotaIda = idaRes.rotas[0];
+    assert.equal(rotaIda.horarioChegadaPrevisto, '07:10');
+    assert.equal(rotaIda.paradas[0].alunoId, 'longe', 'Ida deve começar pelo ponto mais distante');
+    assert.equal(rotaIda.paradas[2].alunoId, 'perto', 'Ida deve terminar pelo mais próximo da escola');
+    assert.ok(
+      haversineDistanceKm(ESCOLA, rotaIda.paradas[0]) >
+        haversineDistanceKm(ESCOLA, rotaIda.paradas[2])
+    );
+    assert.ok(
+      rotaIda.paradas[0].horarioPrevisto < rotaIda.paradas[1].horarioPrevisto &&
+        rotaIda.paradas[1].horarioPrevisto < rotaIda.paradas[2].horarioPrevisto &&
+        rotaIda.paradas[2].horarioPrevisto < rotaIda.horarioChegadaPrevisto
+    );
+
+    const voltaRes = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_VOLTA,
+      escola: ESCOLA,
+      alunos: [perto, medio, longe],
+      enderecos,
+      veiculos,
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+
+    const rotaVolta = voltaRes.rotas[0];
+    assert.equal(rotaVolta.horarioSaidaPrevisto, '12:00');
+    assert.equal(rotaVolta.paradas[0].alunoId, 'perto', 'Volta parte da escola entregando primeiro o mais próximo');
+    assert.equal(rotaVolta.paradas[2].alunoId, 'longe');
+    assert.ok(
+      rotaVolta.paradas[0].horarioPrevisto < rotaVolta.paradas[1].horarioPrevisto &&
+        rotaVolta.paradas[1].horarioPrevisto < rotaVolta.paradas[2].horarioPrevisto
+    );
+    console.log('✓ Teste 3 passou: direcionalidade e cálculo de horários na Ida e na Volta');
+  }
+
+  // 4. Agrupamento de irmãos / mesmo condomínio e preservação de rotas confirmadas/travadas
+  {
+    const irmao1 = makeAluno('irm_1', 'Ana Silva');
+    const irmao2 = makeAluno('irm_2', 'Bruno Silva');
+    const outro1 = makeAluno('out_1', 'Carlos Oeste');
+    const outro2 = makeAluno('out_2', 'Daniela Oeste');
+    const outro3 = makeAluno('out_3', 'Eduardo Sul');
+
+    const enderecos = [
+      makeEndereco('irm_1', -22.925, -47.075, { logradouro: 'Rua das Palmeiras', numero: '200' }),
+      makeEndereco('irm_2', -22.92505, -47.07505, { logradouro: 'Rua das Palmeiras', numero: '200' }),
+      makeEndereco('out_1', -22.945, -47.145),
+      makeEndereco('out_2', -22.948, -47.148),
+      makeEndereco('out_3', -22.975, -47.105),
+    ];
+
+    const veiculos = [
+      makeVeiculo('v1', 'Van Alpha', 3),
+      makeVeiculo('v2', 'Van Beta', 3),
+    ];
+
+    const res = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos: [irmao1, irmao2, outro1, outro2, outro3],
+      enderecos,
+      veiculos,
+    });
+
+    const rotaIrmao1 = res.rotas.find((r) => r.paradas.some((p) => p.alunoId === 'irm_1'));
+    const rotaIrmao2 = res.rotas.find((r) => r.paradas.some((p) => p.alunoId === 'irm_2'));
+    assert.ok(rotaIrmao1 && rotaIrmao2);
+    assert.equal(
+      rotaIrmao1.veiculoId,
+      rotaIrmao2.veiculoId,
+      'Irmãos no mesmo endereço devem permanecer juntos no mesmo veículo quando há capacidade'
+    );
+
+    // Trava uma rota e regenera garantindo preservação intacta da rota travada
+    const rotaTravada = { ...rotaIrmao1, status: 'confirmada' as const };
+    const regen = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos: [irmao1, irmao2, outro1, outro2, outro3],
+      enderecos,
+      veiculos,
+      rotasTravadas: [rotaTravada],
+    });
+
+    const lockedPreserved = regen.rotas.find((r) => r.veiculoId === rotaTravada.veiculoId)!;
+    assert.equal(lockedPreserved.status, 'confirmada');
+    assert.deepEqual(
+      lockedPreserved.paradas.map((p) => p.alunoId),
+      rotaTravada.paradas.map((p) => p.alunoId)
+    );
+    assert.equal(regen.totalAlocados, 5);
+    console.log('✓ Teste 4 passou: irmãos/mesmo endereço agrupados e rotas confirmadas preservadas na regeração');
+  }
+
+  // 5. Recálculo manual de sequência (swap) atualiza ordens e distância total
+  {
+    const a1 = makeAluno('s1', 'Primeiro');
+    const a2 = makeAluno('s2', 'Segundo');
+    const res = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_VOLTA,
+      escola: ESCOLA,
+      alunos: [a1, a2],
+      enderecos: [
+        makeEndereco('s1', ESCOLA.lat + 0.004, ESCOLA.lng),
+        makeEndereco('s2', ESCOLA.lat + 0.03, ESCOLA.lng),
+      ],
+      veiculos: [makeVeiculo('v1', 'Van Teste', 10)],
+    });
+
+    const rotaOriginal = res.rotas[0];
+    assert.equal(rotaOriginal.paradas[0].alunoId, 's1');
+
+    // Inverte manualmente para colocar o mais distante primeiro (deve aumentar a distância percorrida ida-e-volta parcial)
+    const invertida = recalculateRouteMetrics({
+      rota: {
+        ...rotaOriginal,
+        paradas: [rotaOriginal.paradas[1], rotaOriginal.paradas[0]],
+      },
+      viagem: VIAGEM_VOLTA,
+    });
+    assert.equal(invertida.paradas[0].ordem, 1);
+    assert.equal(invertida.paradas[0].alunoId, 's2');
+    assert.equal(invertida.paradas[1].ordem, 2);
+    assert.ok(invertida.distanciaTotalKm > rotaOriginal.distanciaTotalKm);
+    console.log('✓ Teste 5 passou: recálculo manual após reordenação atualiza métricas e horários');
+  }
+
+  // 6. Bloqueio de Outliers Geográficos (Três Corações MG / > 45 km / fora da RMC)
+  {
+    const TRES_CORACOES = { lat: -21.6929, lng: -45.2528 };
+    const perim = validateCoordinateInRmcPerimeter(TRES_CORACOES, ESCOLA);
+    assert.equal(perim.valid, false);
+    assert.equal(perim.outsideRmcBox, true);
+    assert.equal(perim.outsideRadiusKm, true);
+    assert.ok(perim.distanceKm > MAX_SCHOOL_RADIUS_KM);
+
+    const normalAluno = makeAluno('ok_1', 'Lucas Campinas');
+    const outlierPrincipal = makeAluno('out_mg', 'João Três Corações');
+    const outlierIda = makeAluno('out_ida', 'Maria Ida MG', {
+      enderecoIda: 'Fazenda Fora RMC',
+      latIda: -21.701,
+      lngIda: -45.261,
+    });
+    const outlierVolta = makeAluno('out_volta', 'Pedro Volta MG', {
+      enderecoVolta: 'Praia Litoral',
+      latVolta: -23.9608,
+      lngVolta: -46.3336,
+    });
+
+    const enderecos = [
+      makeEndereco('ok_1', ESCOLA.lat + 0.015, ESCOLA.lng + 0.015),
+      makeEndereco('out_mg', TRES_CORACOES.lat, TRES_CORACOES.lng, {
+        logradouro: 'Rua Três Corações',
+        cidade: 'Três Corações',
+      }),
+      makeEndereco('out_ida', ESCOLA.lat + 0.02, ESCOLA.lng + 0.01),
+      makeEndereco('out_volta', ESCOLA.lat + 0.02, ESCOLA.lng + 0.02),
+    ];
+
+    const veiculos = [makeVeiculo('v1', 'Van RMC', 15)];
+    const resIda = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos: [normalAluno, outlierPrincipal, outlierIda, outlierVolta],
+      enderecos,
+      veiculos,
+    });
+
+    assert.equal(resIda.totalElegiveis, 2, 'ok_1 e out_volta (principal em Campinas) entram na Ida');
+    assert.equal(resIda.outliersBloqueados.length, 2, 'out_mg e out_ida devem ser bloqueados na Ida');
+    assert.ok(
+      resIda.outliersBloqueados.some((o) => o.alunoId === 'out_mg' && o.distanciaEscolaKm > 150)
+    );
+    assert.ok(
+      resIda.outliersBloqueados.some((o) => o.alunoId === 'out_ida' && o.origemCoordenada === 'ida')
+    );
+    resIda.rotas.forEach((r) => {
+      assert.ok(
+        r.paradas.every((p) => p.alunoId !== 'out_mg' && p.alunoId !== 'out_ida'),
+        'Outliers jamais podem aparecer em nenhuma rota'
+      );
+    });
+
+    const resVolta = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_VOLTA,
+      escola: ESCOLA,
+      alunos: [normalAluno, outlierPrincipal, outlierIda, outlierVolta],
+      enderecos,
+      veiculos,
+    });
+    assert.ok(
+      resVolta.outliersBloqueados.some((o) => o.alunoId === 'out_volta' && o.origemCoordenada === 'volta')
+    );
+    assert.ok(
+      resVolta.rotas.every((r) =>
+        r.paradas.every((p) => p.alunoId !== 'out_mg' && p.alunoId !== 'out_volta')
+      )
+    );
+    console.log('✓ Teste 6 passou: outliers geográficos (>45km / fora da RMC) bloqueados na Ida, Volta e rotas');
+  }
+
+  // 7. Guarda anti-contrafluxo (sem retornos radiais > 2,5 km na Ida ou na Volta)
+  {
+    const alunos: TransporteAluno[] = [];
+    const enderecos: TransporteEndereco[] = [];
+    const radialOffsets = [0.015, 0.04, 0.08, 0.12, 0.15, 0.025, 0.095];
+    radialOffsets.forEach((off, idx) => {
+      const id = `cf_${idx}`;
+      alunos.push(makeAluno(id, `Aluno Radial ${idx}`));
+      enderecos.push(
+        makeEndereco(id, ESCOLA.lat + off, ESCOLA.lng + (idx % 2 === 0 ? 0.01 : -0.01))
+      );
+    });
+
+    const resIda = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [makeVeiculo('v1', 'Van Corredor', 15)],
+    });
+
+    assert.equal(resIda.rotas.length, 1);
+    let minRadialSeen = Infinity;
+    for (const p of resIda.rotas[0].paradas) {
+      const d = haversineDistanceKm(ESCOLA, p);
+      if (minRadialSeen < Infinity) {
+        assert.ok(
+          d - minRadialSeen <= MAX_RADIAL_BACKTRACK_KM + 1e-6,
+          `Contrafluxo detectado na Ida: voltou ${d - minRadialSeen} km para fora`
+        );
+      }
+      minRadialSeen = Math.min(minRadialSeen, d);
+    }
+
+    const resVolta = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_VOLTA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [makeVeiculo('v1', 'Van Corredor', 15)],
+    });
+    assert.equal(resVolta.rotas.length, 1);
+    let maxRadialSeen = 0;
+    for (const p of resVolta.rotas[0].paradas) {
+      const d = haversineDistanceKm(ESCOLA, p);
+      assert.ok(
+        maxRadialSeen - d <= MAX_RADIAL_BACKTRACK_KM + 1e-6,
+        `Contrafluxo detectado na Volta: voltou ${maxRadialSeen - d} km para dentro`
+      );
+      maxRadialSeen = Math.max(maxRadialSeen, d);
+    }
+    console.log('✓ Teste 7 passou: sequenciamento sem contrafluxo radial (>2,5 km) na Ida e na Volta');
+  }
+
+  // 8. Limite de extensão (35 km) e duração (65 min) divide para outro veículo mesmo com assentos livres
+  {
+    const alunos: TransporteAluno[] = [];
+    const enderecos: TransporteEndereco[] = [];
+    for (let i = 0; i < 24; i++) {
+      const id = `cap_${i}`;
+      alunos.push(makeAluno(id, `Aluno Extensao ${String(i).padStart(2, '0')}`));
+      const angle = (i / 24) * Math.PI * 0.6;
+      const radius = 0.035 + (i % 4) * 0.008; // ~4 a 6,5 km da escola
+      enderecos.push(
+        makeEndereco(id, ESCOLA.lat + Math.sin(angle) * radius, ESCOLA.lng + Math.cos(angle) * radius)
+      );
+    }
+
+    // Ônibus 01 (44 lugares) comportaria todos os 24 por assento, mas 24 paradas + deslocamento
+    // ultrapassariam 65 min, forçando a divisão automática com outros veículos disponíveis.
+    const veiculos = [
+      makeVeiculo('bus_1', 'Ônibus 01', 44),
+      makeVeiculo('bus_2', 'Ônibus 02', 44),
+      makeVeiculo('van_3', 'Van Apoio 03', 15),
+    ];
+
+    const res = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+
+    assert.equal(res.totalAlocados, 24);
+    assert.ok(
+      res.rotas.length >= 2,
+      'Deve dividir entre múltiplos veículos ao atingir teto de 35 km / 65 min mesmo com assentos livres'
+    );
+    res.rotas.forEach((r) => {
+      if (r.paradas.length > 1) {
+        assert.ok(
+          r.distanciaTotalKm <= MAX_ROUTE_DISTANCE_KM,
+          `Rota ${r.veiculoIdentificacao} excedeu ${MAX_ROUTE_DISTANCE_KM} km (${r.distanciaTotalKm} km)`
+        );
+        assert.ok(
+          r.tempoEstimadoMin <= MAX_ROUTE_DURATION_MIN,
+          `Rota ${r.veiculoIdentificacao} excedeu ${MAX_ROUTE_DURATION_MIN} min (${r.tempoEstimadoMin} min)`
+        );
+      }
+    });
+
+    // Com apenas 1 ônibus disponível, respeita o teto de 65 min/35 km e reporta excedentes operacionais
+    const singleBusRes = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [makeVeiculo('bus_1', 'Ônibus 01', 44)],
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+    assert.equal(singleBusRes.rotas.length, 1);
+    assert.ok(singleBusRes.rotas[0].distanciaTotalKm <= MAX_ROUTE_DISTANCE_KM);
+    assert.ok(singleBusRes.rotas[0].tempoEstimadoMin <= MAX_ROUTE_DURATION_MIN);
+    assert.ok(singleBusRes.excedentes.length > 0);
+    console.log('✓ Teste 8 passou: limite operacional de 35 km e 65 min divide rotas automaticamente');
+  }
+}
+
+runAllTests();

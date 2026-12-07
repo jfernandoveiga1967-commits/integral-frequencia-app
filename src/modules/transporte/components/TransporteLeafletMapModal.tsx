@@ -1,9 +1,28 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { MapPin, RotateCcw, Check, X, Compass, Search, Loader2, AlertCircle } from 'lucide-react';
+import {
+  MapPin,
+  RotateCcw,
+  Check,
+  X,
+  Compass,
+  Search,
+  Loader2,
+  AlertCircle,
+  Users,
+} from 'lucide-react';
 import { UserProfile } from '../../../types';
 import { searchMapCenterViaServer } from '../services/transporteApiService';
+import {
+  isValidCoordPair,
+  validateCoordinateInRmcPerimeter,
+} from '../server/routeOptimizer';
+import {
+  parseDirectCoordinatesInput,
+  SameAddressBatchCandidate,
+  SiblingPositionSuggestion,
+} from '../utils/siblingAddressUtils';
 
 interface TransporteLeafletMapModalProps {
   isOpen: boolean;
@@ -21,24 +40,22 @@ interface TransporteLeafletMapModalProps {
   viewportFallbackLat?: number;
   viewportFallbackLng?: number;
   isSaving?: boolean;
-  onConfirm: (lat: number, lng: number) => Promise<boolean | void> | boolean | void;
+  /** Exige que coordenadas digitadas diretamente estejam dentro do perímetro da RMC (padrão: true) */
+  requireRmcValidation?: boolean;
+  /** Sugestões de irmãos/moradores do mesmo ano letivo com coordenadas válidas na RMC */
+  siblingSuggestions?: SiblingPositionSuggestion[];
+  /** Outros alunos ativos no mesmo endereço normalizado elegíveis para atualização em lote */
+  batchSiblings?: SameAddressBatchCandidate[];
+  onConfirm: (
+    lat: number,
+    lng: number,
+    applyToSiblingIds?: string[]
+  ) => Promise<boolean | void> | boolean | void;
   onClose: () => void;
 }
 
 const DEFAULT_VIEWPORT_LAT = -22.941382;
 const DEFAULT_VIEWPORT_LNG = -47.10197;
-
-function parseDirectCoords(input: string): { lat: number; lng: number } | null {
-  const match = input
-    .trim()
-    .match(/^(-?\d{1,2}(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:[.,]\d+)?)$/);
-  if (!match) return null;
-  const lat = Number(match[1].replace(',', '.'));
-  const lng = Number(match[2].replace(',', '.'));
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
-  return { lat, lng };
-}
 
 function createPinIcon(colorHex: string, label?: string): L.DivIcon {
   const safeLabel = label
@@ -72,6 +89,9 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   viewportFallbackLat,
   viewportFallbackLng,
   isSaving = false,
+  requireRmcValidation = true,
+  siblingSuggestions = [],
+  batchSiblings = [],
   onConfirm,
   onClose,
 }) => {
@@ -98,6 +118,14 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     ? schoolLng
     : viewportFallbackLng ?? DEFAULT_VIEWPORT_LNG;
 
+  const escolaCoord = useMemo(
+    () =>
+      isValidCoordPair(schoolLat, schoolLng)
+        ? { lat: schoolLat, lng: schoolLng }
+        : null,
+    [schoolLat, schoolLng]
+  );
+
   const [selectedLat, setSelectedLat] = useState<number | null>(
     hasSavedPoint ? initialLat! : null
   );
@@ -108,6 +136,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [applyToBatch, setApplyToBatch] = useState<boolean>(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -116,6 +145,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     setSearchQuery(defaultSearchQuery || '');
     setSearchFeedback(null);
     setModalError(null);
+    setApplyToBatch(false);
   }, [isOpen, hasSavedPoint, initialLat, initialLng, defaultSearchQuery]);
 
   useEffect(() => {
@@ -196,6 +226,40 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
 
   if (!isOpen) return null;
 
+  const applyDirectCoordsIfValid = (
+    coords: { lat: number; lng: number }
+  ): boolean => {
+    if (requireRmcValidation) {
+      const check = validateCoordinateInRmcPerimeter(coords, escolaCoord);
+      if (!check.valid) {
+        setSearchFeedback(null);
+        setModalError(
+          check.motivo ||
+            'As coordenadas informadas estão fora da Região Metropolitana de Campinas (RMC).'
+        );
+        return false;
+      }
+    }
+
+    if (mapRef.current) {
+      mapRef.current.setView([coords.lat, coords.lng], 17);
+    }
+    placeMarkerRef.current?.(coords.lat, coords.lng);
+    setModalError(null);
+    setSearchFeedback(
+      `Coordenadas válidas na RMC aplicadas (${coords.lat.toFixed(6)}, ${coords.lng.toFixed(6)}). Ajuste o pino se necessário e clique em Confirmar.`
+    );
+    return true;
+  };
+
+  const handleSearchInputChange = (nextValue: string) => {
+    setSearchQuery(nextValue);
+    const direct = parseDirectCoordinatesInput(nextValue);
+    if (direct && direct.minDecimals >= 4) {
+      applyDirectCoordsIfValid({ lat: direct.lat, lng: direct.lng });
+    }
+  };
+
   const handleSearchMap = async () => {
     const clean = searchQuery.trim();
     if (clean.length < 3 || isSearching || isSaving) {
@@ -208,15 +272,9 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     setModalError(null);
     setSearchFeedback(null);
 
-    const directCoords = parseDirectCoords(clean);
+    const directCoords = parseDirectCoordinatesInput(clean);
     if (directCoords) {
-      if (mapRef.current) {
-        mapRef.current.setView([directCoords.lat, directCoords.lng], 17);
-      }
-      placeMarkerRef.current?.(directCoords.lat, directCoords.lng);
-      setSearchFeedback(
-        `Mapa centralizado nas coordenadas ${directCoords.lat.toFixed(6)}, ${directCoords.lng.toFixed(6)}. Ajuste o pino se necessário e clique em Confirmar.`
-      );
+      applyDirectCoordsIfValid({ lat: directCoords.lat, lng: directCoords.lng });
       return;
     }
 
@@ -238,6 +296,18 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
     } finally {
       setIsSearching(false);
     }
+  };
+
+  const handleUseSiblingPosition = (suggestion: SiblingPositionSuggestion) => {
+    if (isSaving) return;
+    if (mapRef.current) {
+      mapRef.current.setView([suggestion.lat, suggestion.lng], 17);
+    }
+    placeMarkerRef.current?.(suggestion.lat, suggestion.lng);
+    setModalError(null);
+    setSearchFeedback(
+      `Posição copiada de ${suggestion.alunoNome} (${suggestion.lat.toFixed(6)}, ${suggestion.lng.toFixed(6)}). Clique em Confirmar Posição Manual para gravar.`
+    );
   };
 
   const handleReset = () => {
@@ -267,8 +337,12 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
       return;
     }
     setModalError(null);
+    const batchIds =
+      applyToBatch && batchSiblings.length > 0
+        ? batchSiblings.map((b) => b.aluno.id)
+        : undefined;
     try {
-      const res = await onConfirm(latNum, lngNum);
+      const res = await onConfirm(latNum, lngNum, batchIds);
       if (res === false) {
         setModalError(
           'Não foi possível confirmar no Firestore. Verifique os detalhes no aviso acima ou tente novamente.'
@@ -280,6 +354,8 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
   };
 
   const displayedError = errorMessage || modalError;
+  const primarySuggestion = siblingSuggestions[0] || null;
+  const extraSuggestions = siblingSuggestions.slice(1, 4);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
@@ -315,7 +391,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => handleSearchInputChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
@@ -323,7 +399,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
                   void handleSearchMap();
                 }
               }}
-              placeholder="Buscar endereço, CEP (ex.: 13015-001) ou coordenadas (lat, lng)..."
+              placeholder="Buscar endereço, CEP (ex.: 13015-001) ou coordenadas (ex.: -22.92345, -47.01234)..."
               className="w-full pl-9 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
             />
           </div>
@@ -342,6 +418,55 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
           </button>
         </div>
 
+        {/* Banner rápido de irmãos / mesmo endereço com coordenadas válidas na RMC */}
+        {primarySuggestion && (
+          <div className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 text-xs text-indigo-950">
+                <Users className="w-4 h-4 text-indigo-600 shrink-0" />
+                <div className="min-w-0">
+                  <span className="font-bold">{primarySuggestion.matchLabel}:</span>{' '}
+                  <span className="text-indigo-800 truncate">
+                    {primarySuggestion.turma} • {primarySuggestion.addressSummary}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => handleUseSiblingPosition(primarySuggestion)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer shrink-0 transition-colors"
+              >
+                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Usar mesma posição de {primarySuggestion.alunoNome} (
+                  {primarySuggestion.lat.toFixed(5)}, {primarySuggestion.lng.toFixed(5)})
+                </span>
+              </button>
+            </div>
+
+            {extraSuggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-indigo-900">
+                <span className="font-semibold text-indigo-700">Outras correspondências:</span>
+                {extraSuggestions.map((s) => (
+                  <button
+                    key={s.alunoId}
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => handleUseSiblingPosition(s)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-900 font-semibold cursor-pointer"
+                    title={`${s.matchLabel} • ${s.addressSummary}`}
+                  >
+                    <span>
+                      Usar mesma posição de {s.alunoNome} ({s.lat.toFixed(5)}, {s.lng.toFixed(5)})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {searchFeedback && (
           <div className="px-4 py-1.5 bg-emerald-50 border-b border-emerald-200 text-[11px] font-medium text-emerald-800">
             {searchFeedback}
@@ -359,7 +484,7 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
           <div className="flex items-center gap-2">
             <Compass className="w-4 h-4 text-indigo-600 shrink-0" />
             <span>
-              Busque acima, clique no mapa para marcar ou arraste o pino azul até o portão exato.
+              Busque acima, cole coordenadas (lat, lng), clique no mapa ou arraste o pino azul até o portão exato.
             </span>
           </div>
           <div className="font-mono tabular-nums text-slate-800 font-semibold">
@@ -369,9 +494,37 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
           </div>
         </div>
 
-        <div className="relative flex-1 min-h-[320px] sm:min-h-[410px] bg-slate-100">
-          <div ref={containerRef} className="w-full h-full min-h-[320px] sm:min-h-[410px]" />
+        <div className="relative flex-1 min-h-[290px] sm:min-h-[380px] bg-slate-100">
+          <div ref={containerRef} className="w-full h-full min-h-[290px] sm:min-h-[380px]" />
         </div>
+
+        {/* Opção de aplicação em lote para irmãos/moradores no mesmo endereço */}
+        {batchSiblings.length > 0 && (
+          <div className="px-4 sm:px-6 py-2.5 bg-amber-50/80 border-t border-amber-200">
+            <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={applyToBatch}
+                disabled={isSaving}
+                onChange={(e) => setApplyToBatch(e.target.checked)}
+                className="mt-0.5 rounded border-amber-400 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+              />
+              <div className="min-w-0">
+                <span className="font-bold text-slate-900">
+                  Aplicar também aos outros {batchSiblings.length}{' '}
+                  {batchSiblings.length === 1
+                    ? 'irmão/morador no mesmo endereço'
+                    : 'irmãos/moradores no mesmo endereço'}
+                </span>
+                <div className="text-[11px] text-slate-600 truncate">
+                  {batchSiblings
+                    .map((b) => `${b.aluno.nome} (${b.aluno.turma})`)
+                    .join(' • ')}
+                </div>
+              </div>
+            </label>
+          </div>
+        )}
 
         <div className="px-4 sm:px-6 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <button
@@ -400,7 +553,13 @@ export const TransporteLeafletMapModal: React.FC<TransporteLeafletMapModalProps>
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold transition-colors cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" />
-              <span>{isSaving ? 'Salvando...' : 'Confirmar Posição Manual'}</span>
+              <span>
+                {isSaving
+                  ? 'Salvando...'
+                  : applyToBatch && batchSiblings.length > 0
+                  ? `Confirmar Posição Manual (${1 + batchSiblings.length} alunos)`
+                  : 'Confirmar Posição Manual'}
+              </span>
             </button>
           </div>
         </div>

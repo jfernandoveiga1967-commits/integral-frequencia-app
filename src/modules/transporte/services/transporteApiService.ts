@@ -4,7 +4,12 @@ import {
   getServerSessionToken,
   getSofiaAuthHeaders,
 } from '../../../services/authSessionService';
-import { GeocodeRequestAddress, GeocodeResponseItem } from '../types';
+import {
+  GeocodeRequestAddress,
+  GeocodeResponseItem,
+  RoteirizacaoOptimizeRequest,
+  RoteirizacaoOptimizeResponse,
+} from '../types';
 
 async function ensureAdminServerHeaders(currentUser?: UserProfile | null): Promise<Record<string, string>> {
   if (!getServerSessionToken() && currentUser?.email && currentUser?.pin) {
@@ -155,4 +160,66 @@ export async function searchMapCenterViaServer(params: {
     lng: data.lng,
     label: String(data.label || cleanQuery),
   };
+}
+
+export async function optimizeRoutesViaServer(params: {
+  payload: RoteirizacaoOptimizeRequest;
+  currentUser?: UserProfile | null;
+}): Promise<RoteirizacaoOptimizeResponse> {
+  const headers = await ensureAdminServerHeaders(params.currentUser);
+  const response = await fetch('/api/transporte/roteirizar', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(params.payload),
+  });
+
+  if (response.status === 401 || response.status === 403) {
+    throw new Error(
+      'Sessão administrativa expirada ou sem permissão no servidor para gerar rotas.'
+    );
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || !data.success) {
+    throw new Error(
+      data?.error || 'Falha no servidor ao calcular as rotas automáticas da viagem.'
+    );
+  }
+
+  return {
+    rotas: Array.isArray(data.rotas) ? data.rotas : [],
+    excedentes: Array.isArray(data.excedentes) ? data.excedentes : [],
+    semCoordenadas: Array.isArray(data.semCoordenadas) ? data.semCoordenadas : [],
+    outliersBloqueados: Array.isArray(data.outliersBloqueados) ? data.outliersBloqueados : [],
+    totalElegiveis: Number(data.totalElegiveis || 0),
+    totalAlocados: Number(data.totalAlocados || 0),
+    capacidadeTotalFrota: Number(data.capacidadeTotalFrota || 0),
+  };
+}
+
+export async function fetchRouteGeometryViaServer(params: {
+  points: Array<{ lat: number; lng: number }>;
+  currentUser?: UserProfile | null;
+}): Promise<Array<[number, number]>> {
+  const fallback: Array<[number, number]> = params.points.map((p) => [p.lat, p.lng]);
+  if (params.points.length < 2) return fallback;
+
+  try {
+    const headers = await ensureAdminServerHeaders(params.currentUser);
+    const response = await fetch('/api/transporte/roteirizar/geometria', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ points: params.points }),
+    });
+    if (!response.ok) return fallback;
+    const data = await response.json().catch(() => null);
+    if (data && data.success && Array.isArray(data.path) && data.path.length >= 2) {
+      return data.path as Array<[number, number]>;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
 }

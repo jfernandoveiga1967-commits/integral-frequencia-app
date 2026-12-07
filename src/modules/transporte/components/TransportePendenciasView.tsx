@@ -5,6 +5,7 @@ import {
   RefreshCw,
   CheckCircle2,
   Search,
+  ShieldAlert,
 } from 'lucide-react';
 import { UserProfile } from '../../../types';
 import {
@@ -14,11 +15,19 @@ import {
   TransporteEnderecoPrecisao,
   TransporteEnderecoStatus,
 } from '../types';
+import {
+  MAX_SCHOOL_RADIUS_KM,
+  isValidCoordPair,
+  validateCoordinateInRmcPerimeter,
+} from '../server/routeOptimizer';
 import { geocodeAddressBatchViaServer } from '../services/transporteApiService';
 import {
   adjustTransporteEnderecoManual,
+  applyManualPinBatchToAlunos,
   getActorLabel,
+  ManualPinBatchTarget,
   saveTransporteAlunoComEndereco,
+  updateTransporteAlunosAndEnderecosBatch,
   updateTransporteEnderecosBatch,
 } from '../services/transporteFirestoreService';
 import {
@@ -29,6 +38,10 @@ import {
   normalizeAnoLetivo,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
+import {
+  findSameAddressBatchCandidates,
+  findSiblingPositionSuggestions,
+} from '../utils/siblingAddressUtils';
 import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
 
 interface TransportePendenciasViewProps {
@@ -56,7 +69,9 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   onDataUpdated,
 }) => {
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
-  const [statusFilter, setStatusFilter] = useState<'pendente' | 'todos'>('pendente');
+  const [statusFilter, setStatusFilter] = useState<'pendente' | 'todos' | 'fora_rmc'>(
+    'pendente'
+  );
   const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
     String(anoLetivoAtivo)
   );
@@ -69,6 +84,11 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   const [mapTarget, setMapTarget] = useState<{
     aluno: TransporteAluno;
     endereco: TransporteEndereco;
+    mode: 'principal' | 'ida' | 'volta';
+  } | null>(null);
+  const [rmcAuditMessage, setRmcAuditMessage] = useState<{
+    type: 'ok' | 'alert';
+    text: string;
   } | null>(null);
   const [isSavingPin, setIsSavingPin] = useState(false);
   const [isSavingAddress, setIsSavingAddress] = useState(false);
@@ -94,6 +114,99 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
     enderecos.forEach((e) => map.set(e.alunoId, e));
     return map;
   }, [enderecos]);
+
+  const escolaCoord = useMemo(
+    () =>
+      config && isValidCoordPair(config.lat, config.lng)
+        ? { lat: config.lat, lng: config.lng }
+        : null,
+    [config]
+  );
+
+  interface OutlierAuditInfo {
+    maxDistanceKm: number;
+    outPrincipal: boolean;
+    outIda: boolean;
+    outVolta: boolean;
+    labels: string[];
+  }
+
+  const outOfRmcByAlunoId = useMemo(() => {
+    const map = new Map<string, OutlierAuditInfo>();
+    alunos.forEach((aluno) => {
+      if (!aluno.ativo || !aluno.usaTransporte) return;
+      if (filterAnoLetivo !== 'todos') {
+        const ano = normalizeAnoLetivo(aluno.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+        if (String(ano) !== filterAnoLetivo) return;
+      }
+
+      const end = enderecoByAlunoId.get(aluno.id);
+      const labels: string[] = [];
+      let maxDistanceKm = 0;
+      let outPrincipal = false;
+      let outIda = false;
+      let outVolta = false;
+
+      if (end && isValidCoordPair(end.lat, end.lng)) {
+        const res = validateCoordinateInRmcPerimeter(
+          { lat: end.lat, lng: end.lng },
+          escolaCoord
+        );
+        if (!res.valid) {
+          outPrincipal = true;
+          maxDistanceKm = Math.max(maxDistanceKm, res.distanceKm);
+          labels.push(
+            `Principal (${end.lat.toFixed(4)}, ${end.lng.toFixed(4)}${
+              res.distanceKm > 0 ? ` · ${res.distanceKm.toFixed(1)} km` : ''
+            })`
+          );
+        }
+      }
+
+      if (isValidCoordPair(aluno.latIda, aluno.lngIda)) {
+        const res = validateCoordinateInRmcPerimeter(
+          { lat: aluno.latIda, lng: aluno.lngIda },
+          escolaCoord
+        );
+        if (!res.valid) {
+          outIda = true;
+          maxDistanceKm = Math.max(maxDistanceKm, res.distanceKm);
+          labels.push(
+            `Ida (${aluno.latIda.toFixed(4)}, ${aluno.lngIda.toFixed(4)}${
+              res.distanceKm > 0 ? ` · ${res.distanceKm.toFixed(1)} km` : ''
+            })`
+          );
+        }
+      }
+
+      if (isValidCoordPair(aluno.latVolta, aluno.lngVolta)) {
+        const res = validateCoordinateInRmcPerimeter(
+          { lat: aluno.latVolta, lng: aluno.lngVolta },
+          escolaCoord
+        );
+        if (!res.valid) {
+          outVolta = true;
+          maxDistanceKm = Math.max(maxDistanceKm, res.distanceKm);
+          labels.push(
+            `Volta (${aluno.latVolta.toFixed(4)}, ${aluno.lngVolta.toFixed(4)}${
+              res.distanceKm > 0 ? ` · ${res.distanceKm.toFixed(1)} km` : ''
+            })`
+          );
+        }
+      }
+
+      if (labels.length > 0) {
+        map.set(aluno.id, {
+          maxDistanceKm,
+          outPrincipal,
+          outIda,
+          outVolta,
+          labels,
+        });
+      }
+    });
+    return map;
+  }, [alunos, enderecoByAlunoId, filterAnoLetivo, escolaCoord]);
 
   const anosDisponiveis = useMemo(() => {
     const set = new Set<number>([anoLetivoAtivo]);
@@ -126,10 +239,17 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           motivoPendencia: 'Endereço ainda não cadastrado',
           atualizadoEm: aluno.atualizadoEm,
         };
-        return { aluno, endereco };
+        return {
+          aluno,
+          endereco,
+          outlierInfo: outOfRmcByAlunoId.get(aluno.id) || null,
+        };
       })
-      .filter(({ aluno, endereco }) => {
+      .filter(({ aluno, endereco, outlierInfo }) => {
         if (statusFilter === 'pendente' && endereco.status !== 'pendente') {
+          return false;
+        }
+        if (statusFilter === 'fora_rmc' && !outlierInfo) {
           return false;
         }
         if (q) {
@@ -138,26 +258,187 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         }
         return true;
       });
-  }, [alunos, enderecoByAlunoId, statusFilter, filterAnoLetivo, search]);
+  }, [alunos, enderecoByAlunoId, outOfRmcByAlunoId, statusFilter, filterAnoLetivo, search]);
 
-  const handleConfirmManualPin = async (lat: number, lng: number): Promise<boolean> => {
+  const handleScanOutOfRmc = () => {
+    const count = outOfRmcByAlunoId.size;
+    if (count === 0) {
+      setRmcAuditMessage({
+        type: 'ok',
+        text: `Auditoria concluída: todas as coordenadas cadastradas estão dentro da Região Metropolitana de Campinas (raio <= ${MAX_SCHOOL_RADIUS_KM} km).`,
+      });
+      if (statusFilter === 'fora_rmc') {
+        setStatusFilter('pendente');
+      }
+      return;
+    }
+
+    setStatusFilter('fora_rmc');
+    setRmcAuditMessage({
+      type: 'alert',
+      text: `Auditoria identificou ${count} cadastro(s) com coordenada fora da RMC ou além de ${MAX_SCHOOL_RADIUS_KM} km da escola. Posicione no mapa ou limpe os pontos inválidos.`,
+    });
+  };
+
+  const handleClearAllOutlierCoords = async () => {
+    if (outOfRmcByAlunoId.size === 0 || isBatchProcessing) return;
+    const nowIso = new Date().toISOString();
+    const alunosToUpdate: TransporteAluno[] = [];
+    const enderecosToUpdate: TransporteEndereco[] = [];
+
+    alunos.forEach((aluno) => {
+      const info = outOfRmcByAlunoId.get(aluno.id);
+      if (!info) return;
+      const end = enderecoByAlunoId.get(aluno.id);
+      if (info.outIda || info.outVolta) {
+        alunosToUpdate.push({
+          ...aluno,
+          latIda: info.outIda ? null : aluno.latIda,
+          lngIda: info.outIda ? null : aluno.lngIda,
+          latVolta: info.outVolta ? null : aluno.latVolta,
+          lngVolta: info.outVolta ? null : aluno.lngVolta,
+          atualizadoEm: nowIso,
+        });
+      }
+      if (info.outPrincipal && end) {
+        enderecosToUpdate.push({
+          ...end,
+          lat: null,
+          lng: null,
+          status: 'pendente',
+          precisao: null,
+          motivoPendencia: `Coordenada fora da RMC (${info.maxDistanceKm.toFixed(1)} km da escola) limpa pela auditoria.`,
+          atualizadoEm: nowIso,
+        });
+      }
+    });
+
+    const totalAffected = outOfRmcByAlunoId.size;
+    await runConfirmedAction(
+      async () => {
+        await updateTransporteAlunosAndEnderecosBatch({
+          alunos: alunosToUpdate,
+          enderecos: enderecosToUpdate,
+        });
+        await onDataUpdated();
+        setStatusFilter('pendente');
+        setRmcAuditMessage({
+          type: 'ok',
+          text: `${totalAffected} registro(s) com coordenadas fora da RMC foram limpos e marcados como pendentes.`,
+        });
+      },
+      {
+        pendingMessage: `Limpando coordenadas fora da RMC de ${totalAffected} aluno(s)...`,
+        successMessage: `${totalAffected} cadastro(s) atualizados e devolvidos para pendências.`,
+      }
+    );
+  };
+
+  const mapSiblingSuggestions = useMemo(() => {
+    if (!mapTarget) return [];
+    return findSiblingPositionSuggestions({
+      targetAluno: mapTarget.aluno,
+      targetEndereco: mapTarget.endereco,
+      mode: mapTarget.mode,
+      allAlunos: alunos,
+      enderecoByAlunoId,
+      escolaCoord,
+    });
+  }, [mapTarget, alunos, enderecoByAlunoId, escolaCoord]);
+
+  const mapBatchSiblings = useMemo(() => {
+    if (!mapTarget) return [];
+    return findSameAddressBatchCandidates({
+      targetAluno: mapTarget.aluno,
+      targetEndereco: mapTarget.endereco,
+      mode: mapTarget.mode,
+      allAlunos: alunos,
+      enderecoByAlunoId,
+    });
+  }, [mapTarget, alunos, enderecoByAlunoId]);
+
+  const handleConfirmManualPin = async (
+    lat: number,
+    lng: number,
+    applyToSiblingIds?: string[]
+  ): Promise<boolean> => {
     if (!mapTarget) return false;
     setIsSavingPin(true);
     try {
+      const selectedSiblingSet = new Set(applyToSiblingIds || []);
+      const selectedSiblings = mapBatchSiblings.filter((s) =>
+        selectedSiblingSet.has(s.aluno.id)
+      );
+
       const ok = await runConfirmedAction(
         async () => {
-          await adjustTransporteEnderecoManual({
-            alunoId: mapTarget.aluno.id,
-            enderecoAnterior: mapTarget.endereco,
-            lat,
-            lng,
-            actor: getActorLabel(currentUser),
-          });
+          const actor = getActorLabel(currentUser);
+          if (selectedSiblings.length > 0) {
+            const targets: ManualPinBatchTarget[] = [
+              {
+                aluno: mapTarget.aluno,
+                endereco: mapTarget.endereco,
+                field: mapTarget.mode,
+              },
+              ...selectedSiblings.map((s) => ({
+                aluno: s.aluno,
+                endereco: s.endereco,
+                field: s.targetField,
+              })),
+            ];
+            await applyManualPinBatchToAlunos({
+              targets,
+              lat,
+              lng,
+              actor,
+              primaryAlunoId: mapTarget.aluno.id,
+            });
+          } else if (mapTarget.mode === 'ida') {
+            await saveTransporteAlunoComEndereco({
+              aluno: {
+                ...mapTarget.aluno,
+                latIda: Number(lat.toFixed(6)),
+                lngIda: Number(lng.toFixed(6)),
+              },
+              endereco: mapTarget.endereco,
+              anteriorAluno: mapTarget.aluno,
+              anteriorEndereco: mapTarget.endereco,
+              actor,
+              acao: 'AJUSTE_MANUAL_COORD_IDA',
+            });
+          } else if (mapTarget.mode === 'volta') {
+            await saveTransporteAlunoComEndereco({
+              aluno: {
+                ...mapTarget.aluno,
+                latVolta: Number(lat.toFixed(6)),
+                lngVolta: Number(lng.toFixed(6)),
+              },
+              endereco: mapTarget.endereco,
+              anteriorAluno: mapTarget.aluno,
+              anteriorEndereco: mapTarget.endereco,
+              actor,
+              acao: 'AJUSTE_MANUAL_COORD_VOLTA',
+            });
+          } else {
+            await adjustTransporteEnderecoManual({
+              alunoId: mapTarget.aluno.id,
+              enderecoAnterior: mapTarget.endereco,
+              lat,
+              lng,
+              actor,
+            });
+          }
           await onDataUpdated();
         },
         {
-          pendingMessage: 'Salvando ajuste manual de coordenadas no Firestore...',
-          successMessage: `Posição de ${mapTarget.aluno.nome} marcada como ajustado_manual e registrada na auditoria.`,
+          pendingMessage:
+            selectedSiblings.length > 0
+              ? `Salvando posição manual em lote para ${1 + selectedSiblings.length} aluno(s) no mesmo endereço...`
+              : 'Salvando ajuste manual de coordenadas no Firestore...',
+          successMessage:
+            selectedSiblings.length > 0
+              ? `Posição salva em lote para ${mapTarget.aluno.nome} e mais ${selectedSiblings.length} irmão(s)/morador(es).`
+              : `Posição de ${mapTarget.aluno.nome} atualizada e registrada na auditoria.`,
         }
       );
       if (ok) {
@@ -175,7 +456,10 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   ) => {
     const minCheck = hasMinimumAddressForGeocoding(endereco);
     const hasCep8 = extractCepDigits(endereco.cep).length === 8;
-    if (!minCheck.ok && !hasCep8) {
+    const hasStreetAndCity =
+      String(endereco.logradouro || '').trim().length >= 3 &&
+      String(endereco.cidade || '').trim().length >= 2;
+    if (!minCheck.ok && !hasCep8 && !hasStreetAndCity) {
       await runConfirmedAction(
         async () => {
           throw new Error(
@@ -266,7 +550,9 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         ({ endereco }) =>
           endereco.status === 'pendente' &&
           (hasMinimumAddressForGeocoding(endereco).ok ||
-            extractCepDigits(endereco.cep).length === 8)
+            extractCepDigits(endereco.cep).length === 8 ||
+            (String(endereco.logradouro || '').trim().length >= 3 &&
+              String(endereco.cidade || '').trim().length >= 2))
       ),
     [rows]
   );
@@ -370,6 +656,8 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           ? 'Localizado (Condomínio)'
           : precisao === 'aproximada_cep'
           ? 'Localizado (Aprox. CEP)'
+          : precisao === 'aproximada_rua'
+          ? 'Localizado (Aprox. Rua)'
           : 'Localizado';
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
@@ -444,6 +732,21 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           </button>
           <button
             type="button"
+            onClick={handleScanOutOfRmc}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold border cursor-pointer transition-colors ${
+              statusFilter === 'fora_rmc' || outOfRmcByAlunoId.size > 0
+                ? 'bg-rose-600 text-white border-rose-600 hover:bg-rose-700'
+                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            <span>
+              Verificar Coordenadas Fora da RMC
+              {outOfRmcByAlunoId.size > 0 ? ` (${outOfRmcByAlunoId.size})` : ''}
+            </span>
+          </button>
+          <button
+            type="button"
             disabled={isBatchProcessing || pendingEligibleRows.length === 0}
             onClick={() => void handleBatchReprocessPending()}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer transition-colors"
@@ -457,6 +760,34 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
           </button>
         </div>
       </div>
+
+      {rmcAuditMessage && (
+        <div
+          className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+            rmcAuditMessage.type === 'alert'
+              ? 'bg-rose-50 border-rose-200 text-rose-900'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            {rmcAuditMessage.type === 'alert' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            )}
+            <span>{rmcAuditMessage.text}</span>
+          </div>
+          {rmcAuditMessage.type === 'alert' && outOfRmcByAlunoId.size > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleClearAllOutlierCoords()}
+              className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Limpar Coordenadas Anômalas ({outOfRmcByAlunoId.size})
+            </button>
+          )}
+        </div>
+      )}
 
       {batchProgress && (
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2 text-xs">
@@ -512,7 +843,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         </div>
       ) : (
         <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200 overflow-hidden">
-          {rows.map(({ aluno, endereco }) => (
+          {rows.map(({ aluno, endereco, outlierInfo }) => (
             <div
               key={aluno.id}
               className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
@@ -527,6 +858,14 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
                     • {aluno.turma} • {aluno.turno}
                   </span>
                   {statusBadge(endereco.status, endereco.precisao)}
+                  {outlierInfo && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-bold">
+                      Fora da RMC
+                      {outlierInfo.maxDistanceKm > 0
+                        ? ` (${outlierInfo.maxDistanceKm.toFixed(1)} km)`
+                        : ''}
+                    </span>
+                  )}
                 </div>
 
                 <div className="text-xs text-slate-700">
@@ -543,6 +882,13 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
                     <span className="text-rose-600 font-medium">Endereço não informado</span>
                   )}
                 </div>
+
+                {outlierInfo && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-rose-700 font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Coordenada suspeita: {outlierInfo.labels.join(' | ')}</span>
+                  </div>
+                )}
 
                 {endereco.motivoPendencia && endereco.status === 'pendente' && (
                   <div className="flex items-center gap-1.5 text-[11px] text-amber-700">
@@ -574,9 +920,29 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Geocodificar</span>
                 </button>
+                {outlierInfo?.outIda && (
+                  <button
+                    type="button"
+                    onClick={() => setMapTarget({ aluno, endereco, mode: 'ida' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span>Corrigir Ida</span>
+                  </button>
+                )}
+                {outlierInfo?.outVolta && (
+                  <button
+                    type="button"
+                    onClick={() => setMapTarget({ aluno, endereco, mode: 'volta' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    <span>Corrigir Volta</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setMapTarget({ aluno, endereco })}
+                  onClick={() => setMapTarget({ aluno, endereco, mode: 'principal' })}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
                 >
                   <MapPin className="w-3.5 h-3.5" />
@@ -758,21 +1124,93 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
       {/* Mapa Interativo Leaflet + OpenStreetMap */}
       <TransporteLeafletMapModal
         isOpen={Boolean(mapTarget)}
-        title={mapTarget ? `Ajuste Manual — ${mapTarget.aluno.nome}` : 'Mapa'}
+        title={
+          mapTarget
+            ? `Ajuste Manual (${
+                mapTarget.mode === 'ida'
+                  ? 'Ida'
+                  : mapTarget.mode === 'volta'
+                  ? 'Volta'
+                  : 'Principal'
+              }) — ${mapTarget.aluno.nome}`
+            : 'Mapa'
+        }
         subtitle={
           mapTarget
-            ? `${mapTarget.endereco.logradouro || '(Sem rua)'}${
-                mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
-              } • ${mapTarget.endereco.cidade || ''}`
+            ? mapTarget.mode === 'ida'
+              ? mapTarget.aluno.enderecoIda || formatMainAddressText(mapTarget.endereco)
+              : mapTarget.mode === 'volta'
+              ? mapTarget.aluno.enderecoVolta || formatMainAddressText(mapTarget.endereco)
+              : `${mapTarget.endereco.logradouro || '(Sem rua)'}${
+                  mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
+                } • ${mapTarget.endereco.cidade || ''}`
             : ''
         }
-        defaultSearchQuery={mapTarget ? formatMainAddressText(mapTarget.endereco) : ''}
+        defaultSearchQuery={
+          mapTarget
+            ? mapTarget.mode === 'ida' && mapTarget.aluno.enderecoIda
+              ? mapTarget.aluno.enderecoIda
+              : mapTarget.mode === 'volta' && mapTarget.aluno.enderecoVolta
+              ? mapTarget.aluno.enderecoVolta
+              : formatMainAddressText(mapTarget.endereco)
+            : ''
+        }
         currentUser={currentUser}
-        initialLat={mapTarget?.endereco.lat ?? null}
-        initialLng={mapTarget?.endereco.lng ?? null}
+        initialLat={
+          mapTarget
+            ? (() => {
+                const rawLat =
+                  mapTarget.mode === 'ida'
+                    ? mapTarget.aluno.latIda
+                    : mapTarget.mode === 'volta'
+                    ? mapTarget.aluno.latVolta
+                    : mapTarget.endereco.lat;
+                const rawLng =
+                  mapTarget.mode === 'ida'
+                    ? mapTarget.aluno.lngIda
+                    : mapTarget.mode === 'volta'
+                    ? mapTarget.aluno.lngVolta
+                    : mapTarget.endereco.lng;
+                if (!isValidCoordPair(rawLat, rawLng)) return null;
+                return validateCoordinateInRmcPerimeter(
+                  { lat: rawLat, lng: rawLng },
+                  escolaCoord
+                ).valid
+                  ? rawLat
+                  : null;
+              })()
+            : null
+        }
+        initialLng={
+          mapTarget
+            ? (() => {
+                const rawLat =
+                  mapTarget.mode === 'ida'
+                    ? mapTarget.aluno.latIda
+                    : mapTarget.mode === 'volta'
+                    ? mapTarget.aluno.latVolta
+                    : mapTarget.endereco.lat;
+                const rawLng =
+                  mapTarget.mode === 'ida'
+                    ? mapTarget.aluno.lngIda
+                    : mapTarget.mode === 'volta'
+                    ? mapTarget.aluno.lngVolta
+                    : mapTarget.endereco.lng;
+                if (!isValidCoordPair(rawLat, rawLng)) return null;
+                return validateCoordinateInRmcPerimeter(
+                  { lat: rawLat, lng: rawLng },
+                  escolaCoord
+                ).valid
+                  ? rawLng
+                  : null;
+              })()
+            : null
+        }
         schoolLat={config?.lat ?? null}
         schoolLng={config?.lng ?? null}
         isSaving={isSavingPin}
+        siblingSuggestions={mapSiblingSuggestions}
+        batchSiblings={mapBatchSiblings}
         onConfirm={handleConfirmManualPin}
         onClose={() => setMapTarget(null)}
       />

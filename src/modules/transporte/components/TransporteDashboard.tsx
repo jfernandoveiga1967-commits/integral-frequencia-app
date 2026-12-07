@@ -31,6 +31,7 @@ export type TransporteSubTab =
   | 'pendencias'
   | 'veiculos'
   | 'viagens'
+  | 'roteirizacao'
   | 'config';
 
 interface TransporteDashboardProps {

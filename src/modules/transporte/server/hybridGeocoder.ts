@@ -8,9 +8,12 @@ import {
   hasMinimumAddressForGeocoding,
   isNumeroEnderecoValido,
   isRmcCity,
+  isValidStreetCep,
   normalizeAddressCacheKey,
   normalizeCep,
+  normalizeNumeroResidencia,
   normalizeTextKey,
+  stripDuplicatedNumberFromLogradouro,
 } from '../utils/viagensDefaults';
 import {
   FetchLike,
@@ -32,6 +35,7 @@ interface GoogleAddressComponent {
 
 export interface GoogleGeocodeRawResult {
   formatted_address?: string;
+  types?: string[];
   address_components?: GoogleAddressComponent[];
   geometry?: {
     location?: {
@@ -110,6 +114,21 @@ function hasGoogleStreetNumber(components?: GoogleAddressComponent[]): boolean {
   );
 }
 
+function hasGoogleRoute(result: GoogleGeocodeRawResult): boolean {
+  if (Array.isArray(result.types) && result.types.includes('route')) {
+    return true;
+  }
+  if (Array.isArray(result.address_components)) {
+    return result.address_components.some(
+      (c) =>
+        Array.isArray(c.types) &&
+        c.types.includes('route') &&
+        Boolean((c.long_name || c.short_name || '').trim())
+    );
+  }
+  return false;
+}
+
 function inferUf(cidade: string, cepDigits: string): string {
   if (cepDigits.startsWith('0') || cepDigits.startsWith('1') || isRmcCity(cidade)) {
     return 'SP';
@@ -121,7 +140,7 @@ export function validateGoogleGeocodePrecision(
   result: GoogleGeocodeRawResult,
   expectedCity: string,
   expectedCep?: string,
-  options?: { allowApproxCep?: boolean }
+  options?: { allowApproxCep?: boolean; allowApproxStreet?: boolean }
 ): {
   valid: boolean;
   lat?: number;
@@ -188,6 +207,28 @@ export function validateGoogleGeocodePrecision(
 
   const locationType = String(result.geometry?.location_type || '').toUpperCase();
   const hasNumber = hasGoogleStreetNumber(result.address_components);
+
+  if (options?.allowApproxStreet) {
+    if (
+      locationType === 'ROOFTOP' ||
+      locationType === 'RANGE_INTERPOLATED' ||
+      locationType === 'GEOMETRIC_CENTER' ||
+      hasGoogleRoute(result)
+    ) {
+      return {
+        valid: true,
+        lat,
+        lng,
+        precisao: 'aproximada_rua',
+        cidadeCorrigida,
+      };
+    }
+    return {
+      valid: false,
+      reason:
+        'Resultado genérico de cidade/bairro sem localização da rua — mantido como pendente',
+    };
+  }
 
   // Condomínios fechados e conjuntos residenciais retornam frequentemente GEOMETRIC_CENTER
   if (locationType === 'GEOMETRIC_CENTER') {
@@ -386,15 +427,16 @@ export class HybridTransporteGeocoder {
   private async queryGoogleMapsFull(cleanInput: {
     logradouro: string;
     numero: string;
-    complemento: string;
     bairro: string;
     cidade: string;
     cep: string;
+    uf: string;
   }) {
     const addressParts = [
       `${cleanInput.logradouro}, ${cleanInput.numero}`,
       cleanInput.bairro,
       cleanInput.cidade,
+      cleanInput.uf,
       cleanInput.cep ? `CEP ${cleanInput.cep}` : '',
       'Brasil',
     ].filter(Boolean);
@@ -412,6 +454,29 @@ export class HybridTransporteGeocoder {
     );
   }
 
+  private async queryGoogleMapsStreetWithoutCep(cleanInput: {
+    logradouro: string;
+    numero: string;
+    bairro: string;
+    cidade: string;
+    uf: string;
+  }) {
+    const addressParts = [
+      `${cleanInput.logradouro}, ${cleanInput.numero}`,
+      cleanInput.bairro,
+      cleanInput.cidade,
+      cleanInput.uf,
+      'Brasil',
+    ].filter(Boolean);
+
+    return this.queryGoogleRaw(
+      new URLSearchParams({
+        address: addressParts.join(', '),
+        components: 'country:BR',
+      })
+    );
+  }
+
   private async queryGoogleMapsCepNumber(
     cep: string,
     numero: string,
@@ -425,6 +490,28 @@ export class HybridTransporteGeocoder {
       new URLSearchParams({
         address: parts.join(', '),
         components: `country:BR|postal_code:${cepDigits}`,
+      })
+    );
+  }
+
+  private async queryGoogleMapsStreetCentroid(cleanInput: {
+    logradouro: string;
+    bairro: string;
+    cidade: string;
+    uf: string;
+  }) {
+    const addressParts = [
+      cleanInput.logradouro,
+      cleanInput.bairro,
+      cleanInput.cidade,
+      cleanInput.uf,
+      'Brasil',
+    ].filter(Boolean);
+
+    return this.queryGoogleRaw(
+      new URLSearchParams({
+        address: addressParts.join(', '),
+        components: 'country:BR',
       })
     );
   }
@@ -491,7 +578,7 @@ export class HybridTransporteGeocoder {
   }
 
   async geocodeOne(input: GeocodeRequestAddress): Promise<GeocodeResponseItem> {
-    const cleanInput = {
+    const rawCleanInput = {
       logradouro: String(input.logradouro || '').trim(),
       numero: String(input.numero || '').trim(),
       complemento: String(input.complemento || '').trim(),
@@ -500,8 +587,26 @@ export class HybridTransporteGeocoder {
       cep: normalizeCep(input.cep),
     };
 
-    const chaveCache = normalizeAddressCacheKey(cleanInput);
-    const cepDigits = extractCepDigits(cleanInput.cep);
+    const chaveCache = normalizeAddressCacheKey(rawCleanInput);
+    const rawCepDigits = extractCepDigits(rawCleanInput.cep);
+
+    const numeroNorm = normalizeNumeroResidencia(rawCleanInput.numero);
+    const logradouroNorm = stripDuplicatedNumberFromLogradouro(
+      rawCleanInput.logradouro,
+      numeroNorm
+    );
+    const cepValido = isValidStreetCep(rawCleanInput.cep) ? rawCleanInput.cep : '';
+    const uf = inferUf(rawCleanInput.cidade, rawCepDigits);
+
+    const cleanQueryInput = {
+      logradouro: logradouroNorm,
+      numero: numeroNorm,
+      complemento: rawCleanInput.complemento,
+      bairro: rawCleanInput.bairro,
+      cidade: rawCleanInput.cidade,
+      cep: cepValido,
+      uf,
+    };
 
     // 1. Reuso imediato quando o endereço do aluno já está localizado ou ajustado manualmente sem alteração
     if (
@@ -526,8 +631,10 @@ export class HybridTransporteGeocoder {
     }
 
     // 2. Validação mínima antes de consumir qualquer API externa
-    const minCheck = hasMinimumAddressForGeocoding(cleanInput);
-    if (!minCheck.ok && cepDigits.length !== 8) {
+    const minCheck = hasMinimumAddressForGeocoding(cleanQueryInput);
+    const hasStreetAndCity =
+      logradouroNorm.length >= 3 && rawCleanInput.cidade.length >= 2;
+    if (!minCheck.ok && !cepValido && !hasStreetAndCity) {
       return {
         alunoId: input.alunoId,
         lat: null,
@@ -567,7 +674,7 @@ export class HybridTransporteGeocoder {
       // Falha eventual ao ler cache não interrompe a geocodificação
     }
 
-    // 4. Provedor principal: Google Maps Geocoding API com cascata CEP + Número + UF e CEP isolado
+    // 4. Provedor principal: Google Maps Geocoding API com cascata normalizada de 4 etapas (+ fallback CEP)
     if (this.isGoogleConfigured()) {
       let validMatch: {
         lat: number;
@@ -581,14 +688,14 @@ export class HybridTransporteGeocoder {
 
       const evaluateResults = (
         results: GoogleGeocodeRawResult[],
-        allowApproxCep: boolean
+        evalOptions: { allowApproxCep?: boolean; allowApproxStreet?: boolean } = {}
       ) => {
         for (const candidate of results) {
           const check = validateGoogleGeocodePrecision(
             candidate,
-            cleanInput.cidade,
-            cleanInput.cep,
-            { allowApproxCep }
+            rawCleanInput.cidade,
+            rawCleanInput.cep,
+            evalOptions
           );
           if (check.valid && check.lat !== undefined && check.lng !== undefined) {
             validMatch = {
@@ -605,45 +712,66 @@ export class HybridTransporteGeocoder {
         return false;
       };
 
-      // Tentativa 1: Endereço completo
+      // Tentativa 1: Endereço completo normalizado (Logradouro + Número + Bairro + Cidade + UF + CEP válido)
       if (minCheck.ok) {
-        const res1 = await this.queryGoogleMapsFull(cleanInput);
+        const res1 = await this.queryGoogleMapsFull(cleanQueryInput);
         if (!res1.ok) {
           googleUnavailable = true;
         } else if (!res1.zeroResults && res1.results.length > 0) {
-          evaluateResults(res1.results, false);
+          evaluateResults(res1.results);
         }
       }
 
-      // Tentativa 2: CEP + Número + UF
-      if (
-        !validMatch &&
-        !googleUnavailable &&
-        cepDigits.length === 8 &&
-        isNumeroEnderecoValido(cleanInput.numero)
-      ) {
-        const res2 = await this.queryGoogleMapsCepNumber(
-          cleanInput.cep,
-          cleanInput.numero,
-          cleanInput.cidade
-        );
+      // Tentativa 2 (nova): Somente Logradouro + Número + Bairro + Cidade + SP (sem CEP e sem complemento)
+      // Executada quando Tentativa 1 enviou CEP válido e falhou (quando cepValido está vazio, Tentativa 1 já buscou sem CEP)
+      if (!validMatch && !googleUnavailable && minCheck.ok && Boolean(cepValido)) {
+        const res2 = await this.queryGoogleMapsStreetWithoutCep(cleanQueryInput);
         if (!res2.ok) {
           googleUnavailable = true;
         } else if (!res2.zeroResults && res2.results.length > 0) {
-          evaluateResults(res2.results, false);
+          evaluateResults(res2.results);
         }
       }
 
-      // Tentativa 3: Somente CEP (centróide da via -> localizado aproximado)
-      if (!validMatch && !googleUnavailable && cepDigits.length === 8) {
-        const res3 = await this.queryGoogleMapsCepOnly(
-          cleanInput.cep,
-          cleanInput.cidade
+      // Tentativa 3: CEP válido + Número + SP
+      if (
+        !validMatch &&
+        !googleUnavailable &&
+        Boolean(cepValido) &&
+        isNumeroEnderecoValido(numeroNorm)
+      ) {
+        const res3 = await this.queryGoogleMapsCepNumber(
+          cepValido,
+          numeroNorm,
+          rawCleanInput.cidade
         );
         if (!res3.ok) {
           googleUnavailable = true;
         } else if (!res3.zeroResults && res3.results.length > 0) {
-          evaluateResults(res3.results, true);
+          evaluateResults(res3.results);
+        }
+      }
+
+      // Tentativa 4 (nova): Somente Logradouro + Bairro + Cidade + SP (centróide da rua -> aproximada_rua)
+      if (!validMatch && !googleUnavailable && hasStreetAndCity) {
+        const res4 = await this.queryGoogleMapsStreetCentroid(cleanQueryInput);
+        if (!res4.ok) {
+          googleUnavailable = true;
+        } else if (!res4.zeroResults && res4.results.length > 0) {
+          evaluateResults(res4.results, { allowApproxStreet: true });
+        }
+      }
+
+      // Tentativa 5: Somente CEP válido de logradouro (centróide do CEP -> aproximada_cep)
+      if (!validMatch && !googleUnavailable && Boolean(cepValido)) {
+        const res5 = await this.queryGoogleMapsCepOnly(
+          cepValido,
+          rawCleanInput.cidade
+        );
+        if (!res5.ok) {
+          googleUnavailable = true;
+        } else if (!res5.zeroResults && res5.results.length > 0) {
+          evaluateResults(res5.results, { allowApproxCep: true });
         }
       }
 
@@ -695,15 +823,23 @@ export class HybridTransporteGeocoder {
             : {}),
           ...(resolved.precisao === 'aproximada_cep'
             ? { motivo: 'Localizado aproximado pelo centróide do CEP' }
+            : resolved.precisao === 'aproximada_rua'
+            ? { motivo: 'Localizado aproximado pelo centróide da rua' }
             : {}),
         };
       }
     }
 
-    // 5. Fallback gratuito automático: OpenStreetMap Nominatim
-    const nominatimRes = await this.nominatimFallback.geocodeOne(input);
+    // 5. Fallback gratuito automático: OpenStreetMap Nominatim (com texto normalizado)
+    const nominatimRes = await this.nominatimFallback.geocodeOne({
+      ...input,
+      logradouro: logradouroNorm,
+      numero: numeroNorm,
+      cep: cepValido,
+    });
     return {
       ...nominatimRes,
+      chaveCache,
       provedor: nominatimRes.fromCache ? 'cache' : 'nominatim',
     };
   }

@@ -9,6 +9,8 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  ShieldAlert,
+  AlertTriangle,
 } from 'lucide-react';
 import { UserProfile } from '../../../types';
 import {
@@ -30,19 +32,30 @@ import {
   normalizeAddressCacheKey,
   normalizeAnoLetivo,
   normalizeCep,
+  normalizeTextKey,
   parseFreeformAddressForGeocode,
   resolveAlternativeAddressField,
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 import {
+  isValidCoordPair,
+  validateCoordinateInRmcPerimeter,
+} from '../server/routeOptimizer';
+import {
   adjustTransporteEnderecoManual,
+  applyManualPinBatchToAlunos,
   deleteTransporteAluno,
   generateTransporteId,
   getActorLabel,
+  ManualPinBatchTarget,
   saveTransporteAlunoComEndereco,
   toggleTransporteAlunoAtivo,
 } from '../services/transporteFirestoreService';
 import { geocodeAddressBatchViaServer } from '../services/transporteApiService';
+import {
+  findSameAddressBatchCandidates,
+  findSiblingPositionSuggestions,
+} from '../utils/siblingAddressUtils';
 import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
 
 interface TransporteAlunosViewProps {
@@ -63,6 +76,116 @@ interface TransporteAlunosViewProps {
 }
 
 const PAGE_SIZE = 25;
+
+type MapPinTargetMode = 'principal' | 'ida' | 'volta';
+
+interface OutlierFieldFlag {
+  mode: MapPinTargetMode;
+  label: string;
+  reason: string;
+  distanceKm: number | null;
+}
+
+interface StudentOutlierAudit {
+  isOutlier: boolean;
+  fields: OutlierFieldFlag[];
+}
+
+function hasOutlierMgOrTresCoracoesText(text: string | null | undefined): boolean {
+  const norm = normalizeTextKey(text || '');
+  if (!norm) return false;
+  return norm.includes('tres coracoes') || /\bmg\b/.test(norm);
+}
+
+function inspectFieldOutlier(
+  mode: MapPinTargetMode,
+  label: string,
+  lat: number | null | undefined,
+  lng: number | null | undefined,
+  addressText: string | null | undefined,
+  escolaCoord: { lat: number | null; lng: number | null } | null
+): OutlierFieldFlag | null {
+  const reasons: string[] = [];
+  let distanceKm: number | null = null;
+
+  const hasAnyCoord =
+    (lat !== null && lat !== undefined) || (lng !== null && lng !== undefined);
+  if (hasAnyCoord) {
+    if (!isValidCoordPair(lat, lng)) {
+      reasons.push('Coordenada inválida');
+    } else {
+      const check = validateCoordinateInRmcPerimeter({ lat, lng }, escolaCoord);
+      if (!check.valid) {
+        if (check.distanceKm > 0) {
+          distanceKm = check.distanceKm;
+          reasons.push(`${check.distanceKm.toFixed(1)} km da escola`);
+        } else {
+          reasons.push('Fora da RMC');
+        }
+      }
+    }
+  }
+
+  if (hasOutlierMgOrTresCoracoesText(addressText)) {
+    reasons.push('Texto com MG / Três Corações');
+  }
+
+  if (reasons.length === 0) return null;
+  return {
+    mode,
+    label,
+    reason: reasons.join(' • '),
+    distanceKm,
+  };
+}
+
+function inspectStudentOutlier(
+  aluno: TransporteAluno,
+  end: TransporteEndereco | undefined,
+  escolaCoord: { lat: number | null; lng: number | null } | null
+): StudentOutlierAudit {
+  const fields: OutlierFieldFlag[] = [];
+
+  const principalText = end
+    ? [end.logradouro, end.complemento, end.bairro, end.cidade]
+        .filter(Boolean)
+        .join(' ')
+    : '';
+  const principalFlag = inspectFieldOutlier(
+    'principal',
+    'Principal',
+    end?.lat ?? null,
+    end?.lng ?? null,
+    principalText,
+    escolaCoord
+  );
+  if (principalFlag) fields.push(principalFlag);
+
+  const idaFlag = inspectFieldOutlier(
+    'ida',
+    'Ida',
+    aluno.latIda ?? null,
+    aluno.lngIda ?? null,
+    aluno.enderecoIda,
+    escolaCoord
+  );
+  if (idaFlag) fields.push(idaFlag);
+
+  const voltaFlag = inspectFieldOutlier(
+    'volta',
+    'Volta',
+    aluno.latVolta ?? null,
+    aluno.lngVolta ?? null,
+    aluno.enderecoVolta,
+    escolaCoord
+  );
+  if (voltaFlag) fields.push(voltaFlag);
+
+  return {
+    isOutlier: fields.length > 0,
+    fields,
+  };
+}
 
 interface StudentFormState {
   id: string;
@@ -119,6 +242,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   const [filterStatus, setFilterStatus] = useState('todos');
   const [filterViagem, setFilterViagem] = useState('todos');
   const [filterAtivo, setFilterAtivo] = useState<'ativos' | 'todos' | 'inativos'>('ativos');
+  const [auditOutliersOnly, setAuditOutliersOnly] = useState(false);
   const [page, setPage] = useState(1);
 
   useEffect(() => {
@@ -135,6 +259,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   const [mapTarget, setMapTarget] = useState<{
     aluno: TransporteAluno;
     endereco: TransporteEndereco;
+    mode: MapPinTargetMode;
   } | null>(null);
   const [altMapPicker, setAltMapPicker] = useState<'ida' | 'volta' | null>(null);
   const [isSavingPin, setIsSavingPin] = useState(false);
@@ -176,10 +301,63 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     return Array.from(set).sort((a, b) => b - a);
   }, [alunos, anoLetivoAtivo]);
 
+  const escolaCoord = useMemo(() => {
+    if (isValidCoordPair(config?.lat, config?.lng)) {
+      return { lat: config!.lat!, lng: config!.lng! };
+    }
+    return null;
+  }, [config?.lat, config?.lng]);
+
+  const outlierAuditByAlunoId = useMemo(() => {
+    const map = new Map<string, StudentOutlierAudit>();
+    alunos.forEach((a) => {
+      const end = enderecoByAlunoId.get(a.id);
+      const audit = inspectStudentOutlier(a, end, escolaCoord);
+      if (audit.isOutlier) {
+        map.set(a.id, audit);
+      }
+    });
+    return map;
+  }, [alunos, enderecoByAlunoId, escolaCoord]);
+
+  const activeAnoOutlierCount = useMemo(() => {
+    let count = 0;
+    alunos.forEach((a) => {
+      const alunoAno = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+      if (alunoAno === anoLetivoAtivo && outlierAuditByAlunoId.has(a.id)) {
+        count += 1;
+      }
+    });
+    return count;
+  }, [alunos, anoLetivoAtivo, outlierAuditByAlunoId]);
+
+  const handleToggleAuditOutliers = () => {
+    if (!auditOutliersOnly) {
+      setAuditOutliersOnly(true);
+      setFilterAnoLetivo(String(anoLetivoAtivo));
+      setFilterSegmento('todos');
+      setFilterTurma('todos');
+      setFilterTurno('todos');
+      setFilterStatus('todos');
+      setFilterViagem('todos');
+      setFilterAtivo('todos');
+      setSearch('');
+      setPage(1);
+    } else {
+      setAuditOutliersOnly(false);
+      setPage(1);
+    }
+  };
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return alunos.filter((a) => {
       const alunoAno = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+      if (auditOutliersOnly) {
+        if (alunoAno !== anoLetivoAtivo) return false;
+        if (!outlierAuditByAlunoId.has(a.id)) return false;
+      }
+
       if (filterAnoLetivo !== 'todos' && String(alunoAno) !== filterAnoLetivo) {
         return false;
       }
@@ -197,7 +375,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
       if (filterStatus !== 'todos' && status !== filterStatus) return false;
 
       if (q) {
-        const hay = `${a.nome} ${a.turma} ${a.segmento} ${alunoAno} ${a.responsavelNome || ''} ${end?.logradouro || ''} ${end?.bairro || ''} ${end?.cidade || ''}`.toLowerCase();
+        const hay = `${a.nome} ${a.turma} ${a.segmento} ${alunoAno} ${a.responsavelNome || ''} ${end?.logradouro || ''} ${end?.bairro || ''} ${end?.cidade || ''} ${a.enderecoIda || ''} ${a.enderecoVolta || ''}`.toLowerCase();
         return hay.includes(q);
       }
       return true;
@@ -205,6 +383,9 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   }, [
     alunos,
     enderecoByAlunoId,
+    outlierAuditByAlunoId,
+    auditOutliersOnly,
+    anoLetivoAtivo,
     search,
     filterAnoLetivo,
     filterAtivo,
@@ -399,7 +580,9 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
           if (shouldTryGeocodeMain) {
             const minCheck = hasMinimumAddressForGeocoding(baseAddrObj);
             const hasCep8 = baseAddrObj.cep.replace(/\D/g, '').length === 8;
-            if (!minCheck.ok && !hasCep8) {
+            const hasStreetAndCity =
+              baseAddrObj.logradouro.length >= 3 && baseAddrObj.cidade.length >= 2;
+            if (!minCheck.ok && !hasCep8 && !hasStreetAndCity) {
               finalLat = null;
               finalLng = null;
               finalStatus = 'pendente';
@@ -619,24 +802,126 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     );
   };
 
-  const handleConfirmManualPin = async (lat: number, lng: number): Promise<boolean> => {
+  const mapSiblingSuggestions = useMemo(() => {
+    if (!mapTarget) return [];
+    return findSiblingPositionSuggestions({
+      targetAluno: mapTarget.aluno,
+      targetEndereco: mapTarget.endereco,
+      mode: mapTarget.mode,
+      allAlunos: alunos,
+      enderecoByAlunoId,
+      escolaCoord,
+    });
+  }, [mapTarget, alunos, enderecoByAlunoId, escolaCoord]);
+
+  const mapBatchSiblings = useMemo(() => {
+    if (!mapTarget) return [];
+    return findSameAddressBatchCandidates({
+      targetAluno: mapTarget.aluno,
+      targetEndereco: mapTarget.endereco,
+      mode: mapTarget.mode,
+      allAlunos: alunos,
+      enderecoByAlunoId,
+    });
+  }, [mapTarget, alunos, enderecoByAlunoId]);
+
+  const handleConfirmManualPin = async (
+    lat: number,
+    lng: number,
+    applyToSiblingIds?: string[]
+  ): Promise<boolean> => {
     if (!mapTarget) return false;
     setIsSavingPin(true);
     try {
+      const targetMode = mapTarget.mode;
+      const modeLabel =
+        targetMode === 'ida'
+          ? 'Ida'
+          : targetMode === 'volta'
+          ? 'Volta'
+          : 'Principal';
+
+      const selectedSiblingSet = new Set(applyToSiblingIds || []);
+      const selectedSiblings = mapBatchSiblings.filter((s) =>
+        selectedSiblingSet.has(s.aluno.id)
+      );
+      const totalUpdated = 1 + selectedSiblings.length;
+
       const ok = await runConfirmedAction(
         async () => {
-          await adjustTransporteEnderecoManual({
-            alunoId: mapTarget.aluno.id,
-            enderecoAnterior: mapTarget.endereco,
-            lat,
-            lng,
-            actor: getActorLabel(currentUser),
-          });
+          const actor = getActorLabel(currentUser);
+          if (selectedSiblings.length > 0) {
+            const targets: ManualPinBatchTarget[] = [
+              {
+                aluno: mapTarget.aluno,
+                endereco: mapTarget.endereco,
+                field: targetMode,
+              },
+              ...selectedSiblings.map((s) => ({
+                aluno: s.aluno,
+                endereco: s.endereco,
+                field: s.targetField,
+              })),
+            ];
+            await applyManualPinBatchToAlunos({
+              targets,
+              lat,
+              lng,
+              actor,
+              primaryAlunoId: mapTarget.aluno.id,
+            });
+          } else if (targetMode === 'principal') {
+            await adjustTransporteEnderecoManual({
+              alunoId: mapTarget.aluno.id,
+              enderecoAnterior: mapTarget.endereco,
+              lat,
+              lng,
+              actor,
+            });
+          } else {
+            const nowIso = new Date().toISOString();
+            const fallbackEndText =
+              formatMainAddressText(mapTarget.endereco) ||
+              `Endereço de ${modeLabel} (ajustado no mapa)`;
+            const updatedAluno: TransporteAluno = {
+              ...mapTarget.aluno,
+              ...(targetMode === 'ida'
+                ? {
+                    enderecoIda:
+                      mapTarget.aluno.enderecoIda?.trim() || fallbackEndText,
+                    latIda: lat,
+                    lngIda: lng,
+                  }
+                : {
+                    enderecoVolta:
+                      mapTarget.aluno.enderecoVolta?.trim() || fallbackEndText,
+                    latVolta: lat,
+                    lngVolta: lng,
+                  }),
+              atualizadoEm: nowIso,
+            };
+            await saveTransporteAlunoComEndereco({
+              aluno: updatedAluno,
+              endereco: mapTarget.endereco,
+              anteriorAluno: mapTarget.aluno,
+              anteriorEndereco: mapTarget.endereco,
+              actor,
+              acao: targetMode === 'ida' ? 'AJUSTAR_PINO_IDA' : 'AJUSTAR_PINO_VOLTA',
+            });
+          }
           await onDataUpdated();
         },
         {
-          pendingMessage: 'Gravando ajuste manual do marcador...',
-          successMessage: `Coordenadas de ${mapTarget.aluno.nome} salvas como ajustado_manual.`,
+          pendingMessage:
+            selectedSiblings.length > 0
+              ? `Gravando posição manual em lote para ${totalUpdated} aluno(s) no mesmo endereço...`
+              : `Gravando ajuste manual do marcador (${modeLabel})...`,
+          successMessage:
+            selectedSiblings.length > 0
+              ? `Posição salva em lote para ${mapTarget.aluno.nome} e mais ${selectedSiblings.length} irmão(s)/morador(es) no mesmo endereço.`
+              : targetMode === 'principal'
+              ? `Coordenadas principais de ${mapTarget.aluno.nome} salvas como ajustado_manual.`
+              : `Coordenadas de ${modeLabel} de ${mapTarget.aluno.nome} atualizadas no mapa.`,
         }
       );
       if (ok) {
@@ -652,7 +937,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     <div className="space-y-4">
       {/* Barra de filtros e ação principal */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -667,15 +952,68 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Novo Aluno no Transporte</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleAuditOutliers}
+              aria-pressed={auditOutliersOnly}
+              className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer border transition-colors ${
+                auditOutliersOnly
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-sm'
+                  : activeAnoOutlierCount > 0
+                  ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
+                  : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-300'
+              }`}
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>Auditar Fora da RMC (Outliers)</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold tabular-nums ${
+                  auditOutliersOnly
+                    ? 'bg-rose-800/70 text-white'
+                    : activeAnoOutlierCount > 0
+                    ? 'bg-rose-200 text-rose-900'
+                    : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                {activeAnoOutlierCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Novo Aluno no Transporte</span>
+            </button>
+          </div>
         </div>
+
+        {auditOutliersOnly && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-900">
+            <div className="flex items-start sm:items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
+              <span>
+                <strong>Modo Auditoria RMC ({anoLetivoAtivo}):</strong> exibindo apenas
+                alunos com coordenadas fora do raio de 45 km / perímetro da RMC (Principal, Ida ou
+                Volta) ou texto contendo <strong>&quot;MG&quot;</strong> /{' '}
+                <strong>&quot;Três Corações&quot;</strong>.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAuditOutliersOnly(false);
+                setPage(1);
+              }}
+              className="px-2.5 py-1 rounded border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 font-semibold text-[11px] whitespace-nowrap self-start sm:self-auto cursor-pointer"
+            >
+              Limpar auditoria
+            </button>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 text-xs">
           <select
@@ -846,12 +1184,29 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                 {paginatedRows.map((aluno) => {
                   const end = enderecoByAlunoId.get(aluno.id);
                   const status: TransporteEnderecoStatus = end?.status || 'pendente';
+                  const outlierAudit = outlierAuditByAlunoId.get(aluno.id);
+                  const defaultEndObj: TransporteEndereco = end || {
+                    alunoId: aluno.id,
+                    logradouro: '',
+                    numero: '',
+                    cidade: '',
+                    lat: null,
+                    lng: null,
+                    status: 'pendente',
+                    atualizadoEm: aluno.atualizadoEm,
+                  };
+                  const firstFlaggedMode: MapPinTargetMode =
+                    outlierAudit?.fields[0]?.mode || 'principal';
 
                   return (
                     <tr
                       key={aluno.id}
                       className={`hover:bg-slate-50/70 transition-colors ${
-                        !aluno.ativo ? 'opacity-60 bg-slate-50/50' : ''
+                        outlierAudit
+                          ? 'bg-rose-50/40'
+                          : !aluno.ativo
+                          ? 'opacity-60 bg-slate-50/50'
+                          : ''
                       }`}
                     >
                       <td className="py-2.5 px-4">
@@ -913,54 +1268,91 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
                             {aluno.enderecoVolta ? `Volta: ${aluno.enderecoVolta}` : ''}
                           </div>
                         )}
+                        {outlierAudit && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {outlierAudit.fields.map((f) => (
+                              <span
+                                key={f.mode}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-900 text-[10px] font-bold"
+                              >
+                                <AlertTriangle className="w-2.5 h-2.5 text-rose-700 shrink-0" />
+                                <span>
+                                  {f.label}: {f.reason}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-2.5 px-4">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold border ${
-                            status === 'localizado'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        <div className="space-y-1">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                              status === 'localizado'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : status === 'ajustado_manual'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {status === 'localizado'
+                              ? end?.precisao === 'condominio'
+                                ? 'Localizado (Condomínio)'
+                                : end?.precisao === 'aproximada_cep'
+                                ? 'Localizado (Aprox. CEP)'
+                                : end?.precisao === 'aproximada_rua'
+                                ? 'Localizado (Aprox. Rua)'
+                                : 'Localizado'
                               : status === 'ajustado_manual'
-                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
-                          }`}
-                        >
-                          {status === 'localizado'
-                            ? end?.precisao === 'condominio'
-                              ? 'Localizado (Condomínio)'
-                              : end?.precisao === 'aproximada_cep'
-                              ? 'Localizado (Aprox. CEP)'
-                              : 'Localizado'
-                            : status === 'ajustado_manual'
-                            ? 'Ajustado manual'
-                            : 'Pendente'}
-                        </span>
+                              ? 'Ajustado manual'
+                              : 'Pendente'}
+                          </span>
+                          {outlierAudit && (
+                            <div className="text-[10px] font-bold text-rose-700">
+                              Fora da RMC ({outlierAudit.fields.map((f) => f.label).join(', ')})
+                            </div>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-2.5 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setMapTarget({
-                                aluno,
-                                endereco: end || {
-                                  alunoId: aluno.id,
-                                  logradouro: '',
-                                  numero: '',
-                                  cidade: '',
-                                  lat: null,
-                                  lng: null,
-                                  status: 'pendente',
-                                  atualizadoEm: aluno.atualizadoEm,
-                                },
-                              })
-                            }
-                            title="Ajustar ponto no mapa"
-                            className="p-1.5 rounded border border-slate-200 text-slate-600 hover:text-indigo-700 hover:bg-indigo-50 cursor-pointer"
-                          >
-                            <MapPin className="w-3.5 h-3.5" />
-                          </button>
+                          {outlierAudit ? (
+                            outlierAudit.fields.map((f) => (
+                              <button
+                                key={f.mode}
+                                type="button"
+                                onClick={() =>
+                                  setMapTarget({
+                                    aluno,
+                                    endereco: defaultEndObj,
+                                    mode: f.mode,
+                                  })
+                                }
+                                title={`Ajustar pino (${f.label}) no mapa`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 text-[11px] font-bold cursor-pointer"
+                              >
+                                <MapPin className="w-3 h-3" />
+                                <span>Ajustar {f.label}</span>
+                              </button>
+                            ))
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setMapTarget({
+                                  aluno,
+                                  endereco: defaultEndObj,
+                                  mode: firstFlaggedMode,
+                                })
+                              }
+                              title="Ajustar ponto no mapa"
+                              className="p-1.5 rounded border border-slate-200 text-slate-600 hover:text-indigo-700 hover:bg-indigo-50 cursor-pointer"
+                            >
+                              <MapPin className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => openEditModal(aluno)}
@@ -1463,27 +1855,88 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
         </div>
       )}
 
-      {/* Mapa Interativo para ajuste manual de ponto principal */}
-      <TransporteLeafletMapModal
-        isOpen={Boolean(mapTarget)}
-        title={mapTarget ? `Posição no Mapa — ${mapTarget.aluno.nome}` : 'Mapa'}
-        subtitle={
-          mapTarget
-            ? `${mapTarget.endereco.logradouro || '(Sem rua)'}${
-                mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
-              }`
-            : ''
+      {/* Mapa Interativo para ajuste manual de ponto (Principal / Ida / Volta) */}
+      {(() => {
+        if (!mapTarget) {
+          return (
+            <TransporteLeafletMapModal
+              isOpen={false}
+              title="Mapa"
+              initialLat={null}
+              initialLng={null}
+              schoolLat={config?.lat ?? null}
+              schoolLng={config?.lng ?? null}
+              onConfirm={handleConfirmManualPin}
+              onClose={() => setMapTarget(null)}
+            />
+          );
         }
-        defaultSearchQuery={mapTarget ? formatMainAddressText(mapTarget.endereco) : ''}
-        currentUser={currentUser}
-        initialLat={mapTarget?.endereco.lat ?? null}
-        initialLng={mapTarget?.endereco.lng ?? null}
-        schoolLat={config?.lat ?? null}
-        schoolLng={config?.lng ?? null}
-        isSaving={isSavingPin}
-        onConfirm={handleConfirmManualPin}
-        onClose={() => setMapTarget(null)}
-      />
+
+        const modeLabel =
+          mapTarget.mode === 'ida'
+            ? 'Ida'
+            : mapTarget.mode === 'volta'
+            ? 'Volta'
+            : 'Principal';
+        const rawLat =
+          mapTarget.mode === 'ida'
+            ? mapTarget.aluno.latIda ?? null
+            : mapTarget.mode === 'volta'
+            ? mapTarget.aluno.latVolta ?? null
+            : mapTarget.endereco.lat ?? null;
+        const rawLng =
+          mapTarget.mode === 'ida'
+            ? mapTarget.aluno.lngIda ?? null
+            : mapTarget.mode === 'volta'
+            ? mapTarget.aluno.lngVolta ?? null
+            : mapTarget.endereco.lng ?? null;
+
+        const isInsideRmc =
+          isValidCoordPair(rawLat, rawLng) &&
+          validateCoordinateInRmcPerimeter(
+            { lat: rawLat, lng: rawLng },
+            escolaCoord
+          ).valid;
+
+        const searchQuery =
+          mapTarget.mode === 'ida'
+            ? mapTarget.aluno.enderecoIda || formatMainAddressText(mapTarget.endereco)
+            : mapTarget.mode === 'volta'
+            ? mapTarget.aluno.enderecoVolta || formatMainAddressText(mapTarget.endereco)
+            : formatMainAddressText(mapTarget.endereco);
+
+        const subtitleBase =
+          mapTarget.mode === 'ida'
+            ? mapTarget.aluno.enderecoIda || '(Endereço de Ida)'
+            : mapTarget.mode === 'volta'
+            ? mapTarget.aluno.enderecoVolta || '(Endereço de Volta)'
+            : `${mapTarget.endereco.logradouro || '(Sem rua)'}${
+                mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
+              }`;
+
+        return (
+          <TransporteLeafletMapModal
+            isOpen
+            title={`Posição no Mapa (${modeLabel}) — ${mapTarget.aluno.nome}`}
+            subtitle={
+              !isInsideRmc && isValidCoordPair(rawLat, rawLng)
+                ? `${subtitleBase} • Coordenada anterior fora da RMC — centralizado na escola`
+                : subtitleBase
+            }
+            defaultSearchQuery={searchQuery}
+            currentUser={currentUser}
+            initialLat={isInsideRmc ? rawLat : null}
+            initialLng={isInsideRmc ? rawLng : null}
+            schoolLat={config?.lat ?? null}
+            schoolLng={config?.lng ?? null}
+            isSaving={isSavingPin}
+            siblingSuggestions={mapSiblingSuggestions}
+            batchSiblings={mapBatchSiblings}
+            onConfirm={handleConfirmManualPin}
+            onClose={() => setMapTarget(null)}
+          />
+        );
+      })()}
 
       {/* Mapa Interativo para ponto alternativo Ida/Volta dentro do formulário */}
       <TransporteLeafletMapModal

@@ -29,12 +29,14 @@ import {
   TransporteAuditoria,
   TransporteConfig,
   TransporteEndereco,
+  TransporteRota,
   TransporteVeiculo,
   TransporteViagem,
 } from '../types';
 import {
   DEFAULT_ANO_LETIVO_TRANSPORTE,
   DEFAULT_TRANSPORTE_VIAGENS,
+  formatMainAddressText,
   MAX_ANO_LETIVO_TRANSPORTE,
   MIN_ANO_LETIVO_TRANSPORTE,
   normalizeAddressCacheKey,
@@ -271,7 +273,8 @@ function sanitizeEnderecoPayload(
   const precisao =
     endereco.precisao === 'exata' ||
     endereco.precisao === 'condominio' ||
-    endereco.precisao === 'aproximada_cep'
+    endereco.precisao === 'aproximada_cep' ||
+    endereco.precisao === 'aproximada_rua'
       ? endereco.precisao
       : null;
 
@@ -429,7 +432,8 @@ export async function fetchAllTransporteEnderecos(
     precisao:
       e.precisao === 'exata' ||
       e.precisao === 'condominio' ||
-      e.precisao === 'aproximada_cep'
+      e.precisao === 'aproximada_cep' ||
+      e.precisao === 'aproximada_rua'
         ? e.precisao
         : null,
   }));
@@ -762,6 +766,169 @@ export async function adjustTransporteEnderecoManual(
   return atualizado;
 }
 
+export interface ManualPinBatchTarget {
+  aluno: TransporteAluno;
+  endereco: TransporteEndereco;
+  field: 'principal' | 'ida' | 'volta';
+}
+
+export async function applyManualPinBatchToAlunos(
+  params: {
+    targets: ManualPinBatchTarget[];
+    lat: number;
+    lng: number;
+    actor: string;
+    primaryAlunoId?: string;
+  },
+  db: Firestore = defaultDb
+): Promise<number> {
+  const latNum = sanitizeOptNumber(params.lat);
+  const lngNum = sanitizeOptNumber(params.lng);
+  if (latNum === null || lngNum === null) {
+    throw new Error('Coordenadas inválidas para ajuste manual em lote.');
+  }
+  if (latNum < -90 || latNum > 90 || lngNum < -180 || lngNum > 180) {
+    throw new Error('Coordenadas fora da faixa geográfica válida (-90..90 / -180..180).');
+  }
+  if (!params.targets || params.targets.length === 0) {
+    return 0;
+  }
+
+  const fixedLat = Number(latNum.toFixed(6));
+  const fixedLng = Number(lngNum.toFixed(6));
+  const nowIso = new Date().toISOString();
+
+  type WriteOp = {
+    col: 'transporte_alunos' | 'transporte_enderecos' | 'transporte_auditoria';
+    id: string;
+    data: DocumentData;
+  };
+  const ops: WriteOp[] = [];
+  const seenKey = new Set<string>();
+
+  params.targets.forEach((t) => {
+    const alunoId = clampOptStr(t.aluno?.id || t.endereco?.alunoId, 160);
+    if (!alunoId) return;
+
+    if (t.field === 'principal') {
+      const dedupeKey = `end:${alunoId}`;
+      if (seenKey.has(dedupeKey)) return;
+      seenKey.add(dedupeKey);
+
+      const baseEnd: TransporteEndereco = t.endereco || {
+        alunoId,
+        logradouro: '',
+        numero: '',
+        cidade: '',
+        lat: null,
+        lng: null,
+        status: 'pendente',
+        atualizadoEm: nowIso,
+      };
+      const updatedEnd = sanitizeEnderecoPayload(
+        {
+          ...baseEnd,
+          alunoId,
+          lat: fixedLat,
+          lng: fixedLng,
+          status: 'ajustado_manual',
+          precisao: 'exata',
+          motivoPendencia: null,
+          chaveCache: normalizeAddressCacheKey(baseEnd),
+          atualizadoEm: nowIso,
+        },
+        alunoId,
+        nowIso
+      );
+      ops.push({
+        col: 'transporte_enderecos',
+        id: updatedEnd.alunoId,
+        data: updatedEnd,
+      });
+    } else {
+      const dedupeKey = `alu:${alunoId}:${t.field}`;
+      if (seenKey.has(dedupeKey)) return;
+      seenKey.add(dedupeKey);
+
+      const fallbackEndText =
+        formatMainAddressText(t.endereco) ||
+        `Endereço de ${t.field === 'ida' ? 'Ida' : 'Volta'} (ajustado no mapa)`;
+
+      const updatedAluno = sanitizeAlunoPayload(
+        {
+          ...t.aluno,
+          ...(t.field === 'ida'
+            ? {
+                enderecoIda: t.aluno.enderecoIda?.trim() || fallbackEndText,
+                latIda: fixedLat,
+                lngIda: fixedLng,
+              }
+            : {
+                enderecoVolta: t.aluno.enderecoVolta?.trim() || fallbackEndText,
+                latVolta: fixedLat,
+                lngVolta: fixedLng,
+              }),
+          atualizadoEm: nowIso,
+        },
+        nowIso
+      );
+      ops.push({
+        col: 'transporte_alunos',
+        id: updatedAluno.id,
+        data: updatedAluno,
+      });
+    }
+  });
+
+  if (ops.length === 0) return 0;
+
+  const auditId = generateTransporteId('aud');
+  const mainDocId = clampOptStr(
+    params.primaryAlunoId || params.targets[0].aluno.id,
+    160
+  );
+  ops.push({
+    col: 'transporte_auditoria',
+    id: auditId,
+    data: sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao:
+        params.targets.length > 1
+          ? 'AJUSTE_MANUAL_LOTE_MESMO_ENDERECO'
+          : 'AJUSTE_MANUAL_ENDERECO',
+      colecao: 'transporte_enderecos',
+      documentoId: mainDocId,
+      valorAnterior: {
+        totalAlunos: params.targets.length,
+        alunosIds: params.targets.slice(0, 20).map((t) => t.aluno.id),
+      },
+      valorNovo: {
+        lat: fixedLat,
+        lng: fixedLng,
+        totalAplicados: params.targets.length,
+      },
+    }),
+  });
+
+  for (let i = 0; i < ops.length; i += FIRESTORE_BATCH_LIMIT) {
+    const slice = ops.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    slice.forEach((op) => {
+      batch.set(doc(db, op.col, op.id), op.data);
+    });
+    await commitBatchWithGuard(
+      batch,
+      db,
+      `transporte_enderecos/${mainDocId}`,
+      'salvar ajuste manual em lote no Firestore'
+    );
+  }
+
+  return params.targets.length;
+}
+
 export async function updateTransporteEnderecosBatch(
   enderecos: TransporteEndereco[],
   db: Firestore = defaultDb
@@ -960,6 +1127,157 @@ export async function batchImportTransporteRecords(
   return { batchesCommitted: totalBatches };
 }
 
+export function isSimulatedTransporteVeiculo(
+  veiculo: Pick<TransporteVeiculo, 'id' | 'simulacao'>
+): boolean {
+  return (
+    veiculo.simulacao === true ||
+    String(veiculo.id || '').startsWith('sim_veic_')
+  );
+}
+
+export function buildSimulatedTransporteFleet(): TransporteVeiculo[] {
+  const fleet: TransporteVeiculo[] = [];
+
+  for (let i = 1; i <= 50; i++) {
+    const num2 = String(i).padStart(2, '0');
+    const num4 = String(i).padStart(4, '0');
+    fleet.push({
+      id: `sim_veic_van_${num2}`,
+      identificacao: `Van ${num2}`,
+      placa: `SIM-${num4}`,
+      tipo: 'van',
+      capacidade: 15,
+      condutorNome: `Motorista ${num2}`,
+      condutorTelefone: '',
+      monitorNome: '',
+      monitorTelefone: '',
+      ativo: true,
+      simulacao: true,
+    });
+  }
+
+  for (let j = 1; j <= 2; j++) {
+    const num2 = String(j).padStart(2, '0');
+    const driverNum = String(50 + j).padStart(2, '0');
+    const plateNum = String(50 + j).padStart(4, '0');
+    fleet.push({
+      id: `sim_veic_onibus_${num2}`,
+      identificacao: `Ônibus ${num2}`,
+      placa: `SIM-${plateNum}`,
+      tipo: 'ônibus',
+      capacidade: 44,
+      condutorNome: `Motorista ${driverNum}`,
+      condutorTelefone: '',
+      monitorNome: '',
+      monitorTelefone: '',
+      ativo: true,
+      simulacao: true,
+    });
+  }
+
+  return fleet;
+}
+
+export async function generateSimulatedTransporteFleet(
+  params: {
+    actor: string;
+  },
+  db: Firestore = defaultDb
+): Promise<{ createdCount: number; vans: number; onibus: number }> {
+  const fleet = buildSimulatedTransporteFleet();
+  const nowIso = new Date().toISOString();
+
+  const batch = writeBatch(db);
+  fleet.forEach((v) => {
+    batch.set(doc(db, 'transporte_veiculos', v.id), sanitizeForFirestore(v));
+  });
+
+  const auditId = generateTransporteId('aud');
+  batch.set(
+    doc(db, 'transporte_auditoria', auditId),
+    sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao: 'GERAR_FROTA_SIMULACAO',
+      colecao: 'transporte_veiculos',
+      documentoId: 'frota_teste_52',
+      valorAnterior: null,
+      valorNovo: {
+        vans: 50,
+        onibus: 2,
+        totalVeiculos: fleet.length,
+        prefixoId: 'sim_veic_',
+      },
+    })
+  );
+
+  await commitBatchWithGuard(
+    batch,
+    db,
+    'transporte_veiculos',
+    'gerar frota de teste em lote no Firestore',
+    FIRESTORE_BULK_WRITE_TIMEOUT_MS
+  );
+
+  return { createdCount: fleet.length, vans: 50, onibus: 2 };
+}
+
+export async function clearSimulatedTransporteFleet(
+  params: {
+    veiculos?: TransporteVeiculo[];
+    actor: string;
+  },
+  db: Firestore = defaultDb
+): Promise<{ deletedCount: number }> {
+  const sourceList = params.veiculos ?? (await fetchAllTransporteVeiculos(db));
+  const targets = sourceList.filter((v) => isSimulatedTransporteVeiculo(v));
+  if (targets.length === 0) {
+    return { deletedCount: 0 };
+  }
+
+  const nowIso = new Date().toISOString();
+  const slices = splitImportIntoBatches(targets, FIRESTORE_BATCH_LIMIT);
+
+  for (let idx = 0; idx < slices.length; idx++) {
+    const slice = slices[idx];
+    const isLast = idx === slices.length - 1;
+    const batch = writeBatch(db);
+
+    slice.forEach((v) => {
+      batch.delete(doc(db, 'transporte_veiculos', v.id));
+    });
+
+    if (isLast) {
+      const auditId = generateTransporteId('aud');
+      batch.set(
+        doc(db, 'transporte_auditoria', auditId),
+        sanitizeForFirestore({
+          id: auditId,
+          quem: normalizeActorLabel(params.actor),
+          quando: nowIso,
+          acao: 'LIMPAR_FROTA_SIMULACAO',
+          colecao: 'transporte_veiculos',
+          documentoId: 'frota_teste_limpeza',
+          valorAnterior: { totalRemovidos: targets.length },
+          valorNovo: null,
+        })
+      );
+    }
+
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_veiculos',
+      'limpar frota de teste no Firestore',
+      FIRESTORE_BULK_WRITE_TIMEOUT_MS
+    );
+  }
+
+  return { deletedCount: targets.length };
+}
+
 export async function saveTransporteVeiculo(
   params: {
     veiculo: TransporteVeiculo;
@@ -977,14 +1295,23 @@ export async function saveTransporteVeiculo(
     throw new Error('Capacidade do veículo deve ser um número entre 1 e 120.');
   }
 
+  const veiculoId = clampOptStr(params.veiculo.id, 160) || generateTransporteId('veic');
+  const placa = clampOptStr(params.veiculo.placa, 24);
+  const isSim =
+    params.veiculo.simulacao === true || veiculoId.startsWith('sim_veic_');
+
   const veiculoPayload: TransporteVeiculo = sanitizeForFirestore({
-    id: clampOptStr(params.veiculo.id, 160) || generateTransporteId('veic'),
+    id: veiculoId,
     identificacao,
+    ...(placa ? { placa } : {}),
     tipo: params.veiculo.tipo === 'ônibus' ? 'ônibus' : 'van',
     capacidade: Math.round(capRaw),
     condutorNome: clampOptStr(params.veiculo.condutorNome, 160),
     condutorTelefone: clampOptStr(params.veiculo.condutorTelefone, 40),
+    monitorNome: clampOptStr(params.veiculo.monitorNome, 160),
+    monitorTelefone: clampOptStr(params.veiculo.monitorTelefone, 40),
     ativo: Boolean(params.veiculo.ativo),
+    ...(isSim ? { simulacao: true } : {}),
   });
 
   const nowIso = new Date().toISOString();
@@ -1204,3 +1531,252 @@ export async function saveTransporteConfig(
   );
   return payload;
 }
+
+export function buildTransporteRotaId(
+  anoLetivo: number,
+  viagemId: string,
+  veiculoId: string
+): string {
+  const safeViagem = clampOptStr(viagemId, 60).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeVeic = clampOptStr(veiculoId, 60).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${normalizeAnoLetivo(anoLetivo)}__${safeViagem}__${safeVeic}`.slice(0, 160);
+}
+
+function sanitizeRotaPayload(
+  rota: TransporteRota,
+  nowIso: string
+): TransporteRota {
+  const anoLetivo = normalizeAnoLetivo(rota.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
+  const viagemId = clampOptStr(rota.viagemId, 160);
+  const veiculoId = clampOptStr(rota.veiculoId, 160);
+  if (!viagemId || !veiculoId) {
+    throw new Error('Viagem e Veículo são obrigatórios para gravar rota no Firestore.');
+  }
+
+  const capacidade = Math.max(1, Math.min(120, Math.round(Number(rota.veiculoCapacidade) || 1)));
+  const paradas = (Array.isArray(rota.paradas) ? rota.paradas : [])
+    .slice(0, capacidade)
+    .map((p, idx) => ({
+      ordem: idx + 1,
+      alunoId: clampOptStr(p.alunoId, 160),
+      alunoNome: clampOptStr(p.alunoNome, 160),
+      turma: clampOptStr(p.turma, 80),
+      segmento: clampOptStr(p.segmento, 80),
+      responsavelNome: p.responsavelNome ? clampOptStr(p.responsavelNome, 160) : null,
+      responsavelTelefone: p.responsavelTelefone
+        ? clampOptStr(p.responsavelTelefone, 40)
+        : null,
+      enderecoTexto: clampOptStr(p.enderecoTexto, 300),
+      bairro: p.bairro ? clampOptStr(p.bairro, 120) : null,
+      cidade: p.cidade ? clampOptStr(p.cidade, 120) : null,
+      lat: Number(Number(p.lat).toFixed(6)),
+      lng: Number(Number(p.lng).toFixed(6)),
+      origemCoordenada: (
+        p.origemCoordenada === 'ida' || p.origemCoordenada === 'volta'
+          ? p.origemCoordenada
+          : 'principal'
+      ) as 'ida' | 'volta' | 'principal',
+      distanciaAnteriorKm: Number((Number(p.distanciaAnteriorKm) || 0).toFixed(2)),
+      tempoDeslocamentoMin: Math.max(0, Math.round(Number(p.tempoDeslocamentoMin) || 0)),
+      horarioPrevisto: clampOptStr(p.horarioPrevisto, 16) || '00:00',
+    }));
+
+  const rotaId =
+    clampOptStr(rota.id, 160) || buildTransporteRotaId(anoLetivo, viagemId, veiculoId);
+
+  return sanitizeForFirestore({
+    id: rotaId,
+    anoLetivo,
+    viagemId,
+    viagemNome: clampOptStr(rota.viagemNome, 120) || viagemId,
+    sentido: rota.sentido === 'volta' ? 'volta' : 'ida',
+    veiculoId,
+    veiculoIdentificacao: clampOptStr(rota.veiculoIdentificacao, 120) || veiculoId,
+    veiculoTipo: rota.veiculoTipo === 'ônibus' ? 'ônibus' : 'van',
+    veiculoCapacidade: capacidade,
+    condutorNome: clampOptStr(rota.condutorNome, 160),
+    condutorTelefone: clampOptStr(rota.condutorTelefone, 40),
+    monitorNome: rota.monitorNome ? clampOptStr(rota.monitorNome, 160) : null,
+    monitorTelefone: rota.monitorTelefone ? clampOptStr(rota.monitorTelefone, 40) : null,
+    corHex: clampOptStr(rota.corHex, 24) || '#2563EB',
+    status: rota.status === 'confirmada' ? 'confirmada' : 'rascunho',
+    horarioSaidaPrevisto: clampOptStr(rota.horarioSaidaPrevisto, 16) || '07:00',
+    horarioChegadaPrevisto: clampOptStr(rota.horarioChegadaPrevisto, 16) || '07:10',
+    escolaLat: Number(Number(rota.escolaLat).toFixed(6)),
+    escolaLng: Number(Number(rota.escolaLng).toFixed(6)),
+    escolaEndereco: rota.escolaEndereco ? clampOptStr(rota.escolaEndereco, 500) : null,
+    totalAlunos: paradas.length,
+    distanciaTotalKm: Number(Math.max(0, Number(rota.distanciaTotalKm) || 0).toFixed(2)),
+    tempoEstimadoMin: Math.max(0, Math.round(Number(rota.tempoEstimadoMin) || 0)),
+    paradas,
+    excedentesCount:
+      typeof rota.excedentesCount === 'number' && Number.isFinite(rota.excedentesCount)
+        ? Math.max(0, Math.trunc(rota.excedentesCount))
+        : 0,
+    criadoEm: clampOptStr(rota.criadoEm, 64) || nowIso,
+    atualizadoEm: nowIso,
+  });
+}
+
+export async function fetchAllTransporteRotas(
+  db: Firestore = defaultDb
+): Promise<TransporteRota[]> {
+  const list = await fetchCollectionPaginated<TransporteRota>('transporte_rotas', db);
+  return list
+    .map((r) => ({
+      ...r,
+      anoLetivo: normalizeAnoLetivo(r.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
+    }))
+    .sort((a, b) =>
+      a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
+    );
+}
+
+export async function saveTransporteRotasBatch(
+  params: {
+    rotas: TransporteRota[];
+    obsoleteRouteIds?: string[];
+    anoLetivo: number;
+    viagemId: string;
+    actor: string;
+    acao?: string;
+    resumo?: Record<string, unknown>;
+  },
+  db: Firestore = defaultDb
+): Promise<TransporteRota[]> {
+  const nowIso = new Date().toISOString();
+  const sanitized = params.rotas.map((r) => sanitizeRotaPayload(r, nowIso));
+  const deleteIds = (params.obsoleteRouteIds || []).filter(
+    (id) => Boolean(id) && !sanitized.some((r) => r.id === id)
+  );
+
+  const batch = writeBatch(db);
+  sanitized.forEach((rota) => {
+    batch.set(doc(db, 'transporte_rotas', rota.id), rota);
+  });
+  deleteIds.forEach((id) => {
+    batch.delete(doc(db, 'transporte_rotas', id));
+  });
+
+  const auditId = generateTransporteId('aud');
+  batch.set(
+    doc(db, 'transporte_auditoria', auditId),
+    sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao: clampOptStr(params.acao || 'GERAR_ROTAS_VIAGEM', 80),
+      colecao: 'transporte_rotas',
+      documentoId: `${params.anoLetivo}__${params.viagemId}`,
+      valorAnterior: deleteIds.length > 0 ? { removidas: deleteIds } : null,
+      valorNovo: sanitizeForFirestore(
+        params.resumo || {
+          rotas: sanitized.map((r) => ({
+            id: r.id,
+            veiculo: r.veiculoIdentificacao,
+            alunos: r.totalAlunos,
+            distanciaTotalKm: r.distanciaTotalKm,
+            status: r.status,
+          })),
+        }
+      ),
+    })
+  );
+
+  await commitBatchWithGuard(
+    batch,
+    db,
+    'transporte_rotas',
+    'salvar rotas geradas no Firestore',
+    FIRESTORE_BULK_WRITE_TIMEOUT_MS
+  );
+  return sanitized;
+}
+
+export async function saveTransporteRotasManualPair(
+  params: {
+    rotasAtualizadas: TransporteRota[];
+    anteriorResumo?: unknown;
+    actor: string;
+    acao: string;
+    documentoId: string;
+  },
+  db: Firestore = defaultDb
+): Promise<TransporteRota[]> {
+  const nowIso = new Date().toISOString();
+  const sanitized = params.rotasAtualizadas.map((r) => sanitizeRotaPayload(r, nowIso));
+
+  const batch = writeBatch(db);
+  sanitized.forEach((rota) => {
+    batch.set(doc(db, 'transporte_rotas', rota.id), rota);
+  });
+
+  const auditId = generateTransporteId('aud');
+  batch.set(
+    doc(db, 'transporte_auditoria', auditId),
+    sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao: clampOptStr(params.acao, 80),
+      colecao: 'transporte_rotas',
+      documentoId: clampOptStr(params.documentoId, 160),
+      valorAnterior: params.anteriorResumo ?? null,
+      valorNovo: sanitized.map((r) => ({
+        id: r.id,
+        veiculo: r.veiculoIdentificacao,
+        totalAlunos: r.totalAlunos,
+        status: r.status,
+        distanciaTotalKm: r.distanciaTotalKm,
+      })),
+    })
+  );
+
+  await commitBatchWithGuard(
+    batch,
+    db,
+    'transporte_rotas',
+    'atualizar rota no Firestore'
+  );
+  return sanitized;
+}
+
+export async function deleteTransporteRotasByIds(
+  params: {
+    rotaIds: string[];
+    anoLetivo: number;
+    viagemId: string;
+    actor: string;
+  },
+  db: Firestore = defaultDb
+): Promise<void> {
+  if (params.rotaIds.length === 0) return;
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  params.rotaIds.forEach((id) => {
+    batch.delete(doc(db, 'transporte_rotas', id));
+  });
+
+  const auditId = generateTransporteId('aud');
+  batch.set(
+    doc(db, 'transporte_auditoria', auditId),
+    sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao: 'LIMPAR_ROTAS_VIAGEM',
+      colecao: 'transporte_rotas',
+      documentoId: `${params.anoLetivo}__${params.viagemId}`,
+      valorAnterior: { rotasRemovidas: params.rotaIds },
+      valorNovo: null,
+    })
+  );
+
+  await commitBatchWithGuard(
+    batch,
+    db,
+    'transporte_rotas',
+    'limpar rotas da viagem'
+  );
+}
+

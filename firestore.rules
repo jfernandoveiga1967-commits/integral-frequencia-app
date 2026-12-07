@@ -180,6 +180,10 @@ service cloud.firestore {
       return val == null || (val is number);
     }
 
+    function isOptBool(val) {
+      return val == null || (val is bool);
+    }
+
     function isValidAnoLetivo(val) {
       return val is int && val >= 2020 && val <= 2100;
     }
@@ -230,11 +234,15 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'identificacao', 'tipo', 'capacidade', 'ativo'])
         && isNonEmptyString(data.id, 160)
         && isNonEmptyString(data.identificacao, 120)
+        && isOptString(data.get('placa', null), 24)
         && data.tipo in ['van', 'ônibus']
         && data.capacidade is number && data.capacidade > 0 && data.capacidade <= 120
         && isOptString(data.get('condutorNome', null), 160)
         && isOptString(data.get('condutorTelefone', null), 40)
-        && data.ativo is bool;
+        && isOptString(data.get('monitorNome', null), 160)
+        && isOptString(data.get('monitorTelefone', null), 40)
+        && data.ativo is bool
+        && isOptBool(data.get('simulacao', null));
     }
 
     function isValidTransporteViagem(data) {
@@ -279,6 +287,59 @@ service cloud.firestore {
         && isNonEmptyString(data.documentoId, 160);
     }
 
+    function isValidTransporteRota(data) {
+      return data.keys().hasAll([
+          'id',
+          'anoLetivo',
+          'viagemId',
+          'viagemNome',
+          'sentido',
+          'veiculoId',
+          'veiculoIdentificacao',
+          'veiculoTipo',
+          'veiculoCapacidade',
+          'status',
+          'horarioSaidaPrevisto',
+          'horarioChegadaPrevisto',
+          'escolaLat',
+          'escolaLng',
+          'totalAlunos',
+          'distanciaTotalKm',
+          'tempoEstimadoMin',
+          'paradas',
+          'criadoEm',
+          'atualizadoEm'
+        ])
+        && isNonEmptyString(data.id, 160)
+        && isValidAnoLetivo(data.anoLetivo)
+        && isNonEmptyString(data.viagemId, 160)
+        && isNonEmptyString(data.viagemNome, 120)
+        && data.sentido in ['ida', 'volta']
+        && isNonEmptyString(data.veiculoId, 160)
+        && isNonEmptyString(data.veiculoIdentificacao, 120)
+        && data.veiculoTipo in ['van', 'ônibus']
+        && data.veiculoCapacidade is number && data.veiculoCapacidade > 0 && data.veiculoCapacidade <= 120
+        && isOptString(data.get('condutorNome', null), 160)
+        && isOptString(data.get('condutorTelefone', null), 40)
+        && isOptString(data.get('monitorNome', null), 160)
+        && isOptString(data.get('monitorTelefone', null), 40)
+        && isOptString(data.get('corHex', null), 24)
+        && data.status in ['rascunho', 'confirmada']
+        && isNonEmptyString(data.horarioSaidaPrevisto, 16)
+        && isNonEmptyString(data.horarioChegadaPrevisto, 16)
+        && data.escolaLat is number
+        && data.escolaLng is number
+        && isOptString(data.get('escolaEndereco', null), 500)
+        && data.totalAlunos is int && data.totalAlunos >= 0 && data.totalAlunos <= data.veiculoCapacidade
+        && data.distanciaTotalKm is number && data.distanciaTotalKm >= 0
+        && data.tempoEstimadoMin is number && data.tempoEstimadoMin >= 0
+        && data.paradas is list
+        && data.paradas.size() <= data.veiculoCapacidade
+        && isOptNumber(data.get('excedentesCount', null))
+        && isNonEmptyString(data.criadoEm, 64)
+        && isNonEmptyString(data.atualizadoEm, 64);
+    }
+
     match /transporte_alunos/{alunoId} {
       allow read: if isTransporteAdminSession();
       allow create, update: if isTransporteAdminSession() && isValidTransporteId(alunoId) && isValidTransporteAluno(request.resource.data);
@@ -319,6 +380,12 @@ service cloud.firestore {
       allow read: if isTransporteAdminSession();
       allow create: if isTransporteAdminSession() && isValidTransporteId(auditId) && isValidTransporteAuditoria(request.resource.data);
       allow update, delete: if false;
+    }
+
+    match /transporte_rotas/{rotaId} {
+      allow read: if isTransporteAdminSession();
+      allow create, update: if isTransporteAdminSession() && isValidTransporteId(rotaId) && isValidTransporteRota(request.resource.data);
+      allow delete: if isTransporteAdminSession() && isValidTransporteId(rotaId);
     }
 
     match /{document=**} {
