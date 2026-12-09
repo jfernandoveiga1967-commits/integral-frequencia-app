@@ -1771,7 +1771,7 @@ function sanitizeRotaPayload(
     corHex: clampOptStr(rota.corHex, 24) || '#2563EB',
     status: rota.status === 'confirmada' ? 'confirmada' : 'rascunho',
     horarioSaidaPrevisto: clampOptStr(rota.horarioSaidaPrevisto, 16) || '07:00',
-    horarioChegadaPrevisto: clampOptStr(rota.horarioChegadaPrevisto, 16) || '07:10',
+    horarioChegadaPrevisto: clampOptStr(rota.horarioChegadaPrevisto, 16) || '07:00',
     escolaLat: Number(Number(rota.escolaLat).toFixed(6)),
     escolaLng: Number(Number(rota.escolaLng).toFixed(6)),
     escolaEndereco: rota.escolaEndereco ? clampOptStr(rota.escolaEndereco, 500) : null,

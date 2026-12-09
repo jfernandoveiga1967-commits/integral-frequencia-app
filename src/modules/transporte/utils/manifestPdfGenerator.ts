@@ -245,7 +245,7 @@ export function appendTripCoverPageToPdf(
   doc.setTextColor(203, 213, 225);
   doc.text(
     `Sentido: ${sentidoLabel}   |   Horário da Viagem: ${scheduleLabel}${
-      escolaEndereco ? `   |   Base: ${escolaEndereco}` : ''
+      escolaEndereco ? `   |   Colégio: ${escolaEndereco}` : ''
     }`,
     14,
     23
@@ -406,7 +406,7 @@ export function appendDriverManifestPageToPdf(
     },
     {
       label: 'CAPACIDADE / OCUPAÇÃO',
-      value: `${rota.totalAlunos}/${fleet.capacidade} lugares`,
+      value: `${fleet.capacidade}/${rota.totalAlunos} lugares`,
     },
   ];
 
@@ -428,21 +428,19 @@ export function appendDriverManifestPageToPdf(
     doc.text(item.value, x + 3, stripY + 11.2, { maxWidth: cardW - 6 });
   });
 
-  // Linha complementar de horário, distância, monitor e escola
+  // Linha complementar de horário, distância, data e colégio (sem campo Monitor)
   doc.setTextColor(51, 65, 85);
   doc.setFontSize(8.4);
   doc.setFont('helvetica', 'normal');
   doc.text(
     `Horário Previsto: ${rota.horarioSaidaPrevisto} às ${rota.horarioChegadaPrevisto} (${rota.tempoEstimadoMin} min)   |   Distância: ${rota.distanciaTotalKm.toFixed(
       1
-    )} km   |   Monitor: ${rota.monitorNome || 'Não informado'}${
-      rota.monitorTelefone ? ` (${rota.monitorTelefone})` : ''
-    }`,
+    )} km   |   Data: ____/____/______`,
     14,
     43.5
   );
   doc.text(
-    `Escola Base: ${
+    `Colégio: ${
       rota.escolaEndereco || `${rota.escolaLat}, ${rota.escolaLng}`
     }`,
     14,
@@ -510,32 +508,48 @@ export function appendDriverManifestPageToPdf(
     (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable
       ?.finalY || 62
   );
-  let sigY = lastAutoY + 13;
+  let sigY = lastAutoY + 16;
   if (sigY + 16 > pageH - 8) {
     doc.addPage();
-    sigY = 28;
+    sigY = 30;
   }
+
+  const leftLineStart = 14;
+  const leftLineEnd = 126;
+  const rightLineStart = pageW - 126;
+  const rightLineEnd = pageW - 14;
+
+  // Nome do motorista em destaque imediatamente acima do traço esquerdo
+  doc.setFontSize(10);
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    fleet.motorista.toUpperCase(),
+    (leftLineStart + leftLineEnd) / 2,
+    sigY - 2.2,
+    { align: 'center', maxWidth: leftLineEnd - leftLineStart }
+  );
 
   doc.setDrawColor(100, 116, 139);
   doc.setLineWidth(0.35);
-  doc.line(14, sigY, 108, sigY);
-  doc.line(118, sigY, 212, sigY);
-  doc.line(222, sigY, pageW - 14, sigY);
+  doc.line(leftLineStart, sigY, leftLineEnd, sigY);
+  doc.line(rightLineStart, sigY, rightLineEnd, sigY);
 
   doc.setFontSize(8.5);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(51, 65, 85);
   doc.text(
-    `Assinatura do Motorista (${fleet.motorista})`,
-    14,
-    sigY + 4.5
+    'Assinatura do Motorista',
+    (leftLineStart + leftLineEnd) / 2,
+    sigY + 4.5,
+    { align: 'center' }
   );
   doc.text(
-    `Assinatura do Monitor / Conferência (${rota.monitorNome || 'Monitor'})`,
-    118,
-    sigY + 4.5
+    'Coordenador de Transporte Escolar',
+    (rightLineStart + rightLineEnd) / 2,
+    sigY + 4.5,
+    { align: 'center' }
   );
-  doc.text('Data: ____/____/______', 222, sigY + 4.5);
 }
 
 export function buildSingleManifestPdfDocument(

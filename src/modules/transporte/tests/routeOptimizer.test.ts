@@ -27,7 +27,7 @@ const VIAGEM_IDA: TransporteViagem = {
   id: 'ida_manha',
   nome: 'Ida da manhã',
   sentido: 'ida',
-  horarioLimiteChegada: '07:10',
+  horarioLimiteChegada: '07:00',
   horarioSaidaEscola: null,
   regraAlunosAtendidos: { descricao: 'Alunos manhã e integral' },
   ordem: 1,
@@ -230,7 +230,8 @@ function runAllTests() {
 
     assert.equal(idaRes.rotas.length, 1);
     const rotaIda = idaRes.rotas[0];
-    assert.equal(rotaIda.horarioChegadaPrevisto, '07:10');
+    assert.equal(rotaIda.horarioChegadaPrevisto, '07:00');
+    assert.equal(rotaIda.paradas[0].horarioPrevisto, rotaIda.horarioSaidaPrevisto);
     assert.equal(rotaIda.paradas[0].alunoId, 'longe', 'Ida deve começar pelo ponto mais distante');
     assert.equal(rotaIda.paradas[2].alunoId, 'perto', 'Ida deve terminar pelo mais próximo da escola');
     assert.ok(
@@ -242,6 +243,17 @@ function runAllTests() {
         rotaIda.paradas[1].horarioPrevisto < rotaIda.paradas[2].horarioPrevisto &&
         rotaIda.paradas[2].horarioPrevisto < rotaIda.horarioChegadaPrevisto
     );
+    // Verifica também cálculo regressivo sem horário explícito (fallback oficial 07:00)
+    const idaSemHorarioRes = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: { ...VIAGEM_IDA, horarioLimiteChegada: null },
+      escola: ESCOLA,
+      alunos: [perto, medio, longe],
+      enderecos,
+      veiculos,
+      config: { tempoParadaPorAlunoMin: 2 },
+    });
+    assert.equal(idaSemHorarioRes.rotas[0].horarioChegadaPrevisto, '07:00');
 
     const voltaRes = optimizeTripRoutes({
       anoLetivo: 2027,
@@ -564,7 +576,7 @@ function runAllTests() {
       id: 'viagem_ida_manha',
       nome: 'Ida da manhã',
       sentido: 'ida',
-      horarioLimiteChegada: '07:10',
+      horarioLimiteChegada: '07:00',
       horarioSaidaEscola: null,
       regraAlunosAtendidos: { descricao: '' },
     };
@@ -710,7 +722,7 @@ function runAllTests() {
       id: 'viagem_ida_manha',
       nome: 'Ida da manhã',
       sentido: 'ida',
-      horarioLimiteChegada: '07:10',
+      horarioLimiteChegada: '07:00',
       horarioSaidaEscola: null,
       regraAlunosAtendidos: { descricao: '' },
     };
@@ -778,8 +790,8 @@ function runAllTests() {
       condutorTelefone: veic.condutorTelefone,
       corHex: '#2563EB',
       status: 'confirmada' as const,
-      horarioSaidaPrevisto: '06:40',
-      horarioChegadaPrevisto: '07:10',
+      horarioSaidaPrevisto: '06:30',
+      horarioChegadaPrevisto: '07:00',
       escolaLat: ESCOLA.lat,
       escolaLng: ESCOLA.lng,
       totalAlunos: ids.length,

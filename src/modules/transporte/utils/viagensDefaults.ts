@@ -29,7 +29,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     id: 'viagem_ida_manha',
     nome: 'Ida da manhã',
     sentido: 'ida',
-    horarioLimiteChegada: null,
+    horarioLimiteChegada: '07:00',
     horarioSaidaEscola: null,
     ordem: 1,
     regraAlunosAtendidos: {
@@ -55,7 +55,7 @@ export const DEFAULT_TRANSPORTE_VIAGENS: TransporteViagem[] = [
     id: 'viagem_ida_1200',
     nome: 'Ida das 12:00',
     sentido: 'ida',
-    horarioLimiteChegada: null,
+    horarioLimiteChegada: '13:00',
     horarioSaidaEscola: null,
     ordem: 3,
     regraAlunosAtendidos: {

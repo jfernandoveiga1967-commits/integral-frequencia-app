@@ -888,7 +888,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     const colorIdx = activeVeiculos.findIndex((v) => v.id === veiculo.id);
     const corHex =
       ROUTE_VEHICLE_COLORS[(colorIdx >= 0 ? colorIdx : 0) % ROUTE_VEHICLE_COLORS.length];
-    const anchor = selectedViagem ? resolveDefaultTripAnchorTime(selectedViagem) : '07:10';
+    const anchor = selectedViagem ? resolveDefaultTripAnchorTime(selectedViagem) : '07:00';
     const nowIso = new Date().toISOString();
 
     return {
@@ -1505,10 +1505,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
           {viagens.map((viagem) => {
             const isSelected = selectedViagem?.id === viagem.id;
-            const horario =
-              viagem.sentido === 'ida'
-                ? viagem.horarioLimiteChegada || '07:10'
-                : viagem.horarioSaidaEscola || '12:00';
+            const horario = resolveDefaultTripAnchorTime(viagem);
             const summary = tripEligibilityByViagemId.get(viagem.id);
             const eligibleCount = summary ? summary.eligible.length : 0;
             const totalVinculados = summary ? summary.totalVinculadosViagem : 0;
@@ -2431,7 +2428,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   Folha de Bordo — {modalFleet.identificacao} · Placa {modalFleet.placa}
                 </h4>
                 <p className="text-xs text-slate-300 truncate">
-                  Motorista: {modalFleet.motorista} · Capacidade: {modalFleet.capacidade} lugares · {manifestModalRota.viagemNome} · Ano Letivo {manifestModalRota.anoLetivo}
+                  Motorista: {modalFleet.motorista} · Capacidade / Ocupação: {modalFleet.capacidade}/{manifestModalRota.totalAlunos} lugares · {manifestModalRota.viagemNome} · Ano Letivo {manifestModalRota.anoLetivo}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -2517,27 +2514,21 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                         : ''}
                     </span>
                     <span>
-                      <strong>Capacidade:</strong>{' '}
-                      <span className="font-mono">{modalFleet.capacidade} lugares</span>
+                      <strong>Capacidade / Ocupação:</strong>{' '}
+                      <span className="font-mono">
+                        {modalFleet.capacidade}/{manifestModalRota.totalAlunos} lugares
+                      </span>
                     </span>
                   </div>
                   <div>
                     <strong>Viagem:</strong> {manifestModalRota.viagemNome} (
                     {manifestModalRota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'}) ·{' '}
                     <strong>Ano Letivo:</strong>{' '}
-                    <span className="font-mono">{manifestModalRota.anoLetivo}</span>
-                    {manifestModalRota.monitorNome ? (
-                      <>
-                        {' · '}
-                        <strong>Monitor:</strong> {manifestModalRota.monitorNome}
-                        {manifestModalRota.monitorTelefone
-                          ? ` (${manifestModalRota.monitorTelefone})`
-                          : ''}
-                      </>
-                    ) : null}
+                    <span className="font-mono">{manifestModalRota.anoLetivo}</span> ·{' '}
+                    <strong>Data:</strong> ____/____/______
                   </div>
                   <div>
-                    <strong>Escola Base:</strong>{' '}
+                    <strong>Colégio:</strong>{' '}
                     {manifestModalRota.escolaEndereco ||
                       `${manifestModalRota.escolaLat}, ${manifestModalRota.escolaLng}`}
                   </div>
@@ -2548,8 +2539,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                     {manifestModalRota.horarioChegadaPrevisto}
                   </div>
                   <div>
-                    <strong>Ocupação:</strong> {manifestModalRota.totalAlunos}/
-                    {modalFleet.capacidade} lugares
+                    <strong>Capacidade / Ocupação:</strong> {modalFleet.capacidade}/
+                    {manifestModalRota.totalAlunos} lugares
                   </div>
                   <div>
                     <strong>Percurso:</strong>{' '}
@@ -2606,16 +2597,22 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                 </tbody>
               </table>
 
-              <div className="pt-8 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-6 text-[11px] text-slate-600">
-                <div className="pt-6 border-t border-slate-400">
-                  Assinatura do Condutor ({manifestModalRota.condutorNome || 'Condutor'})
+              <div className="pt-8 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-10 text-[11px] text-slate-600">
+                <div className="text-center">
+                  <div className="font-extrabold text-sm text-slate-900 uppercase tracking-wide pb-1.5">
+                    {modalFleet.motorista}
+                  </div>
+                  <div className="pt-2 border-t border-slate-400 font-medium">
+                    Assinatura do Motorista
+                  </div>
                 </div>
-                <div className="pt-6 border-t border-slate-400">
-                  Assinatura do Monitor / Conferência (
-                  {manifestModalRota.monitorNome || 'Monitor'})
-                </div>
-                <div className="pt-6 border-t border-slate-400">
-                  Data: ____/____/______
+                <div className="text-center flex flex-col justify-end">
+                  <div className="pb-1.5 text-transparent select-none" aria-hidden="true">
+                    .
+                  </div>
+                  <div className="pt-2 border-t border-slate-400 font-medium">
+                    Coordenador de Transporte Escolar
+                  </div>
                 </div>
               </div>
             </div>

@@ -105,7 +105,7 @@ function runOfficialFleetTests() {
     id: 'ida_manha',
     nome: 'Ida da manhã',
     sentido: 'ida',
-    horarioLimiteChegada: '07:10',
+    horarioLimiteChegada: '07:00',
     horarioSaidaEscola: null,
     regraAlunosAtendidos: { descricao: 'Manhã' },
   };

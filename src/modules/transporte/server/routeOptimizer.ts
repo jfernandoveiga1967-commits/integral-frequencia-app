@@ -184,7 +184,7 @@ export function resolveDefaultTripAnchorTime(viagem: TransporteViagem): string {
   const idNorm = normalizeTextKey(viagem.id);
   const nameNorm = normalizeTextKey(viagem.nome);
   if (idNorm.includes('ida_manha') || nameNorm.includes('ida da manha')) {
-    return '07:10';
+    return '07:00';
   }
   if (idNorm.includes('volta_1200') || nameNorm.includes('volta das 12')) {
     return '12:00';
@@ -198,12 +198,12 @@ export function resolveDefaultTripAnchorTime(viagem: TransporteViagem): string {
   if (idNorm.includes('volta_1800') || nameNorm.includes('18:00')) {
     return '18:00';
   }
-  return viagem.sentido === 'ida' ? '07:10' : '12:00';
+  return viagem.sentido === 'ida' ? '07:00' : '12:00';
 }
 
 function parseHHmmToMinutes(hhmm: string): number {
   const match = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return 7 * 60 + 10;
+  if (!match) return 7 * 60;
   const h = Math.max(0, Math.min(23, Number(match[1])));
   const m = Math.max(0, Math.min(59, Number(match[2])));
   return h * 60 + m;
@@ -829,7 +829,7 @@ export function recalculateRouteMetrics(params: {
   const anchorTime = viagem
     ? resolveDefaultTripAnchorTime(viagem)
     : rota.sentido === 'ida'
-    ? rota.horarioChegadaPrevisto || '07:10'
+    ? rota.horarioChegadaPrevisto || '07:00'
     : rota.horarioSaidaPrevisto || '12:00';
   const anchorMin = parseHHmmToMinutes(anchorTime);
 
@@ -1749,7 +1749,7 @@ export function optimizeTripRoutes(
       corHex: bucket.corHex,
       status: 'rascunho',
       horarioSaidaPrevisto: '07:00',
-      horarioChegadaPrevisto: '07:10',
+      horarioChegadaPrevisto: '07:00',
       escolaLat: Number(escola.lat.toFixed(6)),
       escolaLng: Number(escola.lng.toFixed(6)),
       escolaEndereco: escola.endereco || null,

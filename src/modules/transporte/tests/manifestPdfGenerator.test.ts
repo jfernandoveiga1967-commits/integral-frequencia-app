@@ -175,11 +175,18 @@ function runManifestPdfGeneratorTests() {
   );
   assert.equal(buildDayPackageFileName(2027), 'Pacote_Completo_Dia_2027.pdf');
 
-  // 3. Folha individual gera PDF válido (1 página)
+  // 3. Folha individual gera PDF válido (1 página) com cabeçalho e assinaturas atualizados
   const singleDoc = buildSingleManifestPdfDocument(r1005, veiculos);
   assert.equal(singleDoc.getNumberOfPages(), 1);
   const singleOut = singleDoc.output('arraybuffer');
   assert.ok(singleOut.byteLength > 1000);
+  const singlePdfText = new TextDecoder('latin1').decode(new Uint8Array(singleOut));
+  assert.ok(singlePdfText.includes('30/2 lugares'), 'Deve exibir Capacidade/Ocupação no formato 30/2');
+  assert.ok(singlePdfText.includes('Assinatura do Motorista'));
+  assert.ok(singlePdfText.includes('NUNES'));
+  assert.ok(singlePdfText.includes('Coordenador de Transporte Escolar'));
+  assert.ok(!singlePdfText.includes('Monitor'), 'Não deve conter campo/assinatura de Monitor');
+  assert.ok(!singlePdfText.includes('Escola Base'), 'Deve substituir Escola Base por Colégio');
 
   // 4. Caderno completo da viagem: Página 1 (Capa) + 3 Folhas de Bordo = 4 páginas
   const viagemIdaManha = DEFAULT_TRANSPORTE_VIAGENS.find(
