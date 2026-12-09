@@ -1390,18 +1390,13 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     <div className="space-y-5">
       {/* Seletor da Viagem e Ação Principal */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h3 className="text-base font-extrabold text-slate-900 tracking-tight">
-              Roteirização Automática por Viagem — Ano Letivo{' '}
-              <span className="font-mono text-indigo-700">{anoLetivoAtivo}</span>
-            </h3>
-            <p className="text-xs text-slate-500">
-              Agrupamento geográfico com preservação de irmãos/condomínios, sequenciamento porta a porta para Vans e Ônibus e respeito rigoroso à lotação da frota ativa.
-            </p>
-          </div>
+        <div className="flex flex-col gap-3">
+          <h3 className="w-full text-base sm:text-lg font-extrabold text-slate-900 tracking-tight sm:whitespace-nowrap">
+            Roteirização Automática por Viagem — Ano Letivo{' '}
+            <span className="font-mono text-indigo-700">{anoLetivoAtivo}</span>
+          </h3>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             {rotasForTrip.length > 0 && (
               <>
                 <button
