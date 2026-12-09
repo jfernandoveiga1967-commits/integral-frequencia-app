@@ -655,7 +655,7 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
             zIndex={(isHighlighted ? 500 : 200) + parada.ordem}
             anchorLeft="-50%"
             anchorTop="-50%"
-            title={`${rota.veiculoIdentificacao} — Parada #${parada.ordem}: ${parada.alunoNome}`}
+            title={`${rota.veiculoIdentificacao}${rota.veiculoPlaca ? ` (${rota.veiculoPlaca})` : ''} — Parada #${parada.ordem}: ${parada.alunoNome}`}
             onMarkerClick={(marker) =>
               setActiveInfo({
                 kind: 'parada',
@@ -714,11 +714,18 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
                     style={{ backgroundColor: activeInfo.rota.corHex }}
                   />
                   {activeInfo.rota.veiculoIdentificacao}
+                  {activeInfo.rota.veiculoPlaca
+                    ? ` · ${activeInfo.rota.veiculoPlaca}`
+                    : ''}
                 </span>
                 <span className="font-mono font-bold text-slate-700">
                   Parada #{activeInfo.parada.ordem} ·{' '}
                   {activeInfo.parada.horarioPrevisto}
                 </span>
+              </div>
+              <div className="text-[11px] text-slate-600 mb-1">
+                Motorista: {activeInfo.rota.condutorNome || 'Não informado'} · Cap.{' '}
+                {activeInfo.rota.totalAlunos}/{activeInfo.rota.veiculoCapacidade} lug.
               </div>
               <div className="font-bold text-slate-900">
                 {activeInfo.parada.alunoNome}
@@ -878,7 +885,10 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
                 className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
                 style={{ backgroundColor: rota.corHex }}
               />
-              <span>{rota.veiculoIdentificacao}</span>
+              <span>
+                {rota.veiculoIdentificacao}
+                {rota.veiculoPlaca ? ` · ${rota.veiculoPlaca}` : ''}
+              </span>
               <span className="font-mono tabular-nums text-[11px] text-slate-500">
                 ({rota.totalAlunos}/{rota.veiculoCapacidade})
               </span>

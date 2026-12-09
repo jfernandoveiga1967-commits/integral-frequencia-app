@@ -184,7 +184,7 @@ export const TransporteRoteirizacaoMap: React.FC<TransporteRoteirizacaoMapProps>
         }).addTo(group);
 
         poly.bindTooltip(
-          `${escapeHtml(rota.veiculoIdentificacao)} • ${rota.totalAlunos}/${rota.veiculoCapacidade} alunos • ${rota.distanciaTotalKm.toFixed(1)} km`,
+          `${escapeHtml(rota.veiculoIdentificacao)}${rota.veiculoPlaca ? ` · ${escapeHtml(rota.veiculoPlaca)}` : ''}${rota.condutorNome ? ` · ${escapeHtml(rota.condutorNome)}` : ''} • ${rota.totalAlunos}/${rota.veiculoCapacidade} lug. • ${rota.distanciaTotalKm.toFixed(1)} km`,
           { sticky: true }
         );
       }
@@ -224,14 +224,15 @@ export const TransporteRoteirizacaoMap: React.FC<TransporteRoteirizacaoMapProps>
         });
 
         marker.bindPopup(
-          `<div style="font-size:12px;line-height:1.45;min-width:210px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+          `<div style="font-size:12px;line-height:1.45;min-width:225px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:3px;">
               <span style="display:inline-flex;align-items:center;gap:5px;font-weight:700;color:#0F172A;">
                 <span style="width:9px;height:9px;border-radius:9999px;background:${escapeHtml(rota.corHex)};display:inline-block;"></span>
-                ${escapeHtml(rota.veiculoIdentificacao)}
+                ${escapeHtml(rota.veiculoIdentificacao)}${rota.veiculoPlaca ? ` · ${escapeHtml(rota.veiculoPlaca)}` : ''}
               </span>
               <span style="font-family:ui-monospace,monospace;font-weight:700;color:#334155;">Parada #${parada.ordem} · ${escapeHtml(parada.horarioPrevisto)}</span>
             </div>
+            <div style="color:#475569;font-size:11px;margin-bottom:4px;">Motorista: ${escapeHtml(rota.condutorNome || 'Não informado')} · Cap. ${rota.totalAlunos}/${rota.veiculoCapacidade} lug.</div>
             <div style="font-weight:700;color:#0F172A;">${escapeHtml(parada.alunoNome)}</div>
             <div style="color:#475569;font-size:11px;margin-bottom:4px;">Turma: ${escapeHtml(parada.turma)} · ${origemBadge}</div>
             <div style="color:#334155;font-size:11px;">${escapeHtml(parada.enderecoTexto)}</div>
@@ -304,7 +305,10 @@ export const TransporteRoteirizacaoMap: React.FC<TransporteRoteirizacaoMapProps>
                 className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
                 style={{ backgroundColor: rota.corHex }}
               />
-              <span>{rota.veiculoIdentificacao}</span>
+              <span>
+                {rota.veiculoIdentificacao}
+                {rota.veiculoPlaca ? ` · ${rota.veiculoPlaca}` : ''}
+              </span>
               <span className="font-mono tabular-nums text-[11px] text-slate-500">
                 ({rota.totalAlunos}/{rota.veiculoCapacidade})
               </span>

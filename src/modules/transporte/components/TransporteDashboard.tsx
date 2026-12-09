@@ -97,6 +97,9 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
   const pendentesCount = activeAlunos.length - localizadosCount;
 
   const activeVeiculos = veiculos.filter((v) => v.ativo);
+  const reserveVeiculosCount = veiculos.filter(
+    (v) => !v.ativo && v.statusOperacional === 'reserva'
+  ).length;
   const capacidadePorViagem = activeVeiculos.reduce(
     (sum, v) => sum + (Number(v.capacidade) || 0),
     0
@@ -242,13 +245,14 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
             <span>Frota Ativa / Viagem</span>
             <Bus className="w-4 h-4 text-slate-700" />
           </div>
-          <div className="mt-2 flex items-baseline justify-between">
+          <div className="mt-2 flex items-baseline justify-between gap-2">
             <span className="text-2xl font-extrabold text-slate-900 tabular-nums">
               {capacidadePorViagem}
             </span>
-            <span className="text-xs text-slate-500 tabular-nums">
+            <span className="text-xs text-slate-500 tabular-nums text-right">
               vagas em {activeVeiculos.length}{' '}
-              {activeVeiculos.length === 1 ? 'veículo' : 'veículos'}
+              {activeVeiculos.length === 1 ? 'ativo' : 'ativos'}
+              {reserveVeiculosCount > 0 ? ` (+${reserveVeiculosCount} reserva)` : ''}
             </span>
           </div>
           <button

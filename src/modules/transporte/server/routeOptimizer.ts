@@ -1104,7 +1104,11 @@ export function optimizeTripRoutes(
     .sort(
       (a, b) =>
         Number(b.capacidade) - Number(a.capacidade) ||
-        a.identificacao.localeCompare(b.identificacao, 'pt-BR')
+        String(a.carro || a.identificacao).localeCompare(
+          String(b.carro || b.identificacao),
+          'pt-BR',
+          { numeric: true }
+        )
     );
 
   const allActiveCapacity = veiculos
@@ -1730,7 +1734,12 @@ export function optimizeTripRoutes(
       viagemNome: viagem.nome,
       sentido: viagem.sentido,
       veiculoId: bucket.veiculo.id,
+      veiculoPrefixo:
+        bucket.veiculo.carro ||
+        bucket.veiculo.identificacao.replace(/^Carro\s+/i, '') ||
+        null,
       veiculoIdentificacao: bucket.veiculo.identificacao,
+      veiculoPlaca: bucket.veiculo.placa || null,
       veiculoTipo: bucket.veiculo.tipo,
       veiculoCapacidade: bucket.capacidade,
       condutorNome: bucket.veiculo.condutorNome || '',

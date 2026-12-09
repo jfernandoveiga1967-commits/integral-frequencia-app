@@ -59,6 +59,7 @@ export interface TransporteAlunoComEndereco {
 
 export interface TransporteVeiculo {
   id: string;
+  carro?: string;
   identificacao: string;
   placa?: string;
   tipo: TransporteVeiculoTipo;
@@ -68,6 +69,7 @@ export interface TransporteVeiculo {
   monitorNome?: string;
   monitorTelefone?: string;
   ativo: boolean;
+  statusOperacional?: 'ativo' | 'reserva' | 'inativo';
   simulacao?: boolean;
 }
 
@@ -263,7 +265,9 @@ export interface TransporteRota {
   viagemNome: string;
   sentido: TransporteViagemSentido;
   veiculoId: string;
+  veiculoPrefixo?: string | null;
   veiculoIdentificacao: string;
+  veiculoPlaca?: string | null;
   veiculoTipo: TransporteVeiculoTipo;
   veiculoCapacidade: number;
   condutorNome: string;

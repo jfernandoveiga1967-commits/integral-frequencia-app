@@ -43,6 +43,10 @@ import {
   normalizeAnoLetivo,
   normalizeCep,
 } from '../utils/viagensDefaults';
+import {
+  buildOfficialCrescerFleet,
+  isFictitiousTransporteVeiculo,
+} from '../utils/officialFleet';
 
 const FIRESTORE_PAGE_SIZE = 500;
 const FIRESTORE_BATCH_LIMIT = 200;
@@ -446,7 +450,11 @@ export async function fetchAllTransporteVeiculos(
   db: Firestore = defaultDb
 ): Promise<TransporteVeiculo[]> {
   const list = await fetchCollectionPaginated<TransporteVeiculo>('transporte_veiculos', db);
-  return list.sort((a, b) => a.identificacao.localeCompare(b.identificacao, 'pt-BR'));
+  return list.sort((a, b) => {
+    const aKey = String(a.carro || a.identificacao || '');
+    const bKey = String(b.carro || b.identificacao || '');
+    return aKey.localeCompare(bKey, 'pt-BR', { numeric: true });
+  });
 }
 
 export async function fetchAllTransporteViagens(
@@ -1131,12 +1139,139 @@ export async function batchImportTransporteRecords(
 }
 
 export function isSimulatedTransporteVeiculo(
-  veiculo: Pick<TransporteVeiculo, 'id' | 'simulacao'>
+  veiculo: Pick<TransporteVeiculo, 'id' | 'identificacao' | 'placa' | 'condutorNome' | 'simulacao'>
 ): boolean {
-  return (
-    veiculo.simulacao === true ||
-    String(veiculo.id || '').startsWith('sim_veic_')
+  return isFictitiousTransporteVeiculo(veiculo);
+}
+
+export interface OfficialFleetSyncResult {
+  totalOfficial: number;
+  activeCount: number;
+  reserveCount: number;
+  removedFictitiousCount: number;
+  cleanedDraftRoutesCount: number;
+}
+
+export async function syncOfficialCrescerFleet(
+  params: {
+    actor: string;
+  },
+  db: Firestore = defaultDb
+): Promise<OfficialFleetSyncResult> {
+  const officialFleet = buildOfficialCrescerFleet();
+  const officialById = new Map<string, TransporteVeiculo>(
+    officialFleet.map((v) => [v.id, v])
   );
+
+  const [existingVeiculos, existingRotas] = await Promise.all([
+    fetchAllTransporteVeiculos(db),
+    fetchAllTransporteRotas(db),
+  ]);
+
+  const fictitiousVehiclesToDelete = existingVeiculos.filter(
+    (v) => !officialById.has(v.id) && isFictitiousTransporteVeiculo(v)
+  );
+  const removedVehicleIds = new Set(fictitiousVehiclesToDelete.map((v) => v.id));
+
+  // Limpa vínculos antigos em rotas em rascunho pertencentes à frota fictícia ou desatualizada
+  const draftRoutesToDelete = existingRotas.filter((r) => {
+    if (r.status === 'confirmada') return false;
+    if (removedVehicleIds.has(r.veiculoId)) return true;
+    const official = officialById.get(r.veiculoId);
+    if (!official) {
+      return isFictitiousTransporteVeiculo({
+        id: r.veiculoId,
+        identificacao: r.veiculoIdentificacao,
+        placa: r.veiculoPlaca || undefined,
+        condutorNome: r.condutorNome,
+      });
+    }
+    return (
+      r.veiculoIdentificacao !== official.identificacao ||
+      (r.veiculoPlaca || '') !== (official.placa || '') ||
+      (r.veiculoPrefixo || '') !== (official.carro || '') ||
+      r.condutorNome !== official.condutorNome ||
+      r.veiculoCapacidade !== official.capacidade ||
+      !official.ativo
+    );
+  });
+
+  type BatchOp =
+    | { kind: 'set'; col: 'transporte_veiculos' | 'transporte_auditoria'; id: string; data: DocumentData }
+    | { kind: 'delete'; col: 'transporte_veiculos' | 'transporte_rotas'; id: string };
+
+  const ops: BatchOp[] = [];
+
+  fictitiousVehiclesToDelete.forEach((v) => {
+    ops.push({ kind: 'delete', col: 'transporte_veiculos', id: v.id });
+  });
+
+  draftRoutesToDelete.forEach((r) => {
+    ops.push({ kind: 'delete', col: 'transporte_rotas', id: r.id });
+  });
+
+  officialFleet.forEach((v) => {
+    ops.push({
+      kind: 'set',
+      col: 'transporte_veiculos',
+      id: v.id,
+      data: sanitizeForFirestore(v),
+    });
+  });
+
+  const activeCount = officialFleet.filter((v) => v.ativo).length;
+  const reserveCount = officialFleet.length - activeCount;
+  const nowIso = new Date().toISOString();
+  const auditId = generateTransporteId('aud');
+  ops.push({
+    kind: 'set',
+    col: 'transporte_auditoria',
+    id: auditId,
+    data: sanitizeForFirestore({
+      id: auditId,
+      quem: normalizeActorLabel(params.actor),
+      quando: nowIso,
+      acao: 'CARGA_FROTA_OFICIAL_REAL',
+      colecao: 'transporte_veiculos',
+      documentoId: 'frota_oficial_crescer_48',
+      valorAnterior: {
+        ficticiosRemovidos: fictitiousVehiclesToDelete.length,
+        rascunhosLimpos: draftRoutesToDelete.length,
+      },
+      valorNovo: {
+        totalOficial: officialFleet.length,
+        ativos: activeCount,
+        reserva: reserveCount,
+      },
+    }),
+  });
+
+  for (let i = 0; i < ops.length; i += FIRESTORE_BATCH_LIMIT) {
+    const slice = ops.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    slice.forEach((op) => {
+      if (op.kind === 'delete') {
+        batch.delete(doc(db, op.col, op.id));
+      } else {
+        batch.set(doc(db, op.col, op.id), op.data);
+      }
+    });
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_veiculos',
+      'carregar frota oficial real no Firestore',
+      FIRESTORE_BULK_WRITE_TIMEOUT_MS
+    );
+  }
+
+  return {
+    totalOfficial: officialFleet.length,
+    activeCount,
+    reserveCount,
+    removedFictitiousCount: fictitiousVehiclesToDelete.length,
+    cleanedDraftRoutesCount: draftRoutesToDelete.length,
+  };
 }
 
 export function buildSimulatedTransporteFleet(): TransporteVeiculo[] {
@@ -1299,12 +1434,22 @@ export async function saveTransporteVeiculo(
   }
 
   const veiculoId = clampOptStr(params.veiculo.id, 160) || generateTransporteId('veic');
-  const placa = clampOptStr(params.veiculo.placa, 24);
+  const placa = clampOptStr(params.veiculo.placa, 24).toUpperCase();
+  const carro = clampOptStr(params.veiculo.carro, 40);
+  const statusOperacional =
+    params.veiculo.statusOperacional === 'reserva' ||
+    params.veiculo.statusOperacional === 'inativo' ||
+    params.veiculo.statusOperacional === 'ativo'
+      ? params.veiculo.statusOperacional
+      : params.veiculo.ativo
+      ? 'ativo'
+      : 'inativo';
   const isSim =
     params.veiculo.simulacao === true || veiculoId.startsWith('sim_veic_');
 
   const veiculoPayload: TransporteVeiculo = sanitizeForFirestore({
     id: veiculoId,
+    ...(carro ? { carro } : {}),
     identificacao,
     ...(placa ? { placa } : {}),
     tipo: params.veiculo.tipo === 'ônibus' ? 'ônibus' : 'van',
@@ -1314,6 +1459,7 @@ export async function saveTransporteVeiculo(
     monitorNome: clampOptStr(params.veiculo.monitorNome, 160),
     monitorTelefone: clampOptStr(params.veiculo.monitorTelefone, 40),
     ativo: Boolean(params.veiculo.ativo),
+    statusOperacional,
     ...(isSim ? { simulacao: true } : {}),
   });
 
@@ -1609,7 +1755,13 @@ function sanitizeRotaPayload(
     viagemNome: clampOptStr(rota.viagemNome, 120) || viagemId,
     sentido: rota.sentido === 'volta' ? 'volta' : 'ida',
     veiculoId,
+    ...(rota.veiculoPrefixo
+      ? { veiculoPrefixo: clampOptStr(rota.veiculoPrefixo, 40) }
+      : {}),
     veiculoIdentificacao: clampOptStr(rota.veiculoIdentificacao, 120) || veiculoId,
+    ...(rota.veiculoPlaca
+      ? { veiculoPlaca: clampOptStr(rota.veiculoPlaca, 24).toUpperCase() }
+      : {}),
     veiculoTipo: rota.veiculoTipo === 'ônibus' ? 'ônibus' : 'van',
     veiculoCapacidade: capacidade,
     condutorNome: clampOptStr(rota.condutorNome, 160),

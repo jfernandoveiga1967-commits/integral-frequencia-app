@@ -67,6 +67,14 @@ import {
   findSameAddressBatchCandidates,
   findSiblingPositionSuggestions,
 } from '../utils/siblingAddressUtils';
+import {
+  buildFullDayCompletePackagePdf,
+  buildManifestFileName as buildOfficialManifestFileName,
+  buildSingleManifestPdfDocument,
+  buildTripCompleteBookletPdf,
+  compareRoutesByCarroPrefix,
+  resolveRotaFleetDisplay as resolveFleetDisplayForRota,
+} from '../utils/manifestPdfGenerator';
 import { TransporteSubTab } from './TransporteDashboard';
 import { TransporteRoteirizacaoMap } from './TransporteRoteirizacaoMap';
 import { TransporteGoogleMap } from './TransporteGoogleMap';
@@ -149,6 +157,12 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     null
   );
   const [isPrintingManifest, setIsPrintingManifest] = useState<boolean>(false);
+  const [isExportingTripPdf, setIsExportingTripPdf] = useState<boolean>(false);
+  const [isExportingTripBookletPdf, setIsExportingTripBookletPdf] =
+    useState<boolean>(false);
+  const [isExportingDayPackagePdf, setIsExportingDayPackagePdf] =
+    useState<boolean>(false);
+  const [batchPdfNotice, setBatchPdfNotice] = useState<string | null>(null);
   const [exportingPdfRotaId, setExportingPdfRotaId] = useState<string | null>(
     null
   );
@@ -229,10 +243,23 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         .sort(
           (a, b) =>
             Number(b.capacidade) - Number(a.capacidade) ||
-            a.identificacao.localeCompare(b.identificacao, 'pt-BR')
+            (a.carro || a.identificacao).localeCompare(
+              b.carro || b.identificacao,
+              'pt-BR',
+              { numeric: true }
+            )
         ),
     [veiculos]
   );
+
+  const veiculoById = useMemo(() => {
+    const map = new Map<string, TransporteVeiculo>();
+    veiculos.forEach((v) => map.set(v.id, v));
+    return map;
+  }, [veiculos]);
+
+  const resolveRotaFleetDisplay = (rota: TransporteRota) =>
+    resolveFleetDisplayForRota(rota, veiculoById);
 
   const capacidadeFrotaTotal = useMemo(
     () => activeVeiculos.reduce((sum, v) => sum + Math.round(Number(v.capacidade) || 0), 0),
@@ -533,10 +560,16 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           r.viagemId === selectedViagem.id &&
           normalizeAnoLetivo(r.anoLetivo, anoLetivoAtivo) === anoLetivoAtivo
       )
-      .sort((a, b) =>
-        a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
-      );
-  }, [rotas, selectedViagem, anoLetivoAtivo]);
+      .sort((a, b) => compareRoutesByCarroPrefix(a, b, veiculoById));
+  }, [rotas, selectedViagem, anoLetivoAtivo, veiculoById]);
+
+  const rotasAnoAtivoCount = useMemo(
+    () =>
+      rotas.filter(
+        (r) => normalizeAnoLetivo(r.anoLetivo, anoLetivoAtivo) === anoLetivoAtivo
+      ).length,
+    [rotas, anoLetivoAtivo]
+  );
 
   // Resetar filtro de veículo se o veículo selecionado não estiver nas rotas da viagem atual
   useEffect(() => {
@@ -642,12 +675,13 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       if (r.status === 'confirmada') return;
       const freeSeats = r.veiculoCapacidade - r.paradas.length;
       if (freeSeats > 0) {
+        const fleet = resolveRotaFleetDisplay(r);
         options.push({
           veiculoId: r.veiculoId,
-          label: `${r.veiculoIdentificacao} (${r.paradas.length}/${r.veiculoCapacidade})`,
+          label: `${fleet.identificacao}${fleet.placa !== '—' ? ` · ${fleet.placa}` : ''} · ${fleet.motorista} (${r.paradas.length}/${fleet.capacidade})`,
           freeSeats,
           existingRota: r,
-          veiculo: activeVeiculos.find((v) => v.id === r.veiculoId) || null,
+          veiculo: veiculoById.get(r.veiculoId) || null,
         });
       }
     });
@@ -655,9 +689,11 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     activeVeiculos.forEach((v) => {
       if (v.id === excludeVehicleId) return;
       if (rotasForTrip.some((r) => r.veiculoId === v.id)) return;
+      const placa = String(v.placa || '').trim().toUpperCase();
+      const motorista = String(v.condutorNome || '').trim() || 'Sem motorista';
       options.push({
         veiculoId: v.id,
-        label: `${v.identificacao} (0/${v.capacidade} — disponível)`,
+        label: `${v.identificacao}${placa ? ` · ${placa}` : ''} · ${motorista} (0/${v.capacidade} — livre)`,
         freeSeats: Math.round(Number(v.capacidade) || 0),
         existingRota: null,
         veiculo: v,
@@ -866,7 +902,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       viagemNome: selectedViagem!.nome,
       sentido: selectedViagem!.sentido,
       veiculoId: veiculo.id,
+      veiculoPrefixo: String(veiculo.carro || '').trim() || null,
       veiculoIdentificacao: veiculo.identificacao,
+      veiculoPlaca: veiculo.placa || null,
       veiculoTipo: veiculo.tipo,
       veiculoCapacidade: Math.round(Number(veiculo.capacidade) || 1),
       condutorNome: veiculo.condutorNome || '',
@@ -1057,152 +1095,11 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     );
   };
 
-  const buildManifestFileName = (rota: TransporteRota): string => {
-    const sanitizeSlug = (val: string, fallback: string) => {
-      const cleaned = String(val || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-zA-Z0-9]+/g, '_')
-        .replace(/^_+|_+$/g, '');
-      return cleaned || fallback;
-    };
-    const veicSlug = sanitizeSlug(rota.veiculoIdentificacao, 'Veiculo');
-    const viagemSlug = sanitizeSlug(rota.viagemNome || rota.viagemId, 'Viagem');
-    return `Folha_de_Bordo_${veicSlug}_${viagemSlug}.pdf`;
-  };
+  const buildManifestFileName = (rota: TransporteRota): string =>
+    buildOfficialManifestFileName(rota, veiculoById);
 
-  const buildManifestPdfDocument = (rota: TransporteRota): jsPDF => {
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-    const pageW = doc.internal.pageSize.getWidth();
-    const pageH = doc.internal.pageSize.getHeight();
-
-    doc.setFillColor(15, 23, 42);
-    doc.rect(0, 0, pageW, 24, 'F');
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(13);
-    doc.setFont('helvetica', 'bold');
-    doc.text(
-      `FOLHA DE BORDO — TRANSPORTE ESCOLAR (${rota.anoLetivo})`,
-      14,
-      10
-    );
-    doc.setFontSize(9.5);
-    doc.setFont('helvetica', 'normal');
-    doc.text(
-      `Viagem: ${rota.viagemNome} (${rota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'})   |   Veículo: ${rota.veiculoIdentificacao} (${rota.veiculoTipo})   |   Status: ${
-        rota.status === 'confirmada' ? 'Confirmada' : 'Rascunho'
-      }`,
-      14,
-      18
-    );
-
-    doc.setTextColor(30, 41, 59);
-    doc.setFontSize(9);
-    doc.text(
-      `Condutor: ${rota.condutorNome || 'Não informado'} (${rota.condutorTelefone || 's/ tel'})   |   Monitor: ${
-        rota.monitorNome || 'Não informado'
-      }${rota.monitorTelefone ? ` (${rota.monitorTelefone})` : ''}`,
-      14,
-      31
-    );
-    doc.text(
-      `Horário Previsto: ${rota.horarioSaidaPrevisto} às ${rota.horarioChegadaPrevisto} (${rota.tempoEstimadoMin} min)   |   Ocupação: ${rota.totalAlunos}/${rota.veiculoCapacidade} alunos   |   Distância Estimada: ${rota.distanciaTotalKm.toFixed(
-        1
-      )} km`,
-      14,
-      36.5
-    );
-    doc.text(
-      `Escola Base: ${rota.escolaEndereco || `${rota.escolaLat}, ${rota.escolaLng}`}`,
-      14,
-      42
-    );
-
-    const rows = rota.paradas.map((p) => [
-      String(p.ordem),
-      p.horarioPrevisto,
-      p.alunoNome,
-      p.turma,
-      `${p.enderecoTexto} [${formatOriginLabel(p.origemCoordenada)}]`,
-      p.responsavelNome
-        ? `${p.responsavelNome}${p.responsavelTelefone ? ` (${p.responsavelTelefone})` : ''}`
-        : p.responsavelTelefone || '—',
-      '[   ]',
-      '[   ]',
-      '[   ]',
-    ]);
-
-    const runAutoTable: any = (autoTable as any)?.default || autoTable;
-    runAutoTable(doc, {
-      startY: 46,
-      head: [
-        [
-          '#',
-          'Horário',
-          'Aluno',
-          'Turma',
-          'Endereço da Parada',
-          'Responsável / Telefone',
-          'Embarque',
-          'Desemb.',
-          'Falta',
-        ],
-      ],
-      body: rows,
-      styles: {
-        fontSize: 8.2,
-        cellPadding: 2.1,
-        textColor: [30, 41, 59],
-      },
-      headStyles: {
-        fillColor: [30, 41, 59],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold',
-      },
-      columnStyles: {
-        0: { halign: 'center', cellWidth: 9 },
-        1: { halign: 'center', cellWidth: 16 },
-        2: { cellWidth: 46 },
-        3: { cellWidth: 24 },
-        4: { cellWidth: 82 },
-        5: { cellWidth: 44 },
-        6: { halign: 'center', cellWidth: 16 },
-        7: { halign: 'center', cellWidth: 18 },
-        8: { halign: 'center', cellWidth: 14 },
-      },
-      alternateRowStyles: { fillColor: [248, 250, 252] },
-    });
-
-    const lastAutoY = Number((doc as any).lastAutoTable?.finalY || 56);
-    let sigY = lastAutoY + 14;
-    if (sigY + 18 > pageH - 10) {
-      doc.addPage();
-      sigY = 28;
-    }
-
-    doc.setDrawColor(100, 116, 139);
-    doc.setLineWidth(0.35);
-    doc.line(14, sigY, 108, sigY);
-    doc.line(118, sigY, 212, sigY);
-    doc.line(222, sigY, pageW - 14, sigY);
-
-    doc.setFontSize(8.5);
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(51, 65, 85);
-    doc.text(
-      `Assinatura do Condutor (${rota.condutorNome || 'Condutor'})`,
-      14,
-      sigY + 4.5
-    );
-    doc.text(
-      `Assinatura do Monitor / Conferência (${rota.monitorNome || 'Monitor'})`,
-      118,
-      sigY + 4.5
-    );
-    doc.text('Data: ____/____/______', 222, sigY + 4.5);
-
-    return doc;
-  };
+  const buildManifestPdfDocument = (rota: TransporteRota): jsPDF =>
+    buildSingleManifestPdfDocument(rota, veiculoById);
 
   const triggerBlobDownload = (blobUrl: string, fileName: string) => {
     const link = document.createElement('a');
@@ -1301,6 +1198,192 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     }
   };
 
+  const handleExportTripFleetPdf = () => {
+    if (!selectedViagem || rotasForTrip.length === 0 || isExportingTripPdf) return;
+    setIsExportingTripPdf(true);
+    setLocalError(null);
+    let blobUrl: string | null = null;
+    try {
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+      const pageW = doc.internal.pageSize.getWidth();
+
+      doc.setFillColor(15, 23, 42);
+      doc.rect(0, 0, pageW, 24, 'F');
+      doc.setTextColor(255, 255, 255);
+      doc.setFontSize(13);
+      doc.setFont('helvetica', 'bold');
+      doc.text(
+        `RELATÓRIO DE FROTA E ROTAS — ${selectedViagem.nome.toUpperCase()} (${anoLetivoAtivo})`,
+        14,
+        10
+      );
+      doc.setFontSize(9.5);
+      doc.setFont('helvetica', 'normal');
+      doc.text(
+        `Veículos alocados: ${rotasForTrip.length}   |   Alunos roteirizados: ${totalAlocadosTrip}   |   Distância somada: ${totalKmTrip.toFixed(1)} km`,
+        14,
+        18
+      );
+
+      const rows = rotasForTrip.map((r) => {
+        const fleet = resolveRotaFleetDisplay(r);
+        return [
+          fleet.prefixo || fleet.identificacao,
+          fleet.placa,
+          fleet.motorista,
+          r.veiculoTipo === 'ônibus' ? 'Ônibus' : 'Van',
+          `${fleet.capacidade} lug.`,
+          `${r.totalAlunos}/${fleet.capacidade}`,
+          `${r.horarioSaidaPrevisto} - ${r.horarioChegadaPrevisto}`,
+          `${r.distanciaTotalKm.toFixed(1)} km (${r.tempoEstimadoMin} min)`,
+          r.status === 'confirmada' ? 'Confirmada' : 'Rascunho',
+        ];
+      });
+
+      const runAutoTable: any = (autoTable as any)?.default || autoTable;
+      runAutoTable(doc, {
+        startY: 30,
+        head: [
+          [
+            'Carro (Prefixo)',
+            'Placa',
+            'Motorista',
+            'Tipo',
+            'Capacidade',
+            'Ocupação',
+            'Janela Horária',
+            'Percurso',
+            'Status',
+          ],
+        ],
+        body: rows,
+        styles: { fontSize: 8.5, cellPadding: 2.3, textColor: [30, 41, 59] },
+        headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+      });
+
+      const slugViagem = String(selectedViagem.nome || selectedViagem.id)
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const fileName = `Relatorio_Frota_Rotas_${slugViagem || 'Viagem'}_${anoLetivoAtivo}.pdf`;
+      const pdfBlob = doc.output('blob');
+      blobUrl = URL.createObjectURL(pdfBlob);
+      triggerBlobDownload(blobUrl, fileName);
+    } catch (err: any) {
+      setLocalError(
+        err?.message || 'Não foi possível gerar o relatório consolidado da viagem.'
+      );
+    } finally {
+      if (blobUrl) {
+        const urlToRevoke = blobUrl;
+        setTimeout(() => URL.revokeObjectURL(urlToRevoke), 15000);
+      }
+      setIsExportingTripPdf(false);
+    }
+  };
+
+  const openPdfWithDownloadFallback = (
+    doc: jsPDF,
+    fileName: string
+  ): 'opened' | 'downloaded' => {
+    const pdfBlob = doc.output('blob');
+    const blobUrl = URL.createObjectURL(pdfBlob);
+    let openedNewTab = false;
+
+    let popup: Window | null = null;
+    try {
+      popup = window.open(blobUrl, '_blank');
+      if (popup) {
+        try {
+          popup.opener = null;
+        } catch {
+          // ignore cross-origin/sandbox restriction
+        }
+      }
+    } catch {
+      popup = null;
+    }
+
+    if (popup && !popup.closed) {
+      openedNewTab = true;
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      return 'opened';
+    }
+
+    triggerBlobDownload(blobUrl, fileName);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    return openedNewTab ? 'opened' : 'downloaded';
+  };
+
+  const handleExportTripCompleteBookletPdf = () => {
+    if (
+      !selectedViagem ||
+      rotasForTrip.length === 0 ||
+      isExportingTripBookletPdf
+    ) {
+      return;
+    }
+    setIsExportingTripBookletPdf(true);
+    setLocalError(null);
+    setBatchPdfNotice(null);
+    try {
+      const { doc, fileName, vehicleCount } = buildTripCompleteBookletPdf({
+        viagem: selectedViagem,
+        anoLetivo: anoLetivoAtivo,
+        rotas: rotasForTrip,
+        veiculoById,
+        escolaEndereco: config?.enderecoEscola || null,
+      });
+      const delivery = openPdfWithDownloadFallback(doc, fileName);
+      setBatchPdfNotice(
+        delivery === 'opened'
+          ? `Caderno completo de "${selectedViagem.nome}" (${vehicleCount} motorista(s) + Folha de Rosto) aberto em nova aba.`
+          : `PDF gerado e baixado (${fileName}) com Folha de Rosto e ${vehicleCount} Folha(s) de Bordo!`
+      );
+    } catch (err: any) {
+      setLocalError(
+        err?.message ||
+          'Não foi possível gerar o caderno completo das Folhas de Bordo da viagem.'
+      );
+    } finally {
+      setIsExportingTripBookletPdf(false);
+    }
+  };
+
+  const handleExportDayCompletePackagePdf = () => {
+    if (rotasAnoAtivoCount === 0 || isExportingDayPackagePdf) {
+      return;
+    }
+    setIsExportingDayPackagePdf(true);
+    setLocalError(null);
+    setBatchPdfNotice(null);
+    try {
+      const { doc, fileName, tripCount, totalDriverSheets } =
+        buildFullDayCompletePackagePdf({
+          viagens,
+          rotas,
+          anoLetivo: anoLetivoAtivo,
+          veiculoById,
+          escolaEndereco: config?.enderecoEscola || null,
+        });
+      const delivery = openPdfWithDownloadFallback(doc, fileName);
+      setBatchPdfNotice(
+        delivery === 'opened'
+          ? `Pacote completo do dia (${tripCount} viagem(ns), ${totalDriverSheets} Folha(s) de Bordo) aberto em nova aba.`
+          : `Pacote completo do dia baixado (${fileName}): ${tripCount} viagem(ns) e ${totalDriverSheets} Folha(s) de Bordo!`
+      );
+    } catch (err: any) {
+      setLocalError(
+        err?.message ||
+          'Não foi possível gerar o Pacote Completo do Dia.'
+      );
+    } finally {
+      setIsExportingDayPackagePdf(false);
+    }
+  };
+
   const targetVehicleOptionsGlobal = buildTargetOptions();
 
   return (
@@ -1319,6 +1402,54 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {rotasForTrip.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportTripFleetPdf}
+                  disabled={isExportingTripPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileDown className="w-3.5 h-3.5 text-slate-600" />
+                  <span>
+                    {isExportingTripPdf
+                      ? 'Gerando PDF...'
+                      : 'Relatório Frota / Rotas (PDF)'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportTripCompleteBookletPdf}
+                  disabled={isExportingTripBookletPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 text-xs font-bold text-indigo-800 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5 text-indigo-700" />
+                  <span>
+                    {isExportingTripBookletPdf
+                      ? 'Gerando PDF...'
+                      : 'Todas as Folhas de Bordo (PDF da Viagem)'}
+                  </span>
+                </button>
+              </>
+            )}
+
+            {rotasAnoAtivoCount > 0 && (
+              <button
+                type="button"
+                onClick={handleExportDayCompletePackagePdf}
+                disabled={isExportingDayPackagePdf}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-xs font-bold text-white cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileDown className="w-3.5 h-3.5 text-amber-300" />
+                <span>
+                  {isExportingDayPackagePdf
+                    ? 'Gerando PDF...'
+                    : 'Pacote Completo do Dia (Todas as Viagens)'}
+                </span>
+              </button>
+            )}
+
             {rotasForTrip.some((r) => r.status !== 'confirmada') && (
               <button
                 type="button"
@@ -1352,6 +1483,23 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             </button>
           </div>
         </div>
+
+        {batchPdfNotice && (
+          <div className="px-3.5 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span>{batchPdfNotice}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setBatchPdfNotice(null)}
+              className="p-0.5 rounded hover:bg-emerald-100 cursor-pointer"
+              aria-label="Fechar aviso de exportação"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Seletor das 5 viagens diárias */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
@@ -1809,12 +1957,16 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   <option value="todos">
                     Todos os veículos ({rotasForTrip.length})
                   </option>
-                  {rotasForTrip.map((r) => (
-                    <option key={r.veiculoId} value={r.veiculoId}>
-                      {r.veiculoIdentificacao} ({r.totalAlunos}/
-                      {r.veiculoCapacidade})
-                    </option>
-                  ))}
+                  {rotasForTrip.map((r) => {
+                    const fleet = resolveRotaFleetDisplay(r);
+                    return (
+                      <option key={r.veiculoId} value={r.veiculoId}>
+                        {fleet.identificacao}
+                        {fleet.placa !== '—' ? ` · ${fleet.placa}` : ''} ·{' '}
+                        {fleet.motorista} ({r.totalAlunos}/{fleet.capacidade})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
             </div>
@@ -1937,6 +2089,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             .map((rota) => {
               const locked = rota.status === 'confirmada';
               const transferOptions = buildTargetOptions(rota.veiculoId);
+              const fleet = resolveRotaFleetDisplay(rota);
 
               return (
                 <div
@@ -1952,7 +2105,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                           style={{ backgroundColor: rota.corHex }}
                         />
                         <span className="text-sm font-extrabold text-slate-900">
-                          {rota.veiculoIdentificacao}
+                          {fleet.identificacao}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-200/80 text-slate-800 font-mono text-[11px] font-bold">
+                          Placa: {fleet.placa}
                         </span>
                         <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                           {rota.veiculoTipo}
@@ -1980,12 +2136,20 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
 
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
                         <span>
-                          Condutor: <strong className="text-slate-800">{rota.condutorNome || '—'}</strong>
+                          Motorista:{' '}
+                          <strong className="text-slate-800">{fleet.motorista}</strong>
                           {rota.condutorTelefone ? ` (${rota.condutorTelefone})` : ''}
+                        </span>
+                        <span>
+                          Capacidade:{' '}
+                          <strong className="font-mono text-slate-800">
+                            {fleet.capacidade} lugares
+                          </strong>
                         </span>
                         {rota.monitorNome && (
                           <span>
-                            Monitor: <strong className="text-slate-800">{rota.monitorNome}</strong>
+                            Monitor:{' '}
+                            <strong className="text-slate-800">{rota.monitorNome}</strong>
                             {rota.monitorTelefone ? ` (${rota.monitorTelefone})` : ''}
                           </span>
                         )}
@@ -1995,8 +2159,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                     {/* Métricas + Botões de Ação */}
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <div className="flex items-center gap-3 px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-xs font-mono tabular-nums text-slate-800">
-                        <span title="Ocupação">
-                          <strong>{rota.totalAlunos}</strong>/{rota.veiculoCapacidade} lug.
+                        <span title="Ocupação / Capacidade">
+                          <strong>{rota.totalAlunos}</strong>/{fleet.capacidade} lug.
                         </span>
                         <span className="text-slate-300">|</span>
                         <span title="Distância total estimada">
@@ -2256,16 +2420,18 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       )}
 
       {/* Modal de Visualização / Impressão da Folha de Bordo via Blob PDF */}
-      {manifestModalRota && (
+      {manifestModalRota && (() => {
+        const modalFleet = resolveRotaFleetDisplay(manifestModalRota);
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
           <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h4 className="text-sm sm:text-base font-bold truncate">
-                  Folha de Bordo — {manifestModalRota.veiculoIdentificacao}
+                  Folha de Bordo — {modalFleet.identificacao} · Placa {modalFleet.placa}
                 </h4>
                 <p className="text-xs text-slate-300 truncate">
-                  {manifestModalRota.viagemNome} · Ano Letivo {manifestModalRota.anoLetivo}
+                  Motorista: {modalFleet.motorista} · Capacidade: {modalFleet.capacidade} lugares · {manifestModalRota.viagemNome} · Ano Letivo {manifestModalRota.anoLetivo}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -2333,26 +2499,42 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               <div className="border-b border-slate-200 pb-3 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="text-base font-extrabold text-slate-900">
-                    Manifesto de Rota — {manifestModalRota.veiculoIdentificacao} (
-                    {manifestModalRota.veiculoTipo})
+                    Manifesto de Rota — {modalFleet.identificacao} ({manifestModalRota.veiculoTipo})
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>
+                      <strong>Carro (Prefixo):</strong>{' '}
+                      <span className="font-mono">{modalFleet.prefixo || modalFleet.identificacao}</span>
+                    </span>
+                    <span>
+                      <strong>Placa:</strong>{' '}
+                      <span className="font-mono">{modalFleet.placa}</span>
+                    </span>
+                    <span>
+                      <strong>Motorista:</strong> {modalFleet.motorista}
+                      {manifestModalRota.condutorTelefone
+                        ? ` (${manifestModalRota.condutorTelefone})`
+                        : ''}
+                    </span>
+                    <span>
+                      <strong>Capacidade:</strong>{' '}
+                      <span className="font-mono">{modalFleet.capacidade} lugares</span>
+                    </span>
                   </div>
                   <div>
                     <strong>Viagem:</strong> {manifestModalRota.viagemNome} (
                     {manifestModalRota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'}) ·{' '}
                     <strong>Ano Letivo:</strong>{' '}
                     <span className="font-mono">{manifestModalRota.anoLetivo}</span>
-                  </div>
-                  <div>
-                    <strong>Condutor:</strong>{' '}
-                    {manifestModalRota.condutorNome || 'Não informado'}{' '}
-                    {manifestModalRota.condutorTelefone
-                      ? `(${manifestModalRota.condutorTelefone})`
-                      : ''}{' '}
-                    · <strong>Monitor:</strong>{' '}
-                    {manifestModalRota.monitorNome || 'Não informado'}
-                    {manifestModalRota.monitorTelefone
-                      ? ` (${manifestModalRota.monitorTelefone})`
-                      : ''}
+                    {manifestModalRota.monitorNome ? (
+                      <>
+                        {' · '}
+                        <strong>Monitor:</strong> {manifestModalRota.monitorNome}
+                        {manifestModalRota.monitorTelefone
+                          ? ` (${manifestModalRota.monitorTelefone})`
+                          : ''}
+                      </>
+                    ) : null}
                   </div>
                   <div>
                     <strong>Escola Base:</strong>{' '}
@@ -2367,7 +2549,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   </div>
                   <div>
                     <strong>Ocupação:</strong> {manifestModalRota.totalAlunos}/
-                    {manifestModalRota.veiculoCapacidade} vagas
+                    {modalFleet.capacidade} lugares
                   </div>
                   <div>
                     <strong>Percurso:</strong>{' '}
@@ -2439,7 +2621,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
       {/* Modal de ajuste no mapa para coordenada bloqueada fora da RMC */}
       <TransporteLeafletMapModal
         isOpen={Boolean(outlierMapTarget)}
