@@ -11,6 +11,7 @@ import {
   FileDown,
   Globe,
   GripVertical,
+  Loader2,
   Lock,
   Map as MapIcon,
   MapPin,
@@ -56,6 +57,7 @@ import {
   saveTransporteAlunoComEndereco,
   saveTransporteRotasBatch,
   saveTransporteRotasManualPair,
+  TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE,
 } from '../services/transporteFirestoreService';
 import {
   formatMainAddressText,
@@ -116,6 +118,14 @@ interface TransporteRoteirizacaoViewProps {
   ) => Promise<boolean>;
   onDataUpdated: () => Promise<void>;
   onNavigate: (tab: TransporteSubTab) => void;
+  onOptimisticTripRotas?: (params: {
+    anoLetivo: number;
+    viagemId: string;
+    rotasGeradas: TransporteRota[];
+    obsoleteRouteIds?: string[];
+  }) => void;
+  onRouteSyncProgress?: (text: string | null) => void;
+  onClearConfirmedError?: () => void;
 }
 
 function formatOriginLabel(origem: TransporteRotaParada['origemCoordenada']): string {
@@ -135,6 +145,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   runConfirmedAction,
   onDataUpdated,
   onNavigate,
+  onOptimisticTripRotas,
+  onRouteSyncProgress,
+  onClearConfirmedError,
 }) => {
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
 
@@ -152,6 +165,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     useState<boolean>(false);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [syncProgressNotice, setSyncProgressNotice] = useState<string | null>(null);
   const [showMissingCoords, setShowMissingCoords] = useState<boolean>(false);
   const [manifestModalRota, setManifestModalRota] = useState<TransporteRota | null>(
     null
@@ -706,6 +720,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   const handleGenerateRoutes = async () => {
     if (!selectedViagem || !config || !escolaValida) return;
     setLocalError(null);
+    onClearConfirmedError?.();
+    setSyncProgressNotice(null);
+    onRouteSyncProgress?.(null);
     setIsOptimizing(true);
 
     try {
@@ -732,9 +749,27 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           },
           rotasTravadas: lockedForTrip,
           rotasIda: selectedViagem.sentido === 'volta' ? rotasIdaAnoAtivo : [],
+          allViagens: viagens,
         },
         currentUser,
       });
+
+      // Exibição imediata em tela antes mesmo do término do último lote no Firestore
+      onOptimisticTripRotas?.({
+        anoLetivo: anoLetivoAtivo,
+        viagemId: selectedViagem.id,
+        rotasGeradas: response.rotas,
+        obsoleteRouteIds: obsoleteUnlockedIds,
+      });
+      setSelectedVeiculoId('todos');
+
+      const totalBatchesPreview = Math.max(
+        1,
+        Math.ceil(response.rotas.length / TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE)
+      );
+      const initialProgressLabel = `Salvando lote 1/${totalBatchesPreview}...`;
+      setSyncProgressNotice(initialProgressLabel);
+      onRouteSyncProgress?.(initialProgressLabel);
 
       const actor = getActorLabel(currentUser);
       await runConfirmedAction(
@@ -754,17 +789,29 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               excedentes: response.excedentes.length,
               semCoordenadas: response.semCoordenadas.length,
             },
+            onProgress: (info) => {
+              setSyncProgressNotice(info.label);
+              onRouteSyncProgress?.(info.label);
+            },
           }),
         {
-          pendingMessage: `Salvando ${response.rotas.length} rota(s) otimizada(s) no Firestore...`,
+          pendingMessage: initialProgressLabel,
           successMessage: `Rotas de "${selectedViagem.nome}" geradas e gravadas (${response.totalAlocados} aluno(s) alocado(s)${
             response.excedentes.length > 0
               ? `, ${response.excedentes.length} excedente(s)`
               : ''
           }).`,
           onSuccess: async () => {
+            setSyncProgressNotice(null);
+            onRouteSyncProgress?.(null);
+            onClearConfirmedError?.();
+            setLocalError(null);
             setSelectedVeiculoId('todos');
             await onDataUpdated();
+          },
+          onError: () => {
+            setSyncProgressNotice(null);
+            onRouteSyncProgress?.(null);
           },
         }
       );
@@ -773,6 +820,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         err?.message || 'Não foi possível gerar e salvar as rotas da viagem.'
       );
     } finally {
+      setSyncProgressNotice(null);
+      onRouteSyncProgress?.(null);
       setIsOptimizing(false);
     }
   };
@@ -785,24 +834,49 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     if (unlockedIds.length === 0) return;
 
     setLocalError(null);
-    const actor = getActorLabel(currentUser);
-    await runConfirmedAction(
-      () =>
-        deleteTransporteRotasByIds({
-          rotaIds: unlockedIds,
-          anoLetivo: anoLetivoAtivo,
-          viagemId: selectedViagem.id,
-          actor,
-        }),
-      {
-        pendingMessage: 'Removendo rotas em rascunho no Firestore...',
-        successMessage: `${unlockedIds.length} rascunho(s) removido(s). Rotas confirmadas foram preservadas.`,
-        onSuccess: async () => {
-          setSelectedVeiculoId('todos');
-          await onDataUpdated();
-        },
-      }
+    onClearConfirmedError?.();
+    const totalDeleteBatches = Math.max(
+      1,
+      Math.ceil(unlockedIds.length / TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE)
     );
+    const initialDeleteLabel = `Removendo lote 1/${totalDeleteBatches}...`;
+    setSyncProgressNotice(initialDeleteLabel);
+    onRouteSyncProgress?.(initialDeleteLabel);
+
+    const actor = getActorLabel(currentUser);
+    try {
+      await runConfirmedAction(
+        () =>
+          deleteTransporteRotasByIds({
+            rotaIds: unlockedIds,
+            anoLetivo: anoLetivoAtivo,
+            viagemId: selectedViagem.id,
+            actor,
+            onProgress: (info) => {
+              setSyncProgressNotice(info.label);
+              onRouteSyncProgress?.(info.label);
+            },
+          }),
+        {
+          pendingMessage: initialDeleteLabel,
+          successMessage: `${unlockedIds.length} rascunho(s) removido(s). Rotas confirmadas foram preservadas.`,
+          onSuccess: async () => {
+            setSyncProgressNotice(null);
+            onRouteSyncProgress?.(null);
+            onClearConfirmedError?.();
+            setSelectedVeiculoId('todos');
+            await onDataUpdated();
+          },
+          onError: () => {
+            setSyncProgressNotice(null);
+            onRouteSyncProgress?.(null);
+          },
+        }
+      );
+    } finally {
+      setSyncProgressNotice(null);
+      onRouteSyncProgress?.(null);
+    }
   };
 
   const handleToggleLockRoute = async (rota: TransporteRota) => {
@@ -1478,6 +1552,19 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             </button>
           </div>
         </div>
+
+        {syncProgressNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="px-3.5 py-2.5 rounded-lg bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-900 flex items-center gap-2"
+          >
+            <Loader2 className="w-4 h-4 text-indigo-600 animate-spin shrink-0" />
+            <span>
+              Rotas disponíveis em tela • {syncProgressNotice}
+            </span>
+          </div>
+        )}
 
         {batchPdfNotice && (
           <div className="px-3.5 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">

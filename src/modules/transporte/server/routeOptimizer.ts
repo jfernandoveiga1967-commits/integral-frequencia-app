@@ -997,6 +997,7 @@ export function optimizeTripRoutes(
     config,
     rotasTravadas,
     rotasIda,
+    allViagens,
   } = request;
 
   if (!isValidCoordPair(escola?.lat, escola?.lng)) {
@@ -1027,6 +1028,7 @@ export function optimizeTripRoutes(
       alunos,
       enderecos,
       escola,
+      allViagens,
     });
 
   // 2. Preservar rotas travadas (confirmadas), removendo eventuais paradas fora do perímetro RMC

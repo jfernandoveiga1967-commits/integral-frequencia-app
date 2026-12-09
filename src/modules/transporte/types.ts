@@ -307,6 +307,7 @@ export interface RoteirizacaoOptimizeRequest {
   };
   rotasTravadas?: TransporteRota[];
   rotasIda?: TransporteRota[];
+  allViagens?: TransporteViagem[];
 }
 
 export interface RoteirizacaoOptimizeResponse {

@@ -860,6 +860,123 @@ function runAllTests() {
 
     console.log('✓ Teste 10 passou: afinidade Ida -> Volta preserva núcleo e realoca apenas borda mantendo irmãos juntos');
   }
+
+  // 11. Viagens de Volta (12:00, 13:30 e 18:00) geram normalmente mesmo antes de haver rotas de Ida ou apenas com rascunhos
+  {
+    const V_IDA_MANHA: TransporteViagem = {
+      id: 'viagem_ida_manha',
+      nome: 'Ida da manhã',
+      sentido: 'ida',
+      horarioLimiteChegada: '07:00',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1200: TransporteViagem = {
+      id: 'viagem_volta_1200',
+      nome: 'Volta das 12:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '12:00',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1330: TransporteViagem = {
+      id: 'viagem_volta_1330',
+      nome: 'Volta das 13:30',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '13:30',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+    const V_VOLTA_1800: TransporteViagem = {
+      id: 'viagem_volta_1800',
+      nome: 'Volta das 18:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '18:00',
+      regraAlunosAtendidos: { descricao: '' },
+    };
+
+    const alunos: TransporteAluno[] = [
+      makeAluno('m1', 'Manhã 1', { turno: 'manhã', viagensIds: ['viagem_ida_manha', 'viagem_volta_1200'] }),
+      makeAluno('m2', 'Manhã 2', { turno: 'manhã', viagensIds: ['viagem_ida_manha', 'viagem_volta_1200'] }),
+      makeAluno('em1', 'EM 1', { segmento: 'EM', turma: '1ª Série EM', turno: 'manhã', viagensIds: ['viagem_ida_manha', 'viagem_volta_1330'] }),
+      makeAluno('int1', 'Integral 1', { turno: 'integral', viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'] }),
+      makeAluno('int2', 'Integral 2', { turno: 'integral', viagensIds: ['viagem_ida_manha', 'viagem_volta_1800'] }),
+    ];
+    const enderecos = alunos.map((a, idx) =>
+      makeEndereco(a.id, ESCOLA.lat + 0.01 * (idx + 1), ESCOLA.lng + 0.015)
+    );
+    const veiculos = [
+      makeVeiculo('v1', 'Carro 1013', 15),
+      makeVeiculo('v2', 'Carro 1024', 18),
+    ];
+
+    // Sem nenhuma rota de Ida gerada ainda (rotasIda: [])
+    const res1200SemIda = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1200,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      rotasIda: [],
+    });
+    assert.equal(res1200SemIda.totalAlocados, 2);
+    assert.ok(res1200SemIda.rotas.length >= 1);
+
+    const res1330SemIda = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1330,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      rotasIda: [],
+    });
+    assert.equal(res1330SemIda.totalAlocados, 1);
+    assert.equal(res1330SemIda.rotas[0].horarioSaidaPrevisto, '13:30');
+
+    const res1800SemIda = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1800,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      rotasIda: [],
+    });
+    assert.equal(res1800SemIda.totalAlocados, 2);
+    assert.equal(res1800SemIda.rotas[0].horarioSaidaPrevisto, '18:00');
+
+    // Com rota de Ida apenas em rascunho (não confirmada) — deve aproveitar afinidade normalmente
+    const resIdaDraft = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_IDA_MANHA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+    });
+    assert.ok(resIdaDraft.rotas.every((r) => r.status === 'rascunho'));
+
+    const res1800ComIdaDraft = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: V_VOLTA_1800,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos,
+      rotasIda: resIdaDraft.rotas,
+    });
+    assert.equal(res1800ComIdaDraft.totalAlocados, 2);
+    assert.ok(
+      res1800ComIdaDraft.rotas.some((r) =>
+        r.paradas.some((p) => p.manteveVeiculoIda === true)
+      ),
+      'Volta das 18:00 deve aproveitar afinidade mesmo quando rotas da Ida ainda estão como rascunho'
+    );
+    console.log('✓ Teste 11 passou: viagens de Volta funcionam normalmente antes de Ida confirmada (sem Ida ou com rascunho)');
+  }
 }
 
 runAllTests();

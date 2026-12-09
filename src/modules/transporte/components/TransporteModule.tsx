@@ -34,7 +34,11 @@ import {
   fetchTransporteConfig,
   getActorLabel,
 } from '../services/transporteFirestoreService';
-import { normalizeAnoLetivo, resolveAnoLetivoAtivo } from '../utils/viagensDefaults';
+import {
+  DEFAULT_ANO_LETIVO_TRANSPORTE,
+  normalizeAnoLetivo,
+  resolveAnoLetivoAtivo,
+} from '../utils/viagensDefaults';
 import { TransporteDashboard, TransporteSubTab } from './TransporteDashboard';
 import { TransporteAlunosView } from './TransporteAlunosView';
 import { TransporteImportView } from './TransporteImportView';
@@ -61,7 +65,40 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
   const [config, setConfig] = useState<TransporteConfig | null>(null);
   const [auditoria, setAuditoria] = useState<TransporteAuditoria[]>([]);
 
+  const [routeSyncProgressText, setRouteSyncProgressText] = useState<string | null>(null);
+
   const confirmedAction = useConfirmedAction();
+
+  const applyOptimisticTripRotas = useCallback(
+    (params: {
+      anoLetivo: number;
+      viagemId: string;
+      rotasGeradas: TransporteRota[];
+      obsoleteRouteIds?: string[];
+    }) => {
+      const targetAno = normalizeAnoLetivo(
+        params.anoLetivo,
+        DEFAULT_ANO_LETIVO_TRANSPORTE
+      );
+      const obsoleteSet = new Set(params.obsoleteRouteIds || []);
+      const replacedIds = new Set(params.rotasGeradas.map((r) => r.id));
+
+      setRotas((prev) => {
+        const kept = prev.filter((r) => {
+          const sameTrip =
+            r.viagemId === params.viagemId &&
+            normalizeAnoLetivo(r.anoLetivo, targetAno) === targetAno;
+          if (!sameTrip) return true;
+          if (obsoleteSet.has(r.id) || replacedIds.has(r.id)) return false;
+          return r.status === 'confirmada';
+        });
+        return [...kept, ...params.rotasGeradas].sort((a, b) =>
+          a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
+        );
+      });
+    },
+    []
+  );
 
   const loadAllTransporteData = useCallback(async () => {
     setLoadError(null);
@@ -248,7 +285,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
       {/* Banner de confirmação real do Firestore */}
       <SaveStatusBanner
         isPending={confirmedAction.isPending}
-        pendingText={confirmedAction.pendingMessage}
+        pendingText={routeSyncProgressText || confirmedAction.pendingMessage}
         successNotice={confirmedAction.successNotice}
         error={confirmedAction.error}
         onClearError={confirmedAction.clearError}
@@ -363,6 +400,9 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
               runConfirmedAction={confirmedAction.execute}
               onDataUpdated={loadAllTransporteData}
               onNavigate={setSubTab}
+              onOptimisticTripRotas={applyOptimisticTripRotas}
+              onRouteSyncProgress={setRouteSyncProgressText}
+              onClearConfirmedError={confirmedAction.clearError}
             />
           )}
 

@@ -47,6 +47,20 @@ import {
   buildOfficialCrescerFleet,
   isFictitiousTransporteVeiculo,
 } from '../utils/officialFleet';
+import {
+  buildRouteWriteBatchPlan,
+  chunkArrayItems,
+  RouteBatchProgressInfo,
+  RouteWriteBatchPlanChunk,
+  TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE,
+} from '../utils/routeBatchUtils';
+
+export {
+  buildRouteWriteBatchPlan,
+  chunkArrayItems,
+  TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE,
+};
+export type { RouteBatchProgressInfo, RouteWriteBatchPlanChunk };
 
 const FIRESTORE_PAGE_SIZE = 500;
 const FIRESTORE_BATCH_LIMIT = 200;
@@ -101,11 +115,15 @@ async function commitBatchWithGuard(
   db: Firestore,
   path: string,
   actionLabel: string,
-  timeoutMs: number = FIRESTORE_WRITE_TIMEOUT_MS
+  timeoutMs: number | null = FIRESTORE_WRITE_TIMEOUT_MS
 ): Promise<void> {
   await ensureFirestoreReadyForWrite(db);
   try {
-    await withFirestoreTimeout(batch.commit(), timeoutMs, actionLabel);
+    if (timeoutMs === null) {
+      await batch.commit();
+    } else {
+      await withFirestoreTimeout(batch.commit(), timeoutMs, actionLabel);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
     throw error;
@@ -1811,6 +1829,7 @@ export async function saveTransporteRotasBatch(
     actor: string;
     acao?: string;
     resumo?: Record<string, unknown>;
+    onProgress?: (progress: RouteBatchProgressInfo) => void;
   },
   db: Firestore = defaultDb
 ): Promise<TransporteRota[]> {
@@ -1820,46 +1839,82 @@ export async function saveTransporteRotasBatch(
     (id) => Boolean(id) && !sanitized.some((r) => r.id === id)
   );
 
-  const batch = writeBatch(db);
-  sanitized.forEach((rota) => {
-    batch.set(doc(db, 'transporte_rotas', rota.id), rota);
-  });
-  deleteIds.forEach((id) => {
-    batch.delete(doc(db, 'transporte_rotas', id));
-  });
-
+  const plan = buildRouteWriteBatchPlan(
+    sanitized,
+    deleteIds,
+    TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE
+  );
   const auditId = generateTransporteId('aud');
-  batch.set(
-    doc(db, 'transporte_auditoria', auditId),
-    sanitizeForFirestore({
-      id: auditId,
-      quem: normalizeActorLabel(params.actor),
-      quando: nowIso,
-      acao: clampOptStr(params.acao || 'GERAR_ROTAS_VIAGEM', 80),
-      colecao: 'transporte_rotas',
-      documentoId: `${params.anoLetivo}__${params.viagemId}`,
-      valorAnterior: deleteIds.length > 0 ? { removidas: deleteIds } : null,
-      valorNovo: sanitizeForFirestore(
-        params.resumo || {
-          rotas: sanitized.map((r) => ({
-            id: r.id,
-            veiculo: r.veiculoIdentificacao,
-            alunos: r.totalAlunos,
-            distanciaTotalKm: r.distanciaTotalKm,
-            status: r.status,
-          })),
-        }
-      ),
-    })
-  );
+  let savedRoutes = 0;
+  let deletedRoutes = 0;
 
-  await commitBatchWithGuard(
-    batch,
-    db,
-    'transporte_rotas',
-    'salvar rotas geradas no Firestore',
-    FIRESTORE_BULK_WRITE_TIMEOUT_MS
-  );
+  for (const step of plan) {
+    const batchNumber = step.batchIndex + 1;
+    const isDeleteOnlyStep =
+      step.rotasToSet.length === 0 && step.rotaIdsToDelete.length > 0;
+    const progressLabel = isDeleteOnlyStep
+      ? `Salvando lote ${batchNumber}/${step.totalBatches} (limpando ${step.rotaIdsToDelete.length} rascunho(s) antigo(s))...`
+      : `Salvando lote ${batchNumber}/${step.totalBatches} (${Math.min(
+          sanitized.length,
+          savedRoutes + step.rotasToSet.length
+        )}/${sanitized.length} rotas)...`;
+
+    params.onProgress?.({
+      currentBatch: batchNumber,
+      totalBatches: step.totalBatches,
+      savedRoutes,
+      totalRoutes: sanitized.length,
+      deletedRoutes,
+      totalDeletes: deleteIds.length,
+      label: progressLabel,
+    });
+
+    const batch = writeBatch(db);
+    step.rotasToSet.forEach((rota) => {
+      batch.set(doc(db, 'transporte_rotas', rota.id), rota);
+    });
+    step.rotaIdsToDelete.forEach((id) => {
+      batch.delete(doc(db, 'transporte_rotas', id));
+    });
+
+    if (step.includeAudit) {
+      batch.set(
+        doc(db, 'transporte_auditoria', auditId),
+        sanitizeForFirestore({
+          id: auditId,
+          quem: normalizeActorLabel(params.actor),
+          quando: nowIso,
+          acao: clampOptStr(params.acao || 'GERAR_ROTAS_VIAGEM', 80),
+          colecao: 'transporte_rotas',
+          documentoId: `${params.anoLetivo}__${params.viagemId}`,
+          valorAnterior: deleteIds.length > 0 ? { removidas: deleteIds } : null,
+          valorNovo: sanitizeForFirestore(
+            params.resumo || {
+              rotas: sanitized.map((r) => ({
+                id: r.id,
+                veiculo: r.veiculoIdentificacao,
+                alunos: r.totalAlunos,
+                distanciaTotalKm: r.distanciaTotalKm,
+                status: r.status,
+              })),
+            }
+          ),
+        })
+      );
+    }
+
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_rotas',
+      `salvar lote ${batchNumber}/${step.totalBatches} de rotas no Firestore`,
+      null
+    );
+
+    savedRoutes += step.rotasToSet.length;
+    deletedRoutes += step.rotaIdsToDelete.length;
+  }
+
   return sanitized;
 }
 
@@ -1876,38 +1931,51 @@ export async function saveTransporteRotasManualPair(
   const nowIso = new Date().toISOString();
   const sanitized = params.rotasAtualizadas.map((r) => sanitizeRotaPayload(r, nowIso));
 
-  const batch = writeBatch(db);
-  sanitized.forEach((rota) => {
-    batch.set(doc(db, 'transporte_rotas', rota.id), rota);
-  });
-
+  const chunks = chunkArrayItems(
+    sanitized,
+    TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE
+  );
   const auditId = generateTransporteId('aud');
-  batch.set(
-    doc(db, 'transporte_auditoria', auditId),
-    sanitizeForFirestore({
-      id: auditId,
-      quem: normalizeActorLabel(params.actor),
-      quando: nowIso,
-      acao: clampOptStr(params.acao, 80),
-      colecao: 'transporte_rotas',
-      documentoId: clampOptStr(params.documentoId, 160),
-      valorAnterior: params.anteriorResumo ?? null,
-      valorNovo: sanitized.map((r) => ({
-        id: r.id,
-        veiculo: r.veiculoIdentificacao,
-        totalAlunos: r.totalAlunos,
-        status: r.status,
-        distanciaTotalKm: r.distanciaTotalKm,
-      })),
-    })
-  );
 
-  await commitBatchWithGuard(
-    batch,
-    db,
-    'transporte_rotas',
-    'atualizar rota no Firestore'
-  );
+  for (let i = 0; i < Math.max(1, chunks.length); i++) {
+    const chunk = chunks[i] || [];
+    const isLast = i === Math.max(1, chunks.length) - 1;
+    const batch = writeBatch(db);
+    chunk.forEach((rota) => {
+      batch.set(doc(db, 'transporte_rotas', rota.id), rota);
+    });
+
+    if (isLast) {
+      batch.set(
+        doc(db, 'transporte_auditoria', auditId),
+        sanitizeForFirestore({
+          id: auditId,
+          quem: normalizeActorLabel(params.actor),
+          quando: nowIso,
+          acao: clampOptStr(params.acao, 80),
+          colecao: 'transporte_rotas',
+          documentoId: clampOptStr(params.documentoId, 160),
+          valorAnterior: params.anteriorResumo ?? null,
+          valorNovo: sanitized.map((r) => ({
+            id: r.id,
+            veiculo: r.veiculoIdentificacao,
+            totalAlunos: r.totalAlunos,
+            status: r.status,
+            distanciaTotalKm: r.distanciaTotalKm,
+          })),
+        })
+      );
+    }
+
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_rotas',
+      'atualizar rota no Firestore',
+      null
+    );
+  }
+
   return sanitized;
 }
 
@@ -1917,36 +1985,60 @@ export async function deleteTransporteRotasByIds(
     anoLetivo: number;
     viagemId: string;
     actor: string;
+    onProgress?: (progress: {
+      currentBatch: number;
+      totalBatches: number;
+      label: string;
+    }) => void;
   },
   db: Firestore = defaultDb
 ): Promise<void> {
   if (params.rotaIds.length === 0) return;
   const nowIso = new Date().toISOString();
-  const batch = writeBatch(db);
-  params.rotaIds.forEach((id) => {
-    batch.delete(doc(db, 'transporte_rotas', id));
-  });
-
+  const chunks = chunkArrayItems(
+    params.rotaIds,
+    TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE
+  );
   const auditId = generateTransporteId('aud');
-  batch.set(
-    doc(db, 'transporte_auditoria', auditId),
-    sanitizeForFirestore({
-      id: auditId,
-      quem: normalizeActorLabel(params.actor),
-      quando: nowIso,
-      acao: 'LIMPAR_ROTAS_VIAGEM',
-      colecao: 'transporte_rotas',
-      documentoId: `${params.anoLetivo}__${params.viagemId}`,
-      valorAnterior: { rotasRemovidas: params.rotaIds },
-      valorNovo: null,
-    })
-  );
 
-  await commitBatchWithGuard(
-    batch,
-    db,
-    'transporte_rotas',
-    'limpar rotas da viagem'
-  );
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const batchNumber = i + 1;
+    const totalBatches = chunks.length;
+    params.onProgress?.({
+      currentBatch: batchNumber,
+      totalBatches,
+      label: `Removendo lote ${batchNumber}/${totalBatches}...`,
+    });
+
+    const batch = writeBatch(db);
+    chunk.forEach((id) => {
+      batch.delete(doc(db, 'transporte_rotas', id));
+    });
+
+    if (i === totalBatches - 1) {
+      batch.set(
+        doc(db, 'transporte_auditoria', auditId),
+        sanitizeForFirestore({
+          id: auditId,
+          quem: normalizeActorLabel(params.actor),
+          quando: nowIso,
+          acao: 'LIMPAR_ROTAS_VIAGEM',
+          colecao: 'transporte_rotas',
+          documentoId: `${params.anoLetivo}__${params.viagemId}`,
+          valorAnterior: { rotasRemovidas: params.rotaIds },
+          valorNovo: null,
+        })
+      );
+    }
+
+    await commitBatchWithGuard(
+      batch,
+      db,
+      'transporte_rotas',
+      `limpar lote ${batchNumber}/${totalBatches} de rotas da viagem`,
+      null
+    );
+  }
 }
 
