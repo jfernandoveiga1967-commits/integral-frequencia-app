@@ -2830,6 +2830,10 @@ export default function App() {
             onDeleteStudent={handleDeleteStudent}
             onAddTurma={handleAddTurma}
             onDeleteTurma={handleDeleteTurma}
+            onStudentsReplaced={(nextStudents) => {
+              saveStudents(nextStudents);
+              setStudents(nextStudents);
+            }}
             selectedAnoLetivo={selectedAcademicYear}
             onSelectAnoLetivo={setSelectedAcademicYear}
           />

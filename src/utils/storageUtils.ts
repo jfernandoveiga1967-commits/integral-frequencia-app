@@ -66,18 +66,11 @@ export function isJoseRicardoManeghin(student?: { id?: string; name?: string } |
 }
 
 /**
- * Identifica alunos excedentes ou cadastros avulsos fora do lote oficial de 133 alunos do E1 em 2027.
+ * Identifica alunos explicitamente expurgados por ID conhecido de lote legado.
  */
 export function isSurplus2027Student(student: { id?: string; name?: string; anoLetivo?: number }): boolean {
   if (!student) return false;
   if (student.id && KNOWN_PURGED_2027_IDS.has(student.id)) return true;
-  if (
-    (student.anoLetivo === 2027 || !student.anoLetivo) &&
-    student.name &&
-    student.name.toLowerCase().trim() === 'izabel do prado moura'
-  ) {
-    return true;
-  }
   return false;
 }
 

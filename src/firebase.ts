@@ -375,6 +375,69 @@ async function addCloudDeletedStudentIds(ids: string[]): Promise<void> {
   }
 }
 
+export async function unmarkCloudDeletedStudentIds(ids: string[]): Promise<void> {
+  const safeIds = Array.from(
+    new Set(
+      (ids || [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (safeIds.length === 0) return;
+
+  let removedFromCloudCache = false;
+  safeIds.forEach((id) => {
+    unmarkStudentAsDeleted(id);
+    if (cloudDeletedStudentIds.has(id)) {
+      cloudDeletedStudentIds.delete(id);
+      removedFromCloudCache = true;
+    }
+  });
+
+  if (isFirestoreQuotaExceeded) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!removedFromCloudCache) {
+    // Ainda garante remoção no documento compartilhado caso o ID esteja salvo no Firestore de outro dispositivo
+    try {
+      const snap = await getDoc(doc(db, 'settings', 'deleted_student_ids'));
+      const existingIds: unknown[] = snap.exists() && Array.isArray(snap.data()?.ids) ? snap.data()!.ids : [];
+      const existingSet = new Set(existingIds.map((x) => String(x || '').trim()));
+      const presentToRemove = safeIds.filter((id) => existingSet.has(id));
+      if (presentToRemove.length === 0) return;
+      for (let i = 0; i < presentToRemove.length; i += 100) {
+        const chunk = presentToRemove.slice(i, i + 100);
+        await setDoc(
+          doc(db, 'settings', 'deleted_student_ids'),
+          {
+            ids: arrayRemove(...chunk),
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      }
+    } catch (err) {
+      console.warn('Aviso ao limpar IDs reativados da lista de exclusões na nuvem:', err);
+    }
+    return;
+  }
+
+  try {
+    for (let i = 0; i < safeIds.length; i += 100) {
+      const chunk = safeIds.slice(i, i + 100);
+      await setDoc(
+        doc(db, 'settings', 'deleted_student_ids'),
+        {
+          ids: arrayRemove(...chunk),
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    }
+  } catch (err) {
+    console.warn('Aviso ao remover IDs reativados da lista de exclusões na nuvem:', err);
+  }
+}
+
 function purgeZombieDeletedDocsInFirestore(
   alunosDocs: Map<string, any>,
   studentsDocs: Map<string, any>,

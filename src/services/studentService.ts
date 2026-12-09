@@ -20,7 +20,7 @@ import { saveStudentToFirestore, batchDeleteStudentsFromFirestore, isFirestoreQu
 import { broadcastSyncEvent } from './syncService';
 import { normalizeStudentNameForMatching } from '../utils/e1Parser';
 
-export const OFFICIAL_2027_BATCH_COUNT = 133;
+export const OFFICIAL_2027_BATCH_COUNT = 149;
 
 export interface Audit2027Report {
   isAuditedAndClean: boolean;
@@ -58,9 +58,8 @@ export function getStudents(): Student[] {
 }
 
 /**
- * Audita a lista de alunos do ano letivo de 2027, verificando o alinhamento
- * estrito com o lote oficial de 133 alunos importados do Sistema E1 e
- * calculando a retenção sobre a base ESTRITAMENTE ATIVA de 2026.
+ * Audita a lista de alunos do ano letivo de 2027 com base nos alunos ativos importados do Sistema E1
+ * e calcula a retenção sobre a base ESTRITAMENTE ATIVA de 2026.
  */
 export function audit2027Students(studentsList?: Student[]): Audit2027Report {
   const currentList = studentsList || getStudents();
@@ -103,8 +102,8 @@ export function audit2027Students(studentsList?: Student[]): Audit2027Report {
       : 0;
 
   return {
-    isAuditedAndClean: valid2027.length === OFFICIAL_2027_BATCH_COUNT && surplusStudents.length === 0,
-    officialExpectedCount: OFFICIAL_2027_BATCH_COUNT,
+    isAuditedAndClean: surplusStudents.length === 0,
+    officialExpectedCount: valid2027.length,
     currentActiveCount: valid2027.length,
     surplusCount: surplusStudents.length,
     surplusStudents,

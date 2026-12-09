@@ -12,11 +12,11 @@ import { formatDiasFrequencia, ALL_DAYS_OF_WEEK, toISODateString, formatDateBR, 
 import { formatCurrencyBR } from '../utils/pontoUtils';
 import { Users, UserPlus, FileText, Trash2, Edit3, Check, X, Search, Sparkles, Download, Layers, Plus, Info, ArrowRightLeft, CheckCircle2, ShieldAlert, Loader2, Calendar, CalendarDays, CheckSquare, UserX, UserCheck, Power, AlertCircle, RotateCcw, Clock, BookMarked, Printer, Upload, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, School, FileCheck, Car, BadgeDollarSign, Eraser, TrendingUp, Filter, GraduationCap, Zap, RefreshCw } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { writeBatch, doc } from 'firebase/firestore';
-import { db, batchDeleteStudentsFromFirestore } from '../firebase';
+import { writeBatch, doc, collection, getDocs, query, where } from 'firebase/firestore';
+import { db, batchDeleteStudentsFromFirestore, unmarkCloudDeletedStudentIds, registerRecentLocalStudentEdit } from '../firebase';
 import { saveStudents, loadStudents, normalizeStudent, PROTECTED_MINI_MATERNAL_2026_IDS, getStudentDeduplicationKey, loadSchedules, loadSemanarioPlans, syncStudentActivitiesFromSchedule, areActivityListsEqual } from '../utils/storageUtils';
 import { broadcastSyncEvent } from '../services/syncService';
-import { OFFICIAL_2027_BATCH_COUNT, audit2027Students, purgeSurplus2027Students, isStudentActive, reclassifyKlausTo4thYear } from '../services/studentService';
+import { audit2027Students, purgeSurplus2027Students, isStudentActive, reclassifyKlausTo4thYear } from '../services/studentService';
 import { resolveOfficialPlanFromStudentSchedule, registerExtraDayAvulso, cancelExtraDayAvulso } from '../services/financialService';
 import { registerDaySwap, cancelDaySwap } from '../services/daySwapService';
 import {
@@ -58,6 +58,7 @@ interface StudentManagerProps {
   onDeleteTurma?: (turmaName: string, deleteStudents: boolean, targetTurmaToReassign?: string, anoLetivo?: number) => void;
   selectedAnoLetivo?: number;
   onSelectAnoLetivo?: (ano: number) => void;
+  onStudentsReplaced?: (students: Student[]) => void;
 }
 
 export const StudentManager: React.FC<StudentManagerProps> = ({
@@ -77,6 +78,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   onDeleteTurma,
   selectedAnoLetivo: propSelectedAnoLetivo,
   onSelectAnoLetivo,
+  onStudentsReplaced,
 }) => {
   const [students, setStudents] = useState<Student[]>(initialStudents || []);
 
@@ -375,6 +377,35 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     });
     return counts;
   }, [e1ParsedStudents]);
+
+  const e1AbsentStudentsForTargetYear = React.useMemo(() => {
+    if (e1ParsedStudents.length === 0) return [];
+    const validE1 = e1ParsedStudents.filter(
+      (st) => st.turma && st.turma.trim() && !isHeaderOrSystemText(st.name) && isStudentNameCell(st.name)
+    );
+    if (validE1.length === 0) return [];
+
+    const importedMatSet = new Set<string>();
+    const importedNameSet = new Set<string>();
+    validE1.forEach((st) => {
+      const cleanMat = cleanMatriculaValue(st.matricula);
+      if (cleanMat && isNumericMatricula(cleanMat)) importedMatSet.add(cleanMat);
+      const normName = normalizeStudentNameForMatching(sanitizeE1String(st.name));
+      if (normName) importedNameSet.add(normName);
+    });
+
+    return (students || []).filter((ex) => {
+      if (!ex || !ex.id) return false;
+      const exYear = ex.anoLetivo !== undefined && ex.anoLetivo !== null ? Number(ex.anoLetivo) : 2026;
+      if (exYear !== selectedAnoLetivo) return false;
+      if ((ex.tipoContrato || 'regular') === 'avulso') return false;
+      const exMat = ex.matricula ? cleanMatriculaValue(ex.matricula) : '';
+      if (exMat && isNumericMatricula(exMat) && importedMatSet.has(exMat)) return false;
+      const exName = normalizeStudentNameForMatching(ex.name);
+      if (exName && importedNameSet.has(exName)) return false;
+      return true;
+    });
+  }, [e1ParsedStudents, students, selectedAnoLetivo]);
 
   const handleProcessFile = async (file: File) => {
     try {
@@ -1407,8 +1438,11 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
       const info = findDuplicateStudentGroups(students || [], sanitizeTargetYear);
       if (info.allIdsToDelete.length === 0) {
+        const yearCount = (students || []).filter(
+          (s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === sanitizeTargetYear && isStudentActive(s)
+        ).length;
         setToastMsg({
-          text: `Base do Ano Letivo ${sanitizeTargetYear} auditada com sucesso: ${sanitizeTargetYear === 2027 ? `${OFFICIAL_2027_BATCH_COUNT} alunos oficiais` : 'sem duplicatas'}.`,
+          text: `Base do Ano Letivo ${sanitizeTargetYear} auditada com sucesso: ${yearCount} alunos ativos sem duplicatas.`,
           type: 'success',
         });
         setShowSanitizeModal(false);
@@ -1890,7 +1924,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     e.preventDefault();
     setBatchFormError(null);
 
-    // Caso 1: Importação Multi-Turmas do Sistema E1
+    // Caso 1: Importação Multi-Turmas do Sistema E1 (Reconciliação Estrita com o Arquivo)
     if (e1ParsedStudents.length > 0) {
       setIsSavingBatch(true);
       try {
@@ -1899,14 +1933,70 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         const defaultPlanoKey: PlanoContratualType = 'Integral Semana (18:30h)';
         const defaultPlanoInfo = targetTabela[defaultPlanoKey];
 
-        const currentLocal = loadStudents();
-
         const validStudentsToSave = e1ParsedStudents.filter(
           (st) => st.turma && st.turma.trim() && !isHeaderOrSystemText(st.name) && isStudentNameCell(st.name)
         );
 
+        if (validStudentsToSave.length === 0) {
+          setBatchFormError('Nenhum aluno válido foi encontrado no arquivo E1 selecionado. Nenhuma alteração foi realizada.');
+          setIsSavingBatch(false);
+          return;
+        }
+
+        const currentLocal = loadStudents();
+        const existingYearDocsMap = new Map<string, Student>();
+
+        const registerExistingDoc = (raw: Partial<Student> & { id?: string }) => {
+          if (!raw || !raw.id) return;
+          const docYear = raw.anoLetivo !== undefined && raw.anoLetivo !== null ? Number(raw.anoLetivo) : 2026;
+          if (docYear !== targetYear) return;
+          const normalized = normalizeStudent({ ...raw, id: String(raw.id), anoLetivo: docYear });
+          const prev = existingYearDocsMap.get(normalized.id);
+          if (!prev) {
+            existingYearDocsMap.set(normalized.id, normalized);
+          } else {
+            const prevTime = prev.updatedAt ? new Date(prev.updatedAt).getTime() : 0;
+            const nextTime = normalized.updatedAt ? new Date(normalized.updatedAt).getTime() : 0;
+            if (nextTime >= prevTime) {
+              existingYearDocsMap.set(normalized.id, normalized);
+            }
+          }
+        };
+
+        currentLocal.forEach(registerExistingDoc);
+        (students || []).forEach(registerExistingDoc);
+
+        try {
+          const [alunosSnap, studentsSnap] = await Promise.all([
+            getDocs(query(collection(db, 'alunos'), where('anoLetivo', '==', targetYear))),
+            getDocs(query(collection(db, 'students'), where('anoLetivo', '==', targetYear))),
+          ]);
+          alunosSnap.forEach((docSnap) => {
+            registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
+          });
+          studentsSnap.forEach((docSnap) => {
+            registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
+          });
+        } catch (queryErr) {
+          console.warn('Aviso ao consultar alunos existentes no Firestore durante reconciliação E1:', queryErr);
+        }
+
+        const allExistingYearDocs = Array.from(existingYearDocsMap.values()).sort((a, b) => {
+          const aPref = a.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
+          const bPref = b.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
+          if (aPref !== bPref) return aPref - bPref;
+          const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+          const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+          return bTime - aTime;
+        });
+
+        const regularExistingYearDocs = allExistingYearDocs.filter(
+          (ex) => (ex.tipoContrato || 'regular') !== 'avulso'
+        );
+
         // Mapa de desduplicação interna do próprio lote sendo importado
         const batchUpsertMap = new Map<string, Student>();
+        const nowIso = new Date().toISOString();
 
         validStudentsToSave.forEach((st) => {
           const cleanName = sanitizeE1String(st.name);
@@ -1915,9 +2005,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           const cleanTurma = mapE1TurmaNameToOfficial(st.turma) as TurmaType;
 
           // Busca por aluno regular pré-existente no mesmo ano letivo (nunca sobrescreve ocorrências avulsas)
-          const existingMatch = currentLocal.find((ex) => {
-            if (ex.anoLetivo !== targetYear) return false;
-            if ((ex.tipoContrato || 'regular') === 'avulso') return false;
+          const existingMatch = regularExistingYearDocs.find((ex) => {
             const exCleanMat = ex.matricula ? cleanMatriculaValue(ex.matricula) : '';
             if (cleanMat && isNumericMatricula(cleanMat) && exCleanMat && isNumericMatricula(exCleanMat)) {
               return cleanMat === exCleanMat;
@@ -1926,7 +2014,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             return Boolean(exNormName && normName && exNormName === normName);
           });
 
-          // Trava de Unicidade Rígida: se já existir, preserva o ID original sem corromper históricos;
+          // Trava de Unicidade Rígida: se já existir, preserva o ID canônico principal;
           // se for novo, gera ID determinístico padronizado (aluno_${targetYear}_${ra || nome})
           const studentId = existingMatch?.id || generateDeterministicStudentId(targetYear, cleanMat, cleanName);
 
@@ -1954,6 +2042,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           const finalVal = existingMatch?.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal);
 
           const studentObj: Student = {
+            ...(existingMatch || {}),
             id: studentId,
             matricula: cleanMat || existingMatch?.matricula || '',
             name: cleanName,
@@ -1961,8 +2050,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             anoLetivo: targetYear,
             activities: existingMatch?.activities && existingMatch.activities.length > 0 ? existingMatch.activities : ['Rotina'],
             tipoSaida: existingMatch?.tipoSaida || 'PAIS',
-            status: existingMatch?.status || 'ativo',
-            statusMatricula: existingMatch?.statusMatricula || 'ativo',
+            status: 'ativo',
+            statusMatricula: 'ativo',
+            inactivationDate: '',
+            inactivationReason: '',
             tipoContrato: existingMatch?.tipoContrato || 'regular',
             diasFrequencia: resolvedDias,
             horariosSaida: existingMatch?.horariosSaida || {},
@@ -1971,12 +2062,34 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             valorPlanoBase: baseVal,
             descontoBolsa: descVal,
             valorMensalidadeFinal: finalVal,
+            updatedAt: nowIso,
           };
 
           batchUpsertMap.set(studentId, studentObj);
         });
 
         const newStudentsList = Array.from(batchUpsertMap.values());
+        const keptIds = new Set(newStudentsList.map((s) => s.id));
+        const idsToExclude = regularExistingYearDocs
+          .map((ex) => ex.id)
+          .filter((id) => !keptIds.has(id));
+
+        const excludedUniqueStudents = new Set<string>();
+        regularExistingYearDocs.forEach((ex) => {
+          if (!keptIds.has(ex.id)) {
+            const norm = normalizeStudentNameForMatching(ex.name);
+            const matchedInNew = newStudentsList.some(
+              (ns) => normalizeStudentNameForMatching(ns.name) === norm
+            );
+            if (!matchedInNew && norm) {
+              excludedUniqueStudents.add(norm);
+            }
+          }
+        });
+
+        // Garante que alunos constantes no novo arquivo E1 (inclusive eventuais reativações) não permaneçam bloqueados na lista de exclusões
+        await unmarkCloudDeletedStudentIds(Array.from(keptIds));
+        newStudentsList.forEach((student) => registerRecentLocalStudentEdit(student));
 
         // Gravação atômica em lotes (writeBatch) no Firestore (coleções 'alunos' e 'students')
         const BATCH_CHUNK_SIZE = 150;
@@ -1994,8 +2107,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               anoLetivo: student.anoLetivo,
               activities: student.activities || ['Rotina'],
               tipoSaida: student.tipoSaida || 'PAIS',
-              status: student.status || 'ativo',
-              statusMatricula: student.statusMatricula || 'ativo',
+              status: 'ativo',
+              statusMatricula: 'ativo',
+              inactivationDate: '',
+              inactivationReason: '',
               tipoContrato: student.tipoContrato || 'regular',
               diasFrequencia: student.diasFrequencia,
               horariosSaida: student.horariosSaida || {},
@@ -2004,7 +2119,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               valorPlanoBase: baseVal,
               descontoBolsa: descVal,
               valorMensalidadeFinal: student.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal),
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowIso,
             };
             batch.set(doc(db, 'alunos', student.id), payload, { merge: true });
             batch.set(doc(db, 'students', student.id), payload, { merge: true });
@@ -2012,18 +2127,28 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           await batch.commit();
         }
 
-        // Upsert no cache local e sincronização do estado (garante 0 duplicações)
-        const studentMap = new Map<string, Student>();
-        currentLocal.forEach((s) => {
-          if (s && s.id) studentMap.set(s.id, s);
+        // Reconciliação estrita: exclui do Firestore e da lista local qualquer matrícula regular do ano letivo que não conste no novo arquivo E1 (e eventuais IDs duplicados legados)
+        if (idsToExclude.length > 0) {
+          await batchDeleteStudentsFromFirestore(idsToExclude);
+        }
+
+        // Atualiza o cache local e o estado global mantendo estritamente outros anos letivos + contratos avulsos + a lista fiel do E1
+        const preservedOtherStudents = currentLocal.filter((s) => {
+          if (!s || !s.id) return false;
+          const sYear = s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026;
+          if (sYear !== targetYear) return true;
+          if ((s.tipoContrato || 'regular') === 'avulso') return true;
+          return false;
         });
-        newStudentsList.forEach((s) => {
-          studentMap.set(s.id, s);
-        });
-        const updatedList = Array.from(studentMap.values());
+
+        const updatedMap = new Map<string, Student>();
+        preservedOtherStudents.forEach((s) => updatedMap.set(s.id, s));
+        newStudentsList.forEach((s) => updatedMap.set(s.id, s));
+        const updatedList = Array.from(updatedMap.values());
 
         saveStudents(updatedList);
         setStudents(updatedList);
+        onStudentsReplaced?.(updatedList);
         broadcastSyncEvent('SYNC_STUDENTS', updatedList);
 
         // Limpeza dos estados do modal e feedback
@@ -2031,8 +2156,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         setUploadedFileName(null);
         setBatchNamesText('');
         setShowBatchForm(false);
+        const removedAbsentCount = excludedUniqueStudents.size;
         setToastMsg({
-          text: `Sucesso! ${newStudentsList.length} alunos processados via Upsert sem duplicações para o Ano Letivo ${targetYear}.`,
+          text:
+            removedAbsentCount > 0
+              ? `Lista fiel E1 (${targetYear}) aplicada: ${newStudentsList.length} alunos implantados e ${removedAbsentCount} ausentes do arquivo excluídos.`
+              : `Lista fiel E1 (${targetYear}) aplicada com sucesso: exatamente ${newStudentsList.length} alunos registrados.`,
           type: 'success',
         });
       } catch (err: any) {
@@ -3432,6 +3561,30 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 </span>
               </div>
 
+              {e1AbsentStudentsForTargetYear.length > 0 && (
+                <div className="bg-amber-950/50 border border-amber-500/40 rounded-xl p-3 flex items-start space-x-2.5">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-[11px] text-amber-100 space-y-1">
+                    <p className="font-bold text-amber-300">
+                      Reconciliação estrita E1: {e1AbsentStudentsForTargetYear.length}{' '}
+                      {e1AbsentStudentsForTargetYear.length === 1
+                        ? 'aluno atualmente matriculado não consta'
+                        : 'alunos atualmente matriculados não constam'}{' '}
+                      neste arquivo e {e1AbsentStudentsForTargetYear.length === 1 ? 'será excluído' : 'serão excluídos'} ao importar:
+                    </p>
+                    <p className="text-amber-200/90 leading-relaxed">
+                      {e1AbsentStudentsForTargetYear
+                        .slice(0, 8)
+                        .map((s) => `${s.name} (${s.turma})`)
+                        .join(', ')}
+                      {e1AbsentStudentsForTargetYear.length > 8
+                        ? ` e mais ${e1AbsentStudentsForTargetYear.length - 8}...`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Lista expansível de total por turma */}
               <div className="space-y-1.5">
                 <p className="text-[11px] text-slate-400 font-medium">
@@ -4810,11 +4963,11 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {/* Tag de Auditoria Oficial: Lote E1 133 Alunos */}
+                {/* Tag de Auditoria Oficial: Lote E1 */}
                 <div className="flex items-center space-x-1.5 text-xs text-emerald-200 bg-emerald-950/60 border border-emerald-500/30 px-3 py-1 rounded-xl">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                   <span>
-                    <strong>Base 2027 Auditada:</strong> {count2027} / {OFFICIAL_2027_BATCH_COUNT} Alunos Oficiais (Lote E1)
+                    <strong>Base 2027 Auditada:</strong> {count2027} Alunos Oficiais (Lote E1)
                   </span>
                 </div>
 
