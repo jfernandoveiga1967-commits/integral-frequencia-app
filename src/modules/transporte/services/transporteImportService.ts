@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import type { WorkBook } from 'xlsx';
 import {
   ImportAnalysisResult,
   ImportColumnMapping,
@@ -126,11 +126,12 @@ export const IMPORT_FIELD_LABELS: Record<
   },
 };
 
-export function parseSpreadsheetBuffer(
+export async function parseSpreadsheetBuffer(
   buffer: ArrayBuffer,
   fileName?: string
-): SpreadsheetParseOutput {
-  let workbook: XLSX.WorkBook;
+): Promise<SpreadsheetParseOutput> {
+  const XLSX = await import('xlsx');
+  let workbook: WorkBook;
   const lowerName = (fileName || '').toLowerCase();
 
   if (lowerName.endsWith('.csv') || lowerName.endsWith('.txt')) {

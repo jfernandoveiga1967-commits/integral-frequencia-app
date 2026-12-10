@@ -152,7 +152,7 @@ async function runTests() {
       'Aluno Teste Valido;Fundamental I;4º Ano A;manhã;Rua Barão de Jaguara;901;Campinas;13015-001\n';
 
     const buf = new TextEncoder().encode(csvSample).buffer;
-    const parsed = parseSpreadsheetBuffer(buf, 'teste.csv');
+    const parsed = await parseSpreadsheetBuffer(buf, 'teste.csv');
     const mapping = suggestColumnMapping(parsed.headers);
     const analysis = analyzeImportRows({
       rows: parsed.rows,
@@ -622,7 +622,7 @@ async function runTests() {
       'Nome;Turma;Turno;Logradouro;Número;Cidade;CEP;Endereço Ida (Específico);Endereço Volta (Específico)\n' +
       'Beatriz Souza;5º Ano A;manhã;Rua Barão de Jaguara;901;Campinas;13015-001;Rua Barão de Jaguara, 901;Rua Conceição, 220, Campinas\n';
     const altBuf = new TextEncoder().encode(altCsv).buffer;
-    const altParsed = parseSpreadsheetBuffer(altBuf, 'alt_ida_volta.csv');
+    const altParsed = await parseSpreadsheetBuffer(altBuf, 'alt_ida_volta.csv');
     const altMapping = suggestColumnMapping(altParsed.headers);
     assert.equal(altMapping.logradouro, 'Logradouro', 'Coluna Endereço Ida/Volta não pode sobrescrever logradouro');
     assert.equal(altMapping.enderecoIda, 'Endereço Ida (Específico)');

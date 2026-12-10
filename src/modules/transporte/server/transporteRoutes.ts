@@ -221,6 +221,13 @@ export function createTransporteRouter(
         enderecos: Array.isArray(body.enderecos) ? body.enderecos : [],
         veiculos: Array.isArray(body.veiculos) ? body.veiculos : [],
         config: body.config,
+        modoRoteirizacao:
+          body.modoRoteirizacao === 'regional_circular'
+            ? 'regional_circular'
+            : 'radial',
+        ...(typeof body.integrarSobeDesce1200 === 'boolean'
+          ? { integrarSobeDesce1200: body.integrarSobeDesce1200 }
+          : {}),
         rotasTravadas: Array.isArray(body.rotasTravadas) ? body.rotasTravadas : [],
         rotasIda: Array.isArray(body.rotasIda) ? body.rotasIda : [],
         allViagens: Array.isArray(body.allViagens) ? body.allViagens : undefined,

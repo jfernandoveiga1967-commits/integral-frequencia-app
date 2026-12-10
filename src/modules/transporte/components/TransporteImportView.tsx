@@ -105,7 +105,7 @@ export const TransporteImportView: React.FC<TransporteImportViewProps> = ({
     if (!file) return;
 
     const buffer = await file.arrayBuffer();
-    const parsed = parseSpreadsheetBuffer(buffer, file.name);
+    const parsed = await parseSpreadsheetBuffer(buffer, file.name);
     setFileName(file.name);
     setHeaders(parsed.headers);
     setRawRows(parsed.rows);

@@ -9,6 +9,7 @@ import {
   query,
   setDoc,
   startAfter,
+  where,
   writeBatch,
   type DocumentData,
   type DocumentReference,
@@ -350,6 +351,17 @@ export function generateTransporteId(prefix: string): string {
   return `${prefix}_${rand}`;
 }
 
+async function ensureFirestoreReadyForRead(db: Firestore): Promise<void> {
+  if (
+    db === defaultDb &&
+    typeof navigator !== 'undefined' &&
+    navigator.onLine !== false &&
+    !getIsFirestoreQuotaExceeded()
+  ) {
+    await reconnectFirestore(false).catch(() => false);
+  }
+}
+
 async function fetchCollectionPaginated<T>(
   collectionName: string,
   db: Firestore = defaultDb
@@ -360,14 +372,7 @@ async function fetchCollectionPaginated<T>(
     );
   }
 
-  if (
-    db === defaultDb &&
-    typeof navigator !== 'undefined' &&
-    navigator.onLine !== false &&
-    !getIsFirestoreQuotaExceeded()
-  ) {
-    await reconnectFirestore(false).catch(() => false);
-  }
+  await ensureFirestoreReadyForRead(db);
 
   const colRef = collection(db, collectionName);
   const allDocs: T[] = [];
@@ -530,6 +535,33 @@ export async function fetchAllTransporteAuditoria(
     db
   );
   return list.sort((a, b) => b.quando.localeCompare(a.quando));
+}
+
+export async function fetchRecentTransporteAuditoria(
+  maxDocs: number = 30,
+  db: Firestore = defaultDb
+): Promise<TransporteAuditoria[]> {
+  const safeLimit = Math.max(1, Math.min(200, Math.trunc(maxDocs || 30)));
+  await ensureFirestoreReadyForRead(db);
+  try {
+    const q = query(
+      collection(db, 'transporte_auditoria'),
+      orderBy('quando', 'desc'),
+      limit(safeLimit)
+    );
+    const snapshot = await withFirestoreTimeout(
+      getDocs(q),
+      FIRESTORE_READ_TIMEOUT_MS,
+      'carregar auditoria recente do transporte'
+    );
+    return snapshot.docs.map((d) => ({
+      ...(d.data() as TransporteAuditoria),
+      id: (d.data() as TransporteAuditoria)?.id || d.id,
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'transporte_auditoria');
+    throw error;
+  }
 }
 
 export async function ensureDefaultViagensSeeded(
@@ -1228,12 +1260,20 @@ export async function syncOfficialCrescerFleet(
     ops.push({ kind: 'delete', col: 'transporte_rotas', id: r.id });
   });
 
+  const existingById = new Map<string, TransporteVeiculo>(
+    existingVeiculos.map((v) => [v.id, v])
+  );
+
   officialFleet.forEach((v) => {
+    const existingRegiao = clampOptStr(existingById.get(v.id)?.regiaoRota, 160);
     ops.push({
       kind: 'set',
       col: 'transporte_veiculos',
       id: v.id,
-      data: sanitizeForFirestore(v),
+      data: sanitizeForFirestore({
+        ...v,
+        ...(existingRegiao ? { regiaoRota: existingRegiao } : {}),
+      }),
     });
   });
 
@@ -1474,6 +1514,7 @@ export async function saveTransporteVeiculo(
     capacidade: Math.round(capRaw),
     condutorNome: clampOptStr(params.veiculo.condutorNome, 160),
     condutorTelefone: clampOptStr(params.veiculo.condutorTelefone, 40),
+    regiaoRota: clampOptStr(params.veiculo.regiaoRota, 160),
     monitorNome: clampOptStr(params.veiculo.monitorNome, 160),
     monitorTelefone: clampOptStr(params.veiculo.monitorTelefone, 40),
     ativo: Boolean(params.veiculo.ativo),
@@ -1761,6 +1802,16 @@ function sanitizeRotaPayload(
       ...(p.motivoRealocacaoVolta
         ? { motivoRealocacaoVolta: clampOptStr(p.motivoRealocacaoVolta, 160) }
         : {}),
+      ...(p.sobeDesceAcao === 'desembarque' || p.sobeDesceAcao === 'embarque'
+        ? { sobeDesceAcao: p.sobeDesceAcao }
+        : {}),
+      ...(typeof p.sobeDesceOrdem === 'number' && Number.isFinite(p.sobeDesceOrdem)
+        ? { sobeDesceOrdem: Math.max(1, Math.trunc(p.sobeDesceOrdem)) }
+        : {}),
+      ...(typeof p.sobeDesceLotacaoApos === 'number' &&
+      Number.isFinite(p.sobeDesceLotacaoApos)
+        ? { sobeDesceLotacaoApos: Math.max(0, Math.trunc(p.sobeDesceLotacaoApos)) }
+        : {}),
     }));
 
   const rotaId =
@@ -1784,10 +1835,51 @@ function sanitizeRotaPayload(
     veiculoCapacidade: capacidade,
     condutorNome: clampOptStr(rota.condutorNome, 160),
     condutorTelefone: clampOptStr(rota.condutorTelefone, 40),
+    regiaoRota: rota.regiaoRota ? clampOptStr(rota.regiaoRota, 160) : null,
+    modoRoteirizacao:
+      rota.modoRoteirizacao === 'regional_circular' ? 'regional_circular' : 'radial',
     monitorNome: rota.monitorNome ? clampOptStr(rota.monitorNome, 160) : null,
     monitorTelefone: rota.monitorTelefone ? clampOptStr(rota.monitorTelefone, 40) : null,
     corHex: clampOptStr(rota.corHex, 24) || '#2563EB',
     status: rota.status === 'confirmada' ? 'confirmada' : 'rascunho',
+    ...(rota.usaVeiculoReserva === true ? { usaVeiculoReserva: true } : {}),
+    ...(rota.sobeDesceAtivo === true
+      ? {
+          sobeDesceAtivo: true,
+          ...(rota.sobeDesceParceiraViagemId
+            ? {
+                sobeDesceParceiraViagemId: clampOptStr(
+                  rota.sobeDesceParceiraViagemId,
+                  160
+                ),
+              }
+            : {}),
+          ...(typeof rota.sobeDesceTotalDesembarques === 'number'
+            ? {
+                sobeDesceTotalDesembarques: Math.max(
+                  0,
+                  Math.trunc(rota.sobeDesceTotalDesembarques)
+                ),
+              }
+            : {}),
+          ...(typeof rota.sobeDesceTotalEmbarques === 'number'
+            ? {
+                sobeDesceTotalEmbarques: Math.max(
+                  0,
+                  Math.trunc(rota.sobeDesceTotalEmbarques)
+                ),
+              }
+            : {}),
+          ...(typeof rota.sobeDesceLotacaoPico === 'number'
+            ? {
+                sobeDesceLotacaoPico: Math.max(
+                  0,
+                  Math.trunc(rota.sobeDesceLotacaoPico)
+                ),
+              }
+            : {}),
+        }
+      : {}),
     horarioSaidaPrevisto: clampOptStr(rota.horarioSaidaPrevisto, 16) || '07:00',
     horarioChegadaPrevisto: clampOptStr(rota.horarioChegadaPrevisto, 16) || '07:00',
     escolaLat: Number(Number(rota.escolaLat).toFixed(6)),
@@ -1818,6 +1910,95 @@ export async function fetchAllTransporteRotas(
     .sort((a, b) =>
       a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
     );
+}
+
+export async function fetchTransporteRotasByViagem(
+  params: {
+    viagemId: string;
+    anoLetivo?: number;
+  },
+  db: Firestore = defaultDb
+): Promise<TransporteRota[]> {
+  const viagemId = clampOptStr(params.viagemId, 160);
+  if (!viagemId) return [];
+
+  await ensureFirestoreReadyForRead(db);
+  try {
+    const q = query(
+      collection(db, 'transporte_rotas'),
+      where('viagemId', '==', viagemId),
+      limit(200)
+    );
+    const snapshot = await withFirestoreTimeout(
+      getDocs(q),
+      FIRESTORE_READ_TIMEOUT_MS,
+      'carregar rotas da viagem selecionada'
+    );
+    const targetAno =
+      typeof params.anoLetivo === 'number'
+        ? normalizeAnoLetivo(params.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE)
+        : null;
+
+    return snapshot.docs
+      .map((d) => {
+        const raw = d.data() as TransporteRota;
+        return {
+          ...raw,
+          id: raw.id || d.id,
+          anoLetivo: normalizeAnoLetivo(raw.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
+        };
+      })
+      .filter((r) => (targetAno === null ? true : r.anoLetivo === targetAno))
+      .sort((a, b) =>
+        a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'transporte_rotas');
+    throw error;
+  }
+}
+
+export async function fetchTransporteRotasBySentido(
+  params: {
+    sentido: 'ida' | 'volta';
+    anoLetivo?: number;
+  },
+  db: Firestore = defaultDb
+): Promise<TransporteRota[]> {
+  await ensureFirestoreReadyForRead(db);
+  try {
+    const q = query(
+      collection(db, 'transporte_rotas'),
+      where('sentido', '==', params.sentido),
+      limit(300)
+    );
+    const snapshot = await withFirestoreTimeout(
+      getDocs(q),
+      FIRESTORE_READ_TIMEOUT_MS,
+      `carregar rotas de ${params.sentido}`
+    );
+    const targetAno =
+      typeof params.anoLetivo === 'number'
+        ? normalizeAnoLetivo(params.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE)
+        : null;
+
+    return snapshot.docs
+      .map((d) => {
+        const raw = d.data() as TransporteRota;
+        return {
+          ...raw,
+          id: raw.id || d.id,
+          anoLetivo: normalizeAnoLetivo(raw.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
+        };
+      })
+      .filter((r) => (targetAno === null ? true : r.anoLetivo === targetAno))
+      .sort((a, b) =>
+        a.veiculoIdentificacao.localeCompare(b.veiculoIdentificacao, 'pt-BR')
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'transporte_rotas');
+    throw error;
+  }
 }
 
 export async function saveTransporteRotasBatch(

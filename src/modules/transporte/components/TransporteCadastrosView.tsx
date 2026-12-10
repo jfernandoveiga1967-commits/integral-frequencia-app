@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   Bus,
   Plus,
@@ -12,6 +12,7 @@ import {
   Layers,
   Eraser,
   ShieldCheck,
+  Search,
   X,
 } from 'lucide-react';
 import { UserProfile } from '../../../types';
@@ -28,6 +29,7 @@ import {
 import {
   clearSimulatedTransporteFleet,
   deleteTransporteVeiculo,
+  ensureDefaultViagensSeeded,
   generateSimulatedTransporteFleet,
   generateTransporteId,
   getActorLabel,
@@ -44,7 +46,12 @@ import {
   resolveAnoLetivoAtivo,
 } from '../utils/viagensDefaults';
 import { extractVehiclePrefix } from '../utils/officialFleet';
-import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
+
+const TransporteLeafletMapModal = React.lazy(() =>
+  import('./TransporteLeafletMapModal').then((m) => ({
+    default: m.TransporteLeafletMapModal,
+  }))
+);
 
 interface TransporteSaveStatusProps {
   isPending: boolean;
@@ -71,6 +78,10 @@ interface TransporteCadastrosViewProps {
   ) => Promise<boolean>;
   onDataUpdated: () => Promise<void>;
   onConfigSaved?: (savedConfig: TransporteConfig) => Promise<void>;
+  onLoadFullAuditoria?: () => Promise<void>;
+  isLoadingVeiculos?: boolean;
+  isLoadingViagens?: boolean;
+  isLoadingAuditoria?: boolean;
   saveStatus?: TransporteSaveStatusProps;
 }
 
@@ -84,9 +95,47 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
   runConfirmedAction,
   onDataUpdated,
   onConfigSaved,
+  onLoadFullAuditoria,
+  isLoadingVeiculos,
+  isLoadingViagens,
+  isLoadingAuditoria,
   saveStatus,
 }) => {
   const [isSaving, setIsSaving] = useState(false);
+  const [veiculoSearch, setVeiculoSearch] = useState('');
+  const [debouncedVeiculoSearch, setDebouncedVeiculoSearch] = useState('');
+  const [veiculosVisibleCount, setVeiculosVisibleCount] = useState(30);
+  const [auditoriaVisibleCount, setAuditoriaVisibleCount] = useState(30);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedVeiculoSearch(veiculoSearch);
+      setVeiculosVisibleCount(30);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [veiculoSearch]);
+
+  const deferredVeiculoSearch = useDeferredValue(debouncedVeiculoSearch);
+
+  const filteredVeiculos = useMemo(() => {
+    const q = deferredVeiculoSearch.trim().toLowerCase();
+    if (!q) return veiculos;
+    return veiculos.filter((v) => {
+      const hay = `${v.carro || ''} ${v.identificacao} ${v.placa || ''} ${v.condutorNome || ''} ${v.regiaoRota || ''} ${v.tipo}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [veiculos, deferredVeiculoSearch]);
+
+  const visibleVeiculos = useMemo(
+    () => filteredVeiculos.slice(0, veiculosVisibleCount),
+    [filteredVeiculos, veiculosVisibleCount]
+  );
+
+  const visibleAuditoria = useMemo(
+    () => auditoria.slice(0, auditoriaVisibleCount),
+    [auditoria, auditoriaVisibleCount]
+  );
+
   // Veículo form
   const [veiculoForm, setVeiculoForm] = useState<{
     isEdit: boolean;
@@ -330,6 +379,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     capacidade: 19,
                     condutorNome: '',
                     condutorTelefone: '',
+                    regiaoRota: '',
                     monitorNome: '',
                     monitorTelefone: '',
                     ativo: true,
@@ -346,14 +396,44 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {veiculos.length === 0 ? (
+          {veiculos.length > 0 && (
+            <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={veiculoSearch}
+                  onChange={(e) => setVeiculoSearch(e.target.value)}
+                  placeholder="Buscar por carro (prefixo), placa, motorista, região ou tipo..."
+                  className="w-full pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg bg-white text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                />
+              </div>
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                Exibindo <strong className="text-slate-800">{visibleVeiculos.length}</strong> de{' '}
+                <strong className="text-slate-800">{filteredVeiculos.length}</strong> veículos
+              </span>
+            </div>
+          )}
+
+          {veiculos.length === 0 && isLoadingVeiculos ? (
+            <div className="p-6 space-y-2.5 animate-pulse">
+              <div className="h-4 w-40 bg-slate-200 rounded" />
+              <div className="h-9 w-full bg-slate-100 rounded" />
+              <div className="h-9 w-full bg-slate-100 rounded" />
+              <div className="h-9 w-5/6 bg-slate-100 rounded" />
+            </div>
+          ) : filteredVeiculos.length === 0 ? (
             <div className="py-12 px-4 text-center space-y-1">
               <Bus className="w-8 h-8 text-slate-300 mx-auto" />
               <p className="text-sm font-bold text-slate-800">
-                Nenhum veículo cadastrado ainda
+                {veiculos.length === 0
+                  ? 'Nenhum veículo cadastrado ainda'
+                  : 'Nenhum veículo corresponde à busca'}
               </p>
               <p className="text-xs text-slate-500">
-                Clique em &ldquo;Carregar Frota Oficial Real (48 Veículos)&rdquo; ou cadastre manualmente.
+                {veiculos.length === 0
+                  ? 'Clique em "Carregar Frota Oficial Real (48 Veículos)" ou cadastre manualmente.'
+                  : 'Tente buscar por outro prefixo, placa ou nome de motorista.'}
               </p>
             </div>
           ) : (
@@ -364,6 +444,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     <th className="py-2.5 px-4">Carro (Prefixo)</th>
                     <th className="py-2.5 px-4">Placa</th>
                     <th className="py-2.5 px-4">Motorista / Monitor</th>
+                    <th className="py-2.5 px-4">Região da Rota</th>
                     <th className="py-2.5 px-4">Tipo</th>
                     <th className="py-2.5 px-4 text-right">Capacidade</th>
                     <th className="py-2.5 px-4">Status</th>
@@ -371,7 +452,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {veiculos.map((v) => {
+                  {visibleVeiculos.map((v) => {
                     const isSim = isSimulatedTransporteVeiculo(v);
                     const prefixo = extractVehiclePrefix(v);
                     const isReserva =
@@ -419,6 +500,15 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                               Monitor: {v.monitorNome}
                               {v.monitorTelefone ? ` (${v.monitorTelefone})` : ''}
                             </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-700 max-w-[200px]">
+                          {v.regiaoRota ? (
+                            <span className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-medium">
+                              {v.regiaoRota}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
                           )}
                         </td>
                         <td className="py-2.5 px-4 capitalize text-slate-700">
@@ -530,6 +620,29 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                   })}
                 </tbody>
               </table>
+              {visibleVeiculos.length < filteredVeiculos.length && (
+                <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600 tabular-nums">
+                    Mostrando {visibleVeiculos.length} de {filteredVeiculos.length} veículos
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setVeiculosVisibleCount((prev) => prev + 30)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-800 cursor-pointer"
+                    >
+                      Mostrar mais (+{Math.min(30, filteredVeiculos.length - visibleVeiculos.length)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVeiculosVisibleCount(filteredVeiculos.length)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 font-semibold text-white cursor-pointer"
+                    >
+                      Mostrar todos ({filteredVeiculos.length})
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -562,6 +675,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                           placa: (veiculoForm.data.placa || '').trim().toUpperCase(),
                           condutorNome: veiculoForm.data.condutorNome.trim(),
                           condutorTelefone: veiculoForm.data.condutorTelefone.trim(),
+                          regiaoRota: (veiculoForm.data.regiaoRota || '').trim(),
                           monitorNome: (veiculoForm.data.monitorNome || '').trim(),
                           monitorTelefone: (veiculoForm.data.monitorTelefone || '').trim(),
                           capacidade: Number(veiculoForm.data.capacidade) || 1,
@@ -815,6 +929,30 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg"
                   />
                 </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Região / Bairros da Rota (opcional — usado no modo Por Região)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex.: Barão Geraldo, Cidade Universitária, Mansões Santo Antônio"
+                    value={veiculoForm.data.regiaoRota || ''}
+                    onChange={(e) =>
+                      setVeiculoForm({
+                        ...veiculoForm,
+                        data: {
+                          ...veiculoForm.data,
+                          regiaoRota: e.target.value,
+                        },
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Separe múltiplos bairros por vírgula. Também é possível editar região, motorista e veículo diretamente em cada rota gerada.
+                  </p>
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -878,7 +1016,46 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
-          {viagens.map((v) => {
+          {viagens.length === 0 && isLoadingViagens ? (
+            <div className="p-5 space-y-3 animate-pulse">
+              <div className="h-12 w-full bg-slate-100 rounded-lg" />
+              <div className="h-12 w-full bg-slate-100 rounded-lg" />
+              <div className="h-12 w-full bg-slate-100 rounded-lg" />
+            </div>
+          ) : viagens.length === 0 ? (
+            <div className="py-10 px-4 text-center space-y-3">
+              <p className="text-xs text-slate-600">
+                Nenhuma viagem cadastrada ainda no Firestore.
+              </p>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={async () => {
+                  if (isSaving) return;
+                  setIsSaving(true);
+                  try {
+                    await runConfirmedAction(
+                      async () => {
+                        await ensureDefaultViagensSeeded(getActorLabel(currentUser));
+                        await onDataUpdated();
+                      },
+                      {
+                        pendingMessage: 'Inicializando as 5 viagens padrão no Firestore...',
+                        successMessage: '5 viagens padrão inicializadas com sucesso.',
+                      }
+                    );
+                  } finally {
+                    setIsSaving(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Inicializar 5 Viagens Padrão</span>
+              </button>
+            </div>
+          ) : (
+            viagens.map((v) => {
             const horario =
               v.sentido === 'ida'
                 ? v.horarioLimiteChegada
@@ -922,7 +1099,8 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                 </button>
               </div>
             );
-          })}
+          })
+          )}
         </div>
 
         {viagemForm && (
@@ -1320,14 +1498,32 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
 
       {/* Histórico Completo de Auditoria */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
-          <History className="w-4 h-4 text-slate-600" />
-          <h3 className="text-sm font-bold text-slate-900">
-            Auditoria de Transporte ({auditoria.length} eventos)
-          </h3>
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <History className="w-4 h-4 text-slate-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              Auditoria de Transporte ({auditoria.length} eventos)
+            </h3>
+          </div>
+          {onLoadFullAuditoria && (
+            <button
+              type="button"
+              disabled={isLoadingAuditoria}
+              onClick={() => void onLoadFullAuditoria()}
+              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 disabled:opacity-50 cursor-pointer"
+            >
+              {isLoadingAuditoria ? 'Carregando...' : 'Carregar histórico completo'}
+            </button>
+          )}
         </div>
 
-        {auditoria.length === 0 ? (
+        {auditoria.length === 0 && isLoadingAuditoria ? (
+          <div className="p-5 space-y-2 animate-pulse">
+            <div className="h-8 w-full bg-slate-100 rounded" />
+            <div className="h-8 w-full bg-slate-100 rounded" />
+            <div className="h-8 w-3/4 bg-slate-100 rounded" />
+          </div>
+        ) : auditoria.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-500">
             Nenhum evento de auditoria registrado.
           </div>
@@ -1344,7 +1540,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {auditoria.map((log) => (
+                {visibleAuditoria.map((log) => (
                   <tr key={log.id || `${log.quando}_${log.documentoId}`}>
                     <td className="py-2 px-4 font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
                       {new Date(log.quando).toLocaleString('pt-BR')}
@@ -1368,25 +1564,43 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                 ))}
               </tbody>
             </table>
+            {visibleAuditoria.length < auditoria.length && (
+              <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 tabular-nums">
+                  Mostrando {visibleAuditoria.length} de {auditoria.length} eventos
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAuditoriaVisibleCount((prev) => prev + 30)}
+                  className="px-3 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-800 cursor-pointer"
+                >
+                  Mostrar mais (+{Math.min(30, auditoria.length - visibleAuditoria.length)})
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      <TransporteLeafletMapModal
-        isOpen={showSchoolMapPicker}
-        title="Selecionar Localização da Escola"
-        subtitle={enderecoEscola || 'Posicione o pino sobre o portão de embarque/desembarque'}
-        defaultSearchQuery={enderecoEscola}
-        currentUser={currentUser}
-        initialLat={parseOptionalNumber(schoolLat)}
-        initialLng={parseOptionalNumber(schoolLng)}
-        onConfirm={(lat, lng) => {
-          setSchoolLat(lat.toFixed(6));
-          setSchoolLng(lng.toFixed(6));
-          setShowSchoolMapPicker(false);
-        }}
-        onClose={() => setShowSchoolMapPicker(false)}
-      />
+      {showSchoolMapPicker && (
+        <React.Suspense fallback={null}>
+          <TransporteLeafletMapModal
+            isOpen
+            title="Selecionar Localização da Escola"
+            subtitle={enderecoEscola || 'Posicione o pino sobre o portão de embarque/desembarque'}
+            defaultSearchQuery={enderecoEscola}
+            currentUser={currentUser}
+            initialLat={parseOptionalNumber(schoolLat)}
+            initialLng={parseOptionalNumber(schoolLng)}
+            onConfirm={(lat, lng) => {
+              setSchoolLat(lat.toFixed(6));
+              setSchoolLng(lng.toFixed(6));
+              setShowSchoolMapPicker(false);
+            }}
+            onClose={() => setShowSchoolMapPicker(false)}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

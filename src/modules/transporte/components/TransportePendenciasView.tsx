@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MapPin,
   AlertTriangle,
@@ -42,7 +42,11 @@ import {
   findSameAddressBatchCandidates,
   findSiblingPositionSuggestions,
 } from '../utils/siblingAddressUtils';
-import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
+const TransporteLeafletMapModal = React.lazy(() =>
+  import('./TransporteLeafletMapModal').then((m) => ({
+    default: m.TransporteLeafletMapModal,
+  }))
+);
 
 interface TransportePendenciasViewProps {
   alunos: TransporteAluno[];
@@ -77,6 +81,23 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   );
   const prevAnoAtivoRef = useRef<number>(anoLetivoAtivo);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [visibleCount, setVisibleCount] = useState(30);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const deferredSearch = useDeferredValue(debouncedSearch);
+  const deferredStatusFilter = useDeferredValue(statusFilter);
+  const deferredFilterAnoLetivo = useDeferredValue(filterAnoLetivo);
+
+  useEffect(() => {
+    setVisibleCount(30);
+  }, [deferredSearch, deferredStatusFilter, deferredFilterAnoLetivo]);
   const [editingEndereco, setEditingEndereco] = useState<{
     aluno: TransporteAluno;
     endereco: TransporteEndereco;
@@ -135,9 +156,9 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
     const map = new Map<string, OutlierAuditInfo>();
     alunos.forEach((aluno) => {
       if (!aluno.ativo || !aluno.usaTransporte) return;
-      if (filterAnoLetivo !== 'todos') {
+      if (deferredFilterAnoLetivo !== 'todos') {
         const ano = normalizeAnoLetivo(aluno.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
-        if (String(ano) !== filterAnoLetivo) return;
+        if (String(ano) !== deferredFilterAnoLetivo) return;
       }
 
       const end = enderecoByAlunoId.get(aluno.id);
@@ -206,7 +227,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
       }
     });
     return map;
-  }, [alunos, enderecoByAlunoId, filterAnoLetivo, escolaCoord]);
+  }, [alunos, enderecoByAlunoId, deferredFilterAnoLetivo, escolaCoord]);
 
   const anosDisponiveis = useMemo(() => {
     const set = new Set<number>([anoLetivoAtivo]);
@@ -217,13 +238,13 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
   }, [alunos, anoLetivoAtivo]);
 
   const rows = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return alunos
       .filter((a) => {
         if (!a.ativo || !a.usaTransporte) return false;
-        if (filterAnoLetivo !== 'todos') {
+        if (deferredFilterAnoLetivo !== 'todos') {
           const ano = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
-          if (String(ano) !== filterAnoLetivo) return false;
+          if (String(ano) !== deferredFilterAnoLetivo) return false;
         }
         return true;
       })
@@ -246,10 +267,10 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         };
       })
       .filter(({ aluno, endereco, outlierInfo }) => {
-        if (statusFilter === 'pendente' && endereco.status !== 'pendente') {
+        if (deferredStatusFilter === 'pendente' && endereco.status !== 'pendente') {
           return false;
         }
-        if (statusFilter === 'fora_rmc' && !outlierInfo) {
+        if (deferredStatusFilter === 'fora_rmc' && !outlierInfo) {
           return false;
         }
         if (q) {
@@ -258,7 +279,12 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         }
         return true;
       });
-  }, [alunos, enderecoByAlunoId, outOfRmcByAlunoId, statusFilter, filterAnoLetivo, search]);
+  }, [alunos, enderecoByAlunoId, outOfRmcByAlunoId, deferredStatusFilter, deferredFilterAnoLetivo, deferredSearch]);
+
+  const visibleRows = useMemo(
+    () => rows.slice(0, visibleCount),
+    [rows, visibleCount]
+  );
 
   const handleScanOutOfRmc = () => {
     const count = outOfRmcByAlunoId.size;
@@ -820,7 +846,8 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
 
       <div className="px-1 flex items-center justify-between text-xs text-slate-500 tabular-nums">
         <span>
-          Exibindo <strong className="text-slate-800">{rows.length}</strong> registro(s) do Transporte Escolar
+          Exibindo <strong className="text-slate-800">{visibleRows.length}</strong> de{' '}
+          <strong className="text-slate-800">{rows.length}</strong> registro(s) do Transporte Escolar
           {filterAnoLetivo !== 'todos' ? ` (Ano Letivo ${filterAnoLetivo})` : ''}.
         </span>
       </div>
@@ -843,7 +870,7 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
         </div>
       ) : (
         <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200 overflow-hidden">
-          {rows.map(({ aluno, endereco, outlierInfo }) => (
+          {visibleRows.map(({ aluno, endereco, outlierInfo }) => (
             <div
               key={aluno.id}
               className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
@@ -951,6 +978,29 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
               </div>
             </div>
           ))}
+          {visibleRows.length < rows.length && (
+            <div className="px-4 py-3 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-600 tabular-nums">
+                Mostrando {visibleRows.length} de {rows.length} registros
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((prev) => prev + 30)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold text-slate-800 cursor-pointer"
+                >
+                  Mostrar mais (+{Math.min(30, rows.length - visibleRows.length)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount(rows.length)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 font-semibold text-white cursor-pointer"
+                >
+                  Mostrar todos ({rows.length})
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1122,98 +1172,102 @@ export const TransportePendenciasView: React.FC<TransportePendenciasViewProps> =
       )}
 
       {/* Mapa Interativo Leaflet + OpenStreetMap */}
-      <TransporteLeafletMapModal
-        isOpen={Boolean(mapTarget)}
-        title={
-          mapTarget
-            ? `Ajuste Manual (${
-                mapTarget.mode === 'ida'
-                  ? 'Ida'
+      {Boolean(mapTarget) && (
+        <React.Suspense fallback={null}>
+          <TransporteLeafletMapModal
+            isOpen
+            title={
+              mapTarget
+                ? `Ajuste Manual (${
+                    mapTarget.mode === 'ida'
+                      ? 'Ida'
+                      : mapTarget.mode === 'volta'
+                      ? 'Volta'
+                      : 'Principal'
+                  }) — ${mapTarget.aluno.nome}`
+                : 'Mapa'
+            }
+            subtitle={
+              mapTarget
+                ? mapTarget.mode === 'ida'
+                  ? mapTarget.aluno.enderecoIda || formatMainAddressText(mapTarget.endereco)
                   : mapTarget.mode === 'volta'
-                  ? 'Volta'
-                  : 'Principal'
-              }) — ${mapTarget.aluno.nome}`
-            : 'Mapa'
-        }
-        subtitle={
-          mapTarget
-            ? mapTarget.mode === 'ida'
-              ? mapTarget.aluno.enderecoIda || formatMainAddressText(mapTarget.endereco)
-              : mapTarget.mode === 'volta'
-              ? mapTarget.aluno.enderecoVolta || formatMainAddressText(mapTarget.endereco)
-              : `${mapTarget.endereco.logradouro || '(Sem rua)'}${
-                  mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
-                } • ${mapTarget.endereco.cidade || ''}`
-            : ''
-        }
-        defaultSearchQuery={
-          mapTarget
-            ? mapTarget.mode === 'ida' && mapTarget.aluno.enderecoIda
-              ? mapTarget.aluno.enderecoIda
-              : mapTarget.mode === 'volta' && mapTarget.aluno.enderecoVolta
-              ? mapTarget.aluno.enderecoVolta
-              : formatMainAddressText(mapTarget.endereco)
-            : ''
-        }
-        currentUser={currentUser}
-        initialLat={
-          mapTarget
-            ? (() => {
-                const rawLat =
-                  mapTarget.mode === 'ida'
-                    ? mapTarget.aluno.latIda
-                    : mapTarget.mode === 'volta'
-                    ? mapTarget.aluno.latVolta
-                    : mapTarget.endereco.lat;
-                const rawLng =
-                  mapTarget.mode === 'ida'
-                    ? mapTarget.aluno.lngIda
-                    : mapTarget.mode === 'volta'
-                    ? mapTarget.aluno.lngVolta
-                    : mapTarget.endereco.lng;
-                if (!isValidCoordPair(rawLat, rawLng)) return null;
-                return validateCoordinateInRmcPerimeter(
-                  { lat: rawLat, lng: rawLng },
-                  escolaCoord
-                ).valid
-                  ? rawLat
-                  : null;
-              })()
-            : null
-        }
-        initialLng={
-          mapTarget
-            ? (() => {
-                const rawLat =
-                  mapTarget.mode === 'ida'
-                    ? mapTarget.aluno.latIda
-                    : mapTarget.mode === 'volta'
-                    ? mapTarget.aluno.latVolta
-                    : mapTarget.endereco.lat;
-                const rawLng =
-                  mapTarget.mode === 'ida'
-                    ? mapTarget.aluno.lngIda
-                    : mapTarget.mode === 'volta'
-                    ? mapTarget.aluno.lngVolta
-                    : mapTarget.endereco.lng;
-                if (!isValidCoordPair(rawLat, rawLng)) return null;
-                return validateCoordinateInRmcPerimeter(
-                  { lat: rawLat, lng: rawLng },
-                  escolaCoord
-                ).valid
-                  ? rawLng
-                  : null;
-              })()
-            : null
-        }
-        schoolLat={config?.lat ?? null}
-        schoolLng={config?.lng ?? null}
-        isSaving={isSavingPin}
-        siblingSuggestions={mapSiblingSuggestions}
-        batchSiblings={mapBatchSiblings}
-        onConfirm={handleConfirmManualPin}
-        onClose={() => setMapTarget(null)}
-      />
+                  ? mapTarget.aluno.enderecoVolta || formatMainAddressText(mapTarget.endereco)
+                  : `${mapTarget.endereco.logradouro || '(Sem rua)'}${
+                      mapTarget.endereco.numero ? `, ${mapTarget.endereco.numero}` : ''
+                    } • ${mapTarget.endereco.cidade || ''}`
+                : ''
+            }
+            defaultSearchQuery={
+              mapTarget
+                ? mapTarget.mode === 'ida' && mapTarget.aluno.enderecoIda
+                  ? mapTarget.aluno.enderecoIda
+                  : mapTarget.mode === 'volta' && mapTarget.aluno.enderecoVolta
+                  ? mapTarget.aluno.enderecoVolta
+                  : formatMainAddressText(mapTarget.endereco)
+                : ''
+            }
+            currentUser={currentUser}
+            initialLat={
+              mapTarget
+                ? (() => {
+                    const rawLat =
+                      mapTarget.mode === 'ida'
+                        ? mapTarget.aluno.latIda
+                        : mapTarget.mode === 'volta'
+                        ? mapTarget.aluno.latVolta
+                        : mapTarget.endereco.lat;
+                    const rawLng =
+                      mapTarget.mode === 'ida'
+                        ? mapTarget.aluno.lngIda
+                        : mapTarget.mode === 'volta'
+                        ? mapTarget.aluno.lngVolta
+                        : mapTarget.endereco.lng;
+                    if (!isValidCoordPair(rawLat, rawLng)) return null;
+                    return validateCoordinateInRmcPerimeter(
+                      { lat: rawLat, lng: rawLng },
+                      escolaCoord
+                    ).valid
+                      ? rawLat
+                      : null;
+                  })()
+                : null
+            }
+            initialLng={
+              mapTarget
+                ? (() => {
+                    const rawLat =
+                      mapTarget.mode === 'ida'
+                        ? mapTarget.aluno.latIda
+                        : mapTarget.mode === 'volta'
+                        ? mapTarget.aluno.latVolta
+                        : mapTarget.endereco.lat;
+                    const rawLng =
+                      mapTarget.mode === 'ida'
+                        ? mapTarget.aluno.lngIda
+                        : mapTarget.mode === 'volta'
+                        ? mapTarget.aluno.lngVolta
+                        : mapTarget.endereco.lng;
+                    if (!isValidCoordPair(rawLat, rawLng)) return null;
+                    return validateCoordinateInRmcPerimeter(
+                      { lat: rawLat, lng: rawLng },
+                      escolaCoord
+                    ).valid
+                      ? rawLng
+                      : null;
+                  })()
+                : null
+            }
+            schoolLat={config?.lat ?? null}
+            schoolLng={config?.lng ?? null}
+            isSaving={isSavingPin}
+            siblingSuggestions={mapSiblingSuggestions}
+            batchSiblings={mapBatchSiblings}
+            onConfirm={handleConfirmManualPin}
+            onClose={() => setMapTarget(null)}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

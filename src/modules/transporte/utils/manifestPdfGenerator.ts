@@ -1,5 +1,4 @@
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import {
   TransporteRota,
   TransporteRotaParada,
@@ -12,6 +11,7 @@ import {
   classifyReturnTripKind,
   normalizeAnoLetivo,
 } from './viagensDefaults';
+import { mergeSobeDesceParadasForDisplay } from '../server/routeOptimizer';
 
 export interface RotaFleetDisplay {
   prefixo: string;
@@ -19,6 +19,7 @@ export interface RotaFleetDisplay {
   motorista: string;
   capacidade: number;
   identificacao: string;
+  regiao: string;
 }
 
 export function resolveRotaFleetDisplay(
@@ -46,6 +47,7 @@ export function resolveRotaFleetDisplay(
   const identificacao =
     String(rota.veiculoIdentificacao || veic?.identificacao || '').trim() ||
     (prefixo ? `Carro ${prefixo}` : 'Veículo');
+  const regiao = String(rota.regiaoRota || veic?.regiaoRota || '').trim();
 
   return {
     prefixo,
@@ -53,6 +55,7 @@ export function resolveRotaFleetDisplay(
     motorista,
     capacidade,
     identificacao,
+    regiao,
   };
 }
 
@@ -131,29 +134,69 @@ function formatOriginLabel(
   return 'Principal';
 }
 
-function getAutoTableRunner(): (doc: jsPDF, options: Record<string, unknown>) => void {
-  return ((autoTable as unknown as { default?: unknown }).default ||
-    autoTable) as (doc: jsPDF, options: Record<string, unknown>) => void;
+export type AutoTableRunner = (
+  doc: jsPDF,
+  options: Record<string, unknown>
+) => void;
+
+let pdfLibsPromise: Promise<{
+  JsPdfCtor: typeof jsPDF;
+  runAutoTable: AutoTableRunner;
+}> | null = null;
+
+async function loadPdfLibraries(): Promise<{
+  JsPdfCtor: typeof jsPDF;
+  runAutoTable: AutoTableRunner;
+}> {
+  if (!pdfLibsPromise) {
+    pdfLibsPromise = Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ]).then(([jspdfMod, autoTableMod]) => {
+      const modAny = jspdfMod as unknown as {
+        jsPDF?: typeof jsPDF;
+        default?:
+          | typeof jsPDF
+          | { jsPDF?: typeof jsPDF; default?: typeof jsPDF };
+      };
+      const defaultVal = modAny.default as
+        | (typeof jsPDF & { jsPDF?: typeof jsPDF; default?: typeof jsPDF })
+        | undefined;
+      const JsPdfCtor =
+        (typeof modAny.jsPDF === 'function' && modAny.jsPDF) ||
+        (typeof defaultVal === 'function' && defaultVal) ||
+        (typeof defaultVal?.jsPDF === 'function' && defaultVal.jsPDF) ||
+        (typeof defaultVal?.default === 'function' && defaultVal.default) ||
+        (jspdfMod as unknown as typeof jsPDF);
+
+      const autoTableAny = autoTableMod as unknown as {
+        default?: AutoTableRunner | { default?: AutoTableRunner };
+      };
+      const runAutoTable =
+        (typeof autoTableAny.default === 'function' && autoTableAny.default) ||
+        (typeof (
+          autoTableAny.default as { default?: AutoTableRunner } | undefined
+        )?.default === 'function' &&
+          (autoTableAny.default as { default: AutoTableRunner }).default) ||
+        (autoTableMod as unknown as AutoTableRunner);
+
+      return { JsPdfCtor, runAutoTable };
+    });
+  }
+  return pdfLibsPromise;
 }
 
-function createLandscapeA4Pdf(): jsPDF {
-  const mod = jsPDF as unknown as {
-    jsPDF?: typeof jsPDF;
-    default?: typeof jsPDF;
-  };
-  const Ctor =
-    typeof jsPDF === 'function'
-      ? jsPDF
-      : typeof mod?.jsPDF === 'function'
-      ? mod.jsPDF
-      : typeof mod?.default === 'function'
-      ? mod.default
-      : jsPDF;
-  return new Ctor({
+export async function createLandscapeA4PdfWithAutoTable(): Promise<{
+  doc: jsPDF;
+  runAutoTable: AutoTableRunner;
+}> {
+  const { JsPdfCtor, runAutoTable } = await loadPdfLibraries();
+  const doc = new JsPdfCtor({
     orientation: 'landscape',
     unit: 'mm',
     format: 'a4',
   });
+  return { doc, runAutoTable };
 }
 
 function resolveTripScheduleLabel(
@@ -183,19 +226,22 @@ function resolveTripScheduleLabel(
   return 'Horário conforme rotas';
 }
 
-export function appendTripCoverPageToPdf(
+interface TripCoverPageParams {
+  viagem: Pick<
+    TransporteViagem,
+    'id' | 'nome' | 'sentido' | 'horarioLimiteChegada' | 'horarioSaidaEscola'
+  >;
+  anoLetivo: number;
+  rotas: TransporteRota[];
+  veiculoById?: Map<string, TransporteVeiculo>;
+  escolaEndereco?: string | null;
+  packageSubtitle?: string;
+}
+
+function renderTripCoverPageToPdf(
   doc: jsPDF,
-  params: {
-    viagem: Pick<
-      TransporteViagem,
-      'id' | 'nome' | 'sentido' | 'horarioLimiteChegada' | 'horarioSaidaEscola'
-    >;
-    anoLetivo: number;
-    rotas: TransporteRota[];
-    veiculoById?: Map<string, TransporteVeiculo>;
-    escolaEndereco?: string | null;
-    packageSubtitle?: string;
-  }
+  runAutoTable: AutoTableRunner,
+  params: TripCoverPageParams
 ): void {
   const {
     viagem,
@@ -207,7 +253,6 @@ export function appendTripCoverPageToPdf(
   } = params;
   const sortedRotas = sortRoutesByCarroPrefix(rotas, veiculoById);
   const pageW = doc.internal.pageSize.getWidth();
-  const runAutoTable = getAutoTableRunner();
 
   const totalAlunos = sortedRotas.reduce((sum, r) => sum + r.totalAlunos, 0);
   const totalCapacidade = sortedRotas.reduce(
@@ -306,11 +351,18 @@ export function appendTripCoverPageToPdf(
 
   const rows = sortedRotas.map((r) => {
     const fleet = resolveRotaFleetDisplay(r, veiculoById);
+    const carroLabel = `${fleet.prefixo || fleet.identificacao}${
+      r.usaVeiculoReserva ? ' (Reserva)' : ''
+    }`;
+    const ocupacaoLabel =
+      r.sobeDesceAtivo && typeof r.sobeDesceLotacaoPico === 'number'
+        ? `${r.totalAlunos}/${fleet.capacidade} (Pico ${r.sobeDesceLotacaoPico})`
+        : `${r.totalAlunos}/${fleet.capacidade}`;
     return [
-      fleet.prefixo || fleet.identificacao,
+      carroLabel,
       fleet.placa,
       fleet.motorista,
-      `${r.totalAlunos}/${fleet.capacidade}`,
+      ocupacaoLabel,
       `${r.distanciaTotalKm.toFixed(1)} km`,
       `${r.horarioSaidaPrevisto} / ${r.horarioChegadaPrevisto}`,
     ];
@@ -352,15 +404,28 @@ export function appendTripCoverPageToPdf(
   });
 }
 
-export function appendDriverManifestPageToPdf(
+export async function appendTripCoverPageToPdf(
   doc: jsPDF,
+  params: TripCoverPageParams
+): Promise<void> {
+  const { runAutoTable } = await loadPdfLibraries();
+  renderTripCoverPageToPdf(doc, runAutoTable, params);
+}
+
+function renderDriverManifestPageToPdf(
+  doc: jsPDF,
+  runAutoTable: AutoTableRunner,
   rota: TransporteRota,
-  veiculoById?: Map<string, TransporteVeiculo>
+  veiculoById?: Map<string, TransporteVeiculo>,
+  partnerRota?: TransporteRota | null
 ): void {
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
   const fleet = resolveRotaFleetDisplay(rota, veiculoById);
-  const runAutoTable = getAutoTableRunner();
+  const timeline =
+    rota.sobeDesceAtivo && partnerRota && partnerRota.paradas.length > 0
+      ? mergeSobeDesceParadasForDisplay(rota, partnerRota)
+      : null;
 
   // Cabeçalho escuro oficial
   doc.setFillColor(15, 23, 42);
@@ -375,12 +440,18 @@ export function appendDriverManifestPageToPdf(
   );
   doc.setFontSize(9.2);
   doc.setFont('helvetica', 'normal');
+  const tripHeaderLabel = timeline?.isCombined
+    ? `Circuito Sobe-Desce 12h/13h (${rota.viagemNome} + ${partnerRota!.viagemNome})`
+    : `${rota.viagemNome} (${
+        rota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'
+      })`;
+  const vehicleKindLabel = `${rota.veiculoTipo === 'ônibus' ? 'Ônibus' : 'Van'}${
+    rota.usaVeiculoReserva ? ' [Reserva]' : ''
+  }`;
   doc.text(
-    `Viagem: ${rota.viagemNome} (${
-      rota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'
-    })   |   Tipo: ${
-      rota.veiculoTipo === 'ônibus' ? 'Ônibus' : 'Van'
-    }   |   Status: ${rota.status === 'confirmada' ? 'Confirmada' : 'Rascunho'}`,
+    `Viagem: ${tripHeaderLabel}   |   Tipo: ${vehicleKindLabel}   |   Status: ${
+      rota.status === 'confirmada' ? 'Confirmada' : 'Rascunho'
+    }`,
     14,
     16.5
   );
@@ -392,7 +463,9 @@ export function appendDriverManifestPageToPdf(
   const highlights = [
     {
       label: 'CARRO (PREFIXO)',
-      value: fleet.prefixo ? `Carro ${fleet.prefixo}` : fleet.identificacao,
+      value: `${fleet.prefixo ? `Carro ${fleet.prefixo}` : fleet.identificacao}${
+        rota.usaVeiculoReserva ? ' (Reserva)' : ''
+      }`,
     },
     {
       label: 'PLACA',
@@ -405,8 +478,12 @@ export function appendDriverManifestPageToPdf(
       }`,
     },
     {
-      label: 'CAPACIDADE / OCUPAÇÃO',
-      value: `${fleet.capacidade}/${rota.totalAlunos} lugares`,
+      label: timeline?.isCombined
+        ? 'CAPACIDADE / PICO SOBE-DESCE'
+        : 'CAPACIDADE / OCUPAÇÃO',
+      value: timeline?.isCombined
+        ? `${fleet.capacidade} lug. (Pico ${timeline.peakOnboard} · ${timeline.totalDesembarques}↓/${timeline.totalEmbarques}↑)`
+        : `${fleet.capacidade}/${rota.totalAlunos} lugares`,
     },
   ];
 
@@ -423,45 +500,69 @@ export function appendDriverManifestPageToPdf(
     doc.text(item.label, x + 3, stripY + 4.5);
 
     doc.setTextColor(15, 23, 42);
-    doc.setFontSize(11);
+    doc.setFontSize(timeline?.isCombined && idx === 3 ? 9.5 : 11);
     doc.setFont('helvetica', 'bold');
     doc.text(item.value, x + 3, stripY + 11.2, { maxWidth: cardW - 6 });
   });
 
-  // Linha complementar de horário, distância, data e colégio (sem campo Monitor)
+  // Linha complementar de horário, distância, data, região e colégio (sem campo Monitor)
+  const displaySaida = timeline?.horarioSaidaPrevisto || rota.horarioSaidaPrevisto;
+  const displayChegada =
+    timeline?.horarioChegadaPrevisto || rota.horarioChegadaPrevisto;
+  const displayDist = timeline?.distanciaTotalKm ?? rota.distanciaTotalKm;
+  const displayTempo = timeline?.tempoEstimadoMin ?? rota.tempoEstimadoMin;
+
   doc.setTextColor(51, 65, 85);
   doc.setFontSize(8.4);
   doc.setFont('helvetica', 'normal');
   doc.text(
-    `Horário Previsto: ${rota.horarioSaidaPrevisto} às ${rota.horarioChegadaPrevisto} (${rota.tempoEstimadoMin} min)   |   Distância: ${rota.distanciaTotalKm.toFixed(
+    `Horário Previsto: ${displaySaida} às ${displayChegada} (${displayTempo} min)   |   Distância: ${displayDist.toFixed(
       1
     )} km   |   Data: ____/____/______`,
     14,
     43.5
   );
   doc.text(
-    `Colégio: ${
+    `${fleet.regiao ? `Região: ${fleet.regiao}   |   ` : ''}Colégio: ${
       rota.escolaEndereco || `${rota.escolaLat}, ${rota.escolaLng}`
     }`,
     14,
     48.2
   );
 
-  const rows = rota.paradas.map((p) => [
-    String(p.ordem),
-    p.horarioPrevisto,
-    p.alunoNome,
-    p.turma,
-    `${p.enderecoTexto} [${formatOriginLabel(p.origemCoordenada)}]`,
-    p.responsavelNome
-      ? `${p.responsavelNome}${
-          p.responsavelTelefone ? ` (${p.responsavelTelefone})` : ''
-        }`
-      : p.responsavelTelefone || '—',
-    '[   ]',
-    '[   ]',
-    '[   ]',
-  ]);
+  const rows = timeline?.isCombined
+    ? timeline.paradas.map((p, idx) => [
+        String(p.sobeDesceOrdem ?? idx + 1),
+        p.horarioPrevisto,
+        p.alunoNome,
+        p.turma,
+        `${p.enderecoTexto} [${
+          p.acaoEfetiva === 'desembarque' ? 'DESCE 12h' : 'SOBE 13h'
+        } · Lot.: ${p.lotacaoAposEfetiva}/${fleet.capacidade}]`,
+        p.responsavelNome
+          ? `${p.responsavelNome}${
+              p.responsavelTelefone ? ` (${p.responsavelTelefone})` : ''
+            }`
+          : p.responsavelTelefone || '—',
+        '[   ]',
+        '[   ]',
+        '[   ]',
+      ])
+    : rota.paradas.map((p) => [
+        String(p.ordem),
+        p.horarioPrevisto,
+        p.alunoNome,
+        p.turma,
+        `${p.enderecoTexto} [${formatOriginLabel(p.origemCoordenada)}]`,
+        p.responsavelNome
+          ? `${p.responsavelNome}${
+              p.responsavelTelefone ? ` (${p.responsavelTelefone})` : ''
+            }`
+          : p.responsavelTelefone || '—',
+        '[   ]',
+        '[   ]',
+        '[   ]',
+      ]);
 
   runAutoTable(doc, {
     startY: 51.5,
@@ -552,16 +653,27 @@ export function appendDriverManifestPageToPdf(
   );
 }
 
-export function buildSingleManifestPdfDocument(
+export async function appendDriverManifestPageToPdf(
+  doc: jsPDF,
   rota: TransporteRota,
-  veiculoById?: Map<string, TransporteVeiculo>
-): jsPDF {
-  const doc = createLandscapeA4Pdf();
-  appendDriverManifestPageToPdf(doc, rota, veiculoById);
+  veiculoById?: Map<string, TransporteVeiculo>,
+  partnerRota?: TransporteRota | null
+): Promise<void> {
+  const { runAutoTable } = await loadPdfLibraries();
+  renderDriverManifestPageToPdf(doc, runAutoTable, rota, veiculoById, partnerRota);
+}
+
+export async function buildSingleManifestPdfDocument(
+  rota: TransporteRota,
+  veiculoById?: Map<string, TransporteVeiculo>,
+  partnerRota?: TransporteRota | null
+): Promise<jsPDF> {
+  const { doc, runAutoTable } = await createLandscapeA4PdfWithAutoTable();
+  renderDriverManifestPageToPdf(doc, runAutoTable, rota, veiculoById, partnerRota);
   return doc;
 }
 
-export function buildTripCompleteBookletPdf(params: {
+export async function buildTripCompleteBookletPdf(params: {
   viagem: Pick<
     TransporteViagem,
     'id' | 'nome' | 'sentido' | 'horarioLimiteChegada' | 'horarioSaidaEscola'
@@ -570,17 +682,25 @@ export function buildTripCompleteBookletPdf(params: {
   rotas: TransporteRota[];
   veiculoById?: Map<string, TransporteVeiculo>;
   escolaEndereco?: string | null;
-}): { doc: jsPDF; fileName: string; vehicleCount: number } {
-  const { viagem, anoLetivo, rotas, veiculoById, escolaEndereco } = params;
+  partnerRotasByVehicleId?: Map<string, TransporteRota>;
+}): Promise<{ doc: jsPDF; fileName: string; vehicleCount: number }> {
+  const {
+    viagem,
+    anoLetivo,
+    rotas,
+    veiculoById,
+    escolaEndereco,
+    partnerRotasByVehicleId,
+  } = params;
   const sortedRotas = sortRoutesByCarroPrefix(rotas, veiculoById);
   if (sortedRotas.length === 0) {
     throw new Error('Não há rotas geradas para esta viagem.');
   }
 
-  const doc = createLandscapeA4Pdf();
+  const { doc, runAutoTable } = await createLandscapeA4PdfWithAutoTable();
 
   // Página 1: Folha de Rosto / Capa da Viagem
-  appendTripCoverPageToPdf(doc, {
+  renderTripCoverPageToPdf(doc, runAutoTable, {
     viagem,
     anoLetivo,
     rotas: sortedRotas,
@@ -591,7 +711,8 @@ export function buildTripCompleteBookletPdf(params: {
   // Páginas seguintes: Folha de Bordo Individual por Motorista
   sortedRotas.forEach((rota) => {
     doc.addPage();
-    appendDriverManifestPageToPdf(doc, rota, veiculoById);
+    const partnerRota = partnerRotasByVehicleId?.get(rota.veiculoId) || null;
+    renderDriverManifestPageToPdf(doc, runAutoTable, rota, veiculoById, partnerRota);
   });
 
   return {
@@ -688,18 +809,18 @@ export function groupTripsWithRoutesForDayPackage(params: {
   return result;
 }
 
-export function buildFullDayCompletePackagePdf(params: {
+export async function buildFullDayCompletePackagePdf(params: {
   viagens: TransporteViagem[];
   rotas: TransporteRota[];
   anoLetivo: number;
   veiculoById?: Map<string, TransporteVeiculo>;
   escolaEndereco?: string | null;
-}): {
+}): Promise<{
   doc: jsPDF;
   fileName: string;
   tripCount: number;
   totalDriverSheets: number;
-} {
+}> {
   const { viagens, rotas, anoLetivo, veiculoById, escolaEndereco } = params;
   const groups = groupTripsWithRoutesForDayPackage({
     viagens,
@@ -714,7 +835,7 @@ export function buildFullDayCompletePackagePdf(params: {
     );
   }
 
-  const doc = createLandscapeA4Pdf();
+  const { doc, runAutoTable } = await createLandscapeA4PdfWithAutoTable();
 
   let totalDriverSheets = 0;
 
@@ -723,7 +844,7 @@ export function buildFullDayCompletePackagePdf(params: {
       doc.addPage();
     }
 
-    appendTripCoverPageToPdf(doc, {
+    renderTripCoverPageToPdf(doc, runAutoTable, {
       viagem: group.viagem,
       anoLetivo,
       rotas: group.rotas,
@@ -735,7 +856,21 @@ export function buildFullDayCompletePackagePdf(params: {
 
     group.rotas.forEach((rota) => {
       doc.addPage();
-      appendDriverManifestPageToPdf(doc, rota, veiculoById);
+      const partnerRota = rota.sobeDesceParceiraViagemId
+        ? rotas.find(
+            (r2) =>
+              r2.viagemId === rota.sobeDesceParceiraViagemId &&
+              r2.veiculoId === rota.veiculoId &&
+              normalizeAnoLetivo(r2.anoLetivo, anoLetivo) === anoLetivo
+          ) || null
+        : null;
+      renderDriverManifestPageToPdf(
+        doc,
+        runAutoTable,
+        rota,
+        veiculoById,
+        partnerRota
+      );
       totalDriverSheets += 1;
     });
   });

@@ -77,7 +77,7 @@ function makeRoute(params: {
   };
 }
 
-function runManifestPdfGeneratorTests() {
+async function runManifestPdfGeneratorTests() {
   const veiculos = new Map<string, TransporteVeiculo>([
     [
       'frota_real_1005',
@@ -176,7 +176,7 @@ function runManifestPdfGeneratorTests() {
   assert.equal(buildDayPackageFileName(2027), 'Pacote_Completo_Dia_2027.pdf');
 
   // 3. Folha individual gera PDF válido (1 página) com cabeçalho e assinaturas atualizados
-  const singleDoc = buildSingleManifestPdfDocument(r1005, veiculos);
+  const singleDoc = await buildSingleManifestPdfDocument(r1005, veiculos);
   assert.equal(singleDoc.getNumberOfPages(), 1);
   const singleOut = singleDoc.output('arraybuffer');
   assert.ok(singleOut.byteLength > 1000);
@@ -192,7 +192,7 @@ function runManifestPdfGeneratorTests() {
   const viagemIdaManha = DEFAULT_TRANSPORTE_VIAGENS.find(
     (v) => v.id === 'viagem_ida_manha'
   )!;
-  const booklet = buildTripCompleteBookletPdf({
+  const booklet = await buildTripCompleteBookletPdf({
     viagem: viagemIdaManha,
     anoLetivo: 2027,
     rotas: [r2012, r1005, r1013],
@@ -252,7 +252,7 @@ function runManifestPdfGeneratorTests() {
     ['viagem_ida_manha', 'viagem_volta_1200', 'viagem_volta_1800']
   );
 
-  const dayPkg = buildFullDayCompletePackagePdf({
+  const dayPkg = await buildFullDayCompletePackagePdf({
     viagens: DEFAULT_TRANSPORTE_VIAGENS,
     rotas: [rVolta18, r2012, rVolta12, r1005, r1013, rOutroAno],
     anoLetivo: 2027,
@@ -265,9 +265,112 @@ function runManifestPdfGeneratorTests() {
   // 3 capas + 5 folhas individuais = 8 páginas
   assert.equal(dayPkg.doc.getNumberOfPages(), 8);
 
+  // 6. Folha de Bordo unificada Sobe-Desce (12:00 + 13:00) e veículo reserva
+  const rSobeDesceVolta: TransporteRota = {
+    ...makeRoute({
+      id: 'r_sd_v12_1013',
+      viagemId: 'viagem_volta_1200',
+      viagemNome: 'Volta das 12:00',
+      sentido: 'volta',
+      carro: '1013',
+      placa: 'DBB4458',
+      motorista: 'AFONSO',
+      capacidade: 15,
+      alunosCount: 2,
+    }),
+    usaVeiculoReserva: true,
+    sobeDesceAtivo: true,
+    sobeDesceParceiraViagemId: 'viagem_ida_1200',
+    sobeDesceTotalDesembarques: 2,
+    sobeDesceTotalEmbarques: 2,
+    sobeDesceLotacaoPico: 3,
+    paradas: [
+      {
+        ...rVolta12.paradas[0],
+        sobeDesceAcao: 'desembarque',
+        sobeDesceOrdem: 1,
+        sobeDesceLotacaoApos: 1,
+        horarioPrevisto: '12:08',
+      },
+      {
+        ...rVolta12.paradas[1],
+        sobeDesceAcao: 'desembarque',
+        sobeDesceOrdem: 3,
+        sobeDesceLotacaoApos: 1,
+        horarioPrevisto: '12:18',
+      },
+    ],
+  };
+
+  const rSobeDesceIda: TransporteRota = {
+    ...makeRoute({
+      id: 'r_sd_i12_1013',
+      viagemId: 'viagem_ida_1200',
+      viagemNome: 'Ida das 12:00',
+      sentido: 'ida',
+      carro: '1013',
+      placa: 'DBB4458',
+      motorista: 'AFONSO',
+      capacidade: 15,
+      alunosCount: 2,
+    }),
+    usaVeiculoReserva: true,
+    sobeDesceAtivo: true,
+    sobeDesceParceiraViagemId: 'viagem_volta_1200',
+    sobeDesceTotalDesembarques: 2,
+    sobeDesceTotalEmbarques: 2,
+    sobeDesceLotacaoPico: 3,
+    paradas: [
+      {
+        ...r1013.paradas[0],
+        alunoId: 'sd_pick_1',
+        alunoNome: 'Aluno Tarde 1',
+        sobeDesceAcao: 'embarque',
+        sobeDesceOrdem: 2,
+        sobeDesceLotacaoApos: 2,
+        horarioPrevisto: '12:13',
+      },
+      {
+        ...r1013.paradas[1],
+        alunoId: 'sd_pick_2',
+        alunoNome: 'Aluno Tarde 2',
+        sobeDesceAcao: 'embarque',
+        sobeDesceOrdem: 4,
+        sobeDesceLotacaoApos: 2,
+        horarioPrevisto: '12:24',
+      },
+    ],
+  };
+
+  const sdSingleDoc = await buildSingleManifestPdfDocument(
+    rSobeDesceVolta,
+    veiculos,
+    rSobeDesceIda
+  );
+  assert.equal(sdSingleDoc.getNumberOfPages(), 1);
+  const sdPdfText = new TextDecoder('latin1').decode(
+    new Uint8Array(sdSingleDoc.output('arraybuffer'))
+  );
+  assert.ok(sdPdfText.includes('DESCE 12h'));
+  assert.ok(sdPdfText.includes('SOBE 13h'));
+  assert.ok(sdPdfText.includes('[Reserva]'));
+
+  const sdBooklet = await buildTripCompleteBookletPdf({
+    viagem: DEFAULT_TRANSPORTE_VIAGENS.find((v) => v.id === 'viagem_volta_1200')!,
+    anoLetivo: 2027,
+    rotas: [rSobeDesceVolta],
+    veiculoById: veiculos,
+    escolaEndereco: 'Colégio Crescer — Campinas/SP',
+    partnerRotasByVehicleId: new Map([['frota_real_1013', rSobeDesceIda]]),
+  });
+  assert.equal(sdBooklet.doc.getNumberOfPages(), 2);
+
   console.log(
-    '✓ Testes de geração em lote de Folhas de Bordo (Capa + Motoristas + Pacote do Dia) aprovados!'
+    '✓ Testes de geração em lote de Folhas de Bordo (Capa + Motoristas + Pacote do Dia + Sobe-Desce) aprovados!'
   );
 }
 
-runManifestPdfGeneratorTests();
+void runManifestPdfGeneratorTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -6,6 +6,8 @@ export type TransporteVeiculoTipo = 'van' | 'ônibus';
 
 export type TransporteViagemSentido = 'ida' | 'volta';
 
+export type TransporteRoteirizacaoModo = 'radial' | 'regional_circular';
+
 export type TransporteEnderecoPrecisao =
   | 'exata'
   | 'condominio'
@@ -66,6 +68,7 @@ export interface TransporteVeiculo {
   capacidade: number;
   condutorNome: string;
   condutorTelefone: string;
+  regiaoRota?: string;
   monitorNome?: string;
   monitorTelefone?: string;
   ativo: boolean;
@@ -227,6 +230,9 @@ export interface TransporteRotaParada {
   idaCondutorNome?: string | null;
   manteveVeiculoIda?: boolean | null;
   motivoRealocacaoVolta?: string | null;
+  sobeDesceAcao?: 'desembarque' | 'embarque' | null;
+  sobeDesceOrdem?: number | null;
+  sobeDesceLotacaoApos?: number | null;
 }
 
 export interface TransporteRotaExcedente {
@@ -272,10 +278,18 @@ export interface TransporteRota {
   veiculoCapacidade: number;
   condutorNome: string;
   condutorTelefone: string;
+  regiaoRota?: string | null;
+  modoRoteirizacao?: TransporteRoteirizacaoModo;
   monitorNome?: string | null;
   monitorTelefone?: string | null;
   corHex: string;
   status: TransporteRotaStatus;
+  usaVeiculoReserva?: boolean;
+  sobeDesceAtivo?: boolean;
+  sobeDesceParceiraViagemId?: string | null;
+  sobeDesceTotalDesembarques?: number | null;
+  sobeDesceTotalEmbarques?: number | null;
+  sobeDesceLotacaoPico?: number | null;
   horarioSaidaPrevisto: string;
   horarioChegadaPrevisto: string;
   escolaLat: number;
@@ -305,6 +319,8 @@ export interface RoteirizacaoOptimizeRequest {
     tempoParadaPorAlunoMin?: number | null;
     tempoMaximoAlunoNoVeiculoMin?: number | null;
   };
+  modoRoteirizacao?: TransporteRoteirizacaoModo;
+  integrarSobeDesce1200?: boolean;
   rotasTravadas?: TransporteRota[];
   rotasIda?: TransporteRota[];
   allViagens?: TransporteViagem[];
@@ -318,5 +334,20 @@ export interface RoteirizacaoOptimizeResponse {
   totalElegiveis: number;
   totalAlocados: number;
   capacidadeTotalFrota: number;
+  viagemParceiraId?: string | null;
+  viagemParceiraNome?: string | null;
+  rotasSobeDesceParceira?: TransporteRota[];
+  excedentesParceira?: TransporteRotaExcedente[];
+  semCoordenadasParceira?: TransporteRotaSemCoordenada[];
+  outliersBloqueadosParceira?: TransporteRotaOutlier[];
+  totalElegiveisParceira?: number;
+  totalAlocadosParceira?: number;
+  reservasAcionados?: Array<{
+    veiculoId: string;
+    identificacao: string;
+    placa?: string | null;
+    capacidade: number;
+  }>;
+  onibusExcluidos1800?: number;
 }
 

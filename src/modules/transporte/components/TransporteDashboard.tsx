@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   MapPin,
@@ -36,6 +36,16 @@ export type TransporteSubTab =
   | 'roteirizacao'
   | 'config';
 
+export interface TransporteLoadingCollections {
+  config?: boolean;
+  viagens?: boolean;
+  veiculos?: boolean;
+  alunos?: boolean;
+  enderecos?: boolean;
+  rotas?: boolean;
+  auditoria?: boolean;
+}
+
 interface TransporteDashboardProps {
   alunos: TransporteAluno[];
   enderecos: TransporteEndereco[];
@@ -43,6 +53,7 @@ interface TransporteDashboardProps {
   viagens: TransporteViagem[];
   config: TransporteConfig | null;
   auditoria: TransporteAuditoria[];
+  loadingCollections?: TransporteLoadingCollections;
   onNavigate: (tab: TransporteSubTab) => void;
 }
 
@@ -53,12 +64,14 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
   viagens,
   config,
   auditoria,
+  loadingCollections,
   onNavigate,
 }) => {
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
   const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
     String(anoLetivoAtivo)
   );
+  const deferredFilterAno = useDeferredValue(filterAnoLetivo);
   const prevAnoAtivoRef = useRef<number>(anoLetivoAtivo);
 
   useEffect(() => {
@@ -79,50 +92,89 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
   }, [alunos, anoLetivoAtivo]);
 
   const alunosDoAno = useMemo(() => {
-    if (filterAnoLetivo === 'todos') return alunos;
+    if (deferredFilterAno === 'todos') return alunos;
     return alunos.filter(
       (a) =>
         String(normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE)) ===
-        filterAnoLetivo
+        deferredFilterAno
     );
-  }, [alunos, filterAnoLetivo]);
+  }, [alunos, deferredFilterAno]);
 
-  const activeAlunos = alunosDoAno.filter((a) => a.ativo && a.usaTransporte);
-  const activeAlunoIds = new Set(activeAlunos.map((a) => a.id));
-
-  const enderecosAtivos = enderecos.filter((e) => activeAlunoIds.has(e.alunoId));
-  const localizadosCount = enderecosAtivos.filter(
-    (e) => e.status === 'localizado' || e.status === 'ajustado_manual'
-  ).length;
-  const pendentesCount = activeAlunos.length - localizadosCount;
-
-  const activeVeiculos = veiculos.filter((v) => v.ativo);
-  const reserveVeiculosCount = veiculos.filter(
-    (v) => !v.ativo && v.statusOperacional === 'reserva'
-  ).length;
-  const capacidadePorViagem = activeVeiculos.reduce(
-    (sum, v) => sum + (Number(v.capacidade) || 0),
-    0
+  const activeAlunos = useMemo(
+    () => alunosDoAno.filter((a) => a.ativo && a.usaTransporte),
+    [alunosDoAno]
   );
 
-  const viagensSummary = viagens.map((viagem) => {
-    const alunosVinculados = activeAlunos.filter((a) =>
-      evaluateStudentTripEligibility(a, viagem, viagens).eligible
-    ).length;
-    const saldoVagas = capacidadePorViagem - alunosVinculados;
-    const horario =
-      viagem.sentido === 'ida'
-        ? viagem.horarioLimiteChegada
-        : viagem.horarioSaidaEscola;
-
+  const { localizadosCount, pendentesCount } = useMemo(() => {
+    const activeAlunoIds = new Set(activeAlunos.map((a) => a.id));
+    let localizados = 0;
+    for (let i = 0; i < enderecos.length; i++) {
+      const e = enderecos[i];
+      if (!activeAlunoIds.has(e.alunoId)) continue;
+      if (e.status === 'localizado' || e.status === 'ajustado_manual') {
+        localizados += 1;
+      }
+    }
     return {
-      ...viagem,
-      alunosVinculados,
-      saldoVagas,
-      horario,
-      regraResumo: getTripEligibilityRuleDescription(viagem),
+      localizadosCount: localizados,
+      pendentesCount: activeAlunos.length - localizados,
     };
-  });
+  }, [activeAlunos, enderecos]);
+
+  const { activeVeiculos, reserveVeiculosCount, capacidadePorViagem } = useMemo(() => {
+    const ativos: TransporteVeiculo[] = [];
+    let reservas = 0;
+    let capacidade = 0;
+    for (let i = 0; i < veiculos.length; i++) {
+      const v = veiculos[i];
+      if (v.ativo) {
+        ativos.push(v);
+        capacidade += Number(v.capacidade) || 0;
+      } else if (v.statusOperacional === 'reserva') {
+        reservas += 1;
+      }
+    }
+    return {
+      activeVeiculos: ativos,
+      reserveVeiculosCount: reservas,
+      capacidadePorViagem: capacidade,
+    };
+  }, [veiculos]);
+
+  const viagensSummary = useMemo(() => {
+    const countsByViagemId = new Map<string, number>();
+    viagens.forEach((v) => countsByViagemId.set(v.id, 0));
+
+    for (let i = 0; i < activeAlunos.length; i++) {
+      const aluno = activeAlunos[i];
+      for (let j = 0; j < viagens.length; j++) {
+        const viagem = viagens[j];
+        if (evaluateStudentTripEligibility(aluno, viagem, viagens).eligible) {
+          countsByViagemId.set(
+            viagem.id,
+            (countsByViagemId.get(viagem.id) || 0) + 1
+          );
+        }
+      }
+    }
+
+    return viagens.map((viagem) => {
+      const alunosVinculados = countsByViagemId.get(viagem.id) || 0;
+      const saldoVagas = capacidadePorViagem - alunosVinculados;
+      const horario =
+        viagem.sentido === 'ida'
+          ? viagem.horarioLimiteChegada
+          : viagem.horarioSaidaEscola;
+
+      return {
+        ...viagem,
+        alunosVinculados,
+        saldoVagas,
+        horario,
+        regraResumo: getTripEligibilityRuleDescription(viagem),
+      };
+    });
+  }, [viagens, activeAlunos, capacidadePorViagem]);
 
   const escolaConfigurada = Boolean(
     config &&
@@ -174,9 +226,13 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
             <Users className="w-4 h-4 text-indigo-600" />
           </div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-extrabold text-slate-900 tabular-nums">
-              {activeAlunos.length}
-            </span>
+            {loadingCollections?.alunos && alunos.length === 0 ? (
+              <div className="h-8 w-16 bg-slate-200 rounded animate-pulse" />
+            ) : (
+              <span className="text-2xl font-extrabold text-slate-900 tabular-nums">
+                {activeAlunos.length}
+              </span>
+            )}
             <span className="text-xs text-slate-500 tabular-nums">
               de {alunosDoAno.length} cadastrados
             </span>
@@ -197,9 +253,14 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-extrabold text-emerald-700 tabular-nums">
-              {localizadosCount}
-            </span>
+            {(loadingCollections?.enderecos || loadingCollections?.alunos) &&
+            enderecos.length === 0 ? (
+              <div className="h-8 w-16 bg-slate-200 rounded animate-pulse" />
+            ) : (
+              <span className="text-2xl font-extrabold text-emerald-700 tabular-nums">
+                {localizadosCount}
+              </span>
+            )}
             <span className="text-xs text-slate-500 tabular-nums">
               {activeAlunos.length > 0
                 ? `${Math.round((localizadosCount / activeAlunos.length) * 100)}% do ativo`
@@ -221,13 +282,18 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
             />
           </div>
           <div className="mt-2 flex items-baseline justify-between">
-            <span
-              className={`text-2xl font-extrabold tabular-nums ${
-                pendentesCount > 0 ? 'text-amber-600' : 'text-slate-900'
-              }`}
-            >
-              {pendentesCount}
-            </span>
+            {(loadingCollections?.enderecos || loadingCollections?.alunos) &&
+            enderecos.length === 0 ? (
+              <div className="h-8 w-16 bg-slate-200 rounded animate-pulse" />
+            ) : (
+              <span
+                className={`text-2xl font-extrabold tabular-nums ${
+                  pendentesCount > 0 ? 'text-amber-600' : 'text-slate-900'
+                }`}
+              >
+                {pendentesCount}
+              </span>
+            )}
             <span className="text-xs text-slate-500">sem ponto exato</span>
           </div>
           <button
@@ -246,9 +312,13 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
             <Bus className="w-4 h-4 text-slate-700" />
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-2">
-            <span className="text-2xl font-extrabold text-slate-900 tabular-nums">
-              {capacidadePorViagem}
-            </span>
+            {loadingCollections?.veiculos && veiculos.length === 0 ? (
+              <div className="h-8 w-16 bg-slate-200 rounded animate-pulse" />
+            ) : (
+              <span className="text-2xl font-extrabold text-slate-900 tabular-nums">
+                {capacidadePorViagem}
+              </span>
+            )}
             <span className="text-xs text-slate-500 tabular-nums text-right">
               vagas em {activeVeiculos.length}{' '}
               {activeVeiculos.length === 1 ? 'ativo' : 'ativos'}
@@ -267,7 +337,10 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
       </div>
 
       {/* Checklist rápido de preparação da Etapa 1 */}
-      {(!escolaConfigurada || activeVeiculos.length === 0 || activeAlunos.length === 0) && (
+      {!loadingCollections?.alunos &&
+        !loadingCollections?.veiculos &&
+        !loadingCollections?.config &&
+        (!escolaConfigurada || activeVeiculos.length === 0 || activeAlunos.length === 0) && (
         <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1 text-xs text-slate-700">
             <div className="font-bold text-slate-900 text-sm">
@@ -341,7 +414,15 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {viagensSummary.length === 0 ? (
+              {viagensSummary.length === 0 && loadingCollections?.viagens ? (
+                Array.from({ length: 3 }).map((_, idx) => (
+                  <tr key={idx} className="animate-pulse">
+                    <td colSpan={6} className="py-3 px-4">
+                      <div className="h-5 w-full bg-slate-100 rounded" />
+                    </td>
+                  </tr>
+                ))
+              ) : viagensSummary.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-slate-500">
                     Nenhuma viagem cadastrada.
@@ -420,7 +501,12 @@ export const TransporteDashboard: React.FC<TransporteDashboardProps> = ({
         </div>
 
         <div className="divide-y divide-slate-100 text-xs">
-          {auditoria.length === 0 ? (
+          {auditoria.length === 0 && loadingCollections?.auditoria ? (
+            <div className="p-4 space-y-2 animate-pulse">
+              <div className="h-6 w-full bg-slate-100 rounded" />
+              <div className="h-6 w-5/6 bg-slate-100 rounded" />
+            </div>
+          ) : auditoria.length === 0 ? (
             <div className="py-6 text-center text-slate-500">
               Nenhuma ação registrada ainda no módulo de Transporte.
             </div>

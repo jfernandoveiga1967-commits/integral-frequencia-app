@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -56,7 +56,11 @@ import {
   findSameAddressBatchCandidates,
   findSiblingPositionSuggestions,
 } from '../utils/siblingAddressUtils';
-import { TransporteLeafletMapModal } from './TransporteLeafletMapModal';
+const TransporteLeafletMapModal = React.lazy(() =>
+  import('./TransporteLeafletMapModal').then((m) => ({
+    default: m.TransporteLeafletMapModal,
+  }))
+);
 
 interface TransporteAlunosViewProps {
   alunos: TransporteAluno[];
@@ -233,6 +237,7 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
 }) => {
   const anoLetivoAtivo = resolveAnoLetivoAtivo(config);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filterAnoLetivo, setFilterAnoLetivo] = useState<string>(
     String(anoLetivoAtivo)
   );
@@ -245,6 +250,23 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   const [filterAtivo, setFilterAtivo] = useState<'ativos' | 'todos' | 'inativos'>('ativos');
   const [auditOutliersOnly, setAuditOutliersOnly] = useState(false);
   const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const deferredSearch = useDeferredValue(debouncedSearch);
+  const deferredFilterAnoLetivo = useDeferredValue(filterAnoLetivo);
+  const deferredFilterSegmento = useDeferredValue(filterSegmento);
+  const deferredFilterTurma = useDeferredValue(filterTurma);
+  const deferredFilterTurno = useDeferredValue(filterTurno);
+  const deferredFilterStatus = useDeferredValue(filterStatus);
+  const deferredFilterViagem = useDeferredValue(filterViagem);
+  const deferredFilterAtivo = useDeferredValue(filterAtivo);
+  const deferredAuditOutliersOnly = useDeferredValue(auditOutliersOnly);
 
   useEffect(() => {
     if (prevAnoAtivoRef.current !== anoLetivoAtivo) {
@@ -351,29 +373,46 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
   };
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return alunos.filter((a) => {
       const alunoAno = normalizeAnoLetivo(a.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE);
-      if (auditOutliersOnly) {
+      if (deferredAuditOutliersOnly) {
         if (alunoAno !== anoLetivoAtivo) return false;
         if (!outlierAuditByAlunoId.has(a.id)) return false;
       }
 
-      if (filterAnoLetivo !== 'todos' && String(alunoAno) !== filterAnoLetivo) {
+      if (
+        deferredFilterAnoLetivo !== 'todos' &&
+        String(alunoAno) !== deferredFilterAnoLetivo
+      ) {
         return false;
       }
-      if (filterAtivo === 'ativos' && !a.ativo) return false;
-      if (filterAtivo === 'inativos' && a.ativo) return false;
-      if (filterSegmento !== 'todos' && a.segmento !== filterSegmento) return false;
-      if (filterTurma !== 'todos' && a.turma !== filterTurma) return false;
-      if (filterTurno !== 'todos' && a.turno !== filterTurno) return false;
-      if (filterViagem !== 'todos' && !(a.viagensIds || []).includes(filterViagem)) {
+      if (deferredFilterAtivo === 'ativos' && !a.ativo) return false;
+      if (deferredFilterAtivo === 'inativos' && a.ativo) return false;
+      if (
+        deferredFilterSegmento !== 'todos' &&
+        a.segmento !== deferredFilterSegmento
+      ) {
+        return false;
+      }
+      if (deferredFilterTurma !== 'todos' && a.turma !== deferredFilterTurma) {
+        return false;
+      }
+      if (deferredFilterTurno !== 'todos' && a.turno !== deferredFilterTurno) {
+        return false;
+      }
+      if (
+        deferredFilterViagem !== 'todos' &&
+        !(a.viagensIds || []).includes(deferredFilterViagem)
+      ) {
         return false;
       }
 
       const end = enderecoByAlunoId.get(a.id);
       const status: TransporteEnderecoStatus = end?.status || 'pendente';
-      if (filterStatus !== 'todos' && status !== filterStatus) return false;
+      if (deferredFilterStatus !== 'todos' && status !== deferredFilterStatus) {
+        return false;
+      }
 
       if (q) {
         const hay = `${a.nome} ${a.turma} ${a.segmento} ${alunoAno} ${a.responsavelNome || ''} ${end?.logradouro || ''} ${end?.bairro || ''} ${end?.cidade || ''} ${a.enderecoIda || ''} ${a.enderecoVolta || ''}`.toLowerCase();
@@ -385,16 +424,16 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
     alunos,
     enderecoByAlunoId,
     outlierAuditByAlunoId,
-    auditOutliersOnly,
+    deferredAuditOutliersOnly,
     anoLetivoAtivo,
-    search,
-    filterAnoLetivo,
-    filterAtivo,
-    filterSegmento,
-    filterTurma,
-    filterTurno,
-    filterStatus,
-    filterViagem,
+    deferredSearch,
+    deferredFilterAnoLetivo,
+    deferredFilterAtivo,
+    deferredFilterSegmento,
+    deferredFilterTurma,
+    deferredFilterTurno,
+    deferredFilterStatus,
+    deferredFilterViagem,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
@@ -1937,72 +1976,78 @@ export const TransporteAlunosView: React.FC<TransporteAlunosViewProps> = ({
               }`;
 
         return (
-          <TransporteLeafletMapModal
-            isOpen
-            title={`Posição no Mapa (${modeLabel}) — ${mapTarget.aluno.nome}`}
-            subtitle={
-              !isInsideRmc && isValidCoordPair(rawLat, rawLng)
-                ? `${subtitleBase} • Coordenada anterior fora da RMC — centralizado na escola`
-                : subtitleBase
-            }
-            defaultSearchQuery={searchQuery}
-            currentUser={currentUser}
-            initialLat={isInsideRmc ? rawLat : null}
-            initialLng={isInsideRmc ? rawLng : null}
-            schoolLat={config?.lat ?? null}
-            schoolLng={config?.lng ?? null}
-            isSaving={isSavingPin}
-            siblingSuggestions={mapSiblingSuggestions}
-            batchSiblings={mapBatchSiblings}
-            onConfirm={handleConfirmManualPin}
-            onClose={() => setMapTarget(null)}
-          />
+          <React.Suspense fallback={null}>
+            <TransporteLeafletMapModal
+              isOpen
+              title={`Posição no Mapa (${modeLabel}) — ${mapTarget.aluno.nome}`}
+              subtitle={
+                !isInsideRmc && isValidCoordPair(rawLat, rawLng)
+                  ? `${subtitleBase} • Coordenada anterior fora da RMC — centralizado na escola`
+                  : subtitleBase
+              }
+              defaultSearchQuery={searchQuery}
+              currentUser={currentUser}
+              initialLat={isInsideRmc ? rawLat : null}
+              initialLng={isInsideRmc ? rawLng : null}
+              schoolLat={config?.lat ?? null}
+              schoolLng={config?.lng ?? null}
+              isSaving={isSavingPin}
+              siblingSuggestions={mapSiblingSuggestions}
+              batchSiblings={mapBatchSiblings}
+              onConfirm={handleConfirmManualPin}
+              onClose={() => setMapTarget(null)}
+            />
+          </React.Suspense>
         );
       })()}
 
       {/* Mapa Interativo para ponto alternativo Ida/Volta dentro do formulário */}
-      <TransporteLeafletMapModal
-        isOpen={Boolean(altMapPicker && formState)}
-        title={
-          altMapPicker === 'ida'
-            ? `Ponto de Ida Específico — ${formState?.nome || 'Aluno'}`
-            : `Ponto de Volta Específico — ${formState?.nome || 'Aluno'}`
-        }
-        subtitle={
-          altMapPicker === 'ida'
-            ? formState?.enderecoIda || ''
-            : formState?.enderecoVolta || ''
-        }
-        defaultSearchQuery={
-          altMapPicker === 'ida'
-            ? formState?.enderecoIda || ''
-            : formState?.enderecoVolta || ''
-        }
-        currentUser={currentUser}
-        initialLat={
-          altMapPicker === 'ida'
-            ? formState?.latIda ?? null
-            : formState?.latVolta ?? null
-        }
-        initialLng={
-          altMapPicker === 'ida'
-            ? formState?.lngIda ?? null
-            : formState?.lngVolta ?? null
-        }
-        schoolLat={config?.lat ?? null}
-        schoolLng={config?.lng ?? null}
-        onConfirm={(lat, lng) => {
-          setFormState((prev) => {
-            if (!prev) return null;
-            if (altMapPicker === 'ida') {
-              return { ...prev, latIda: lat, lngIda: lng };
+      {Boolean(altMapPicker && formState) && (
+        <React.Suspense fallback={null}>
+          <TransporteLeafletMapModal
+            isOpen
+            title={
+              altMapPicker === 'ida'
+                ? `Ponto de Ida Específico — ${formState?.nome || 'Aluno'}`
+                : `Ponto de Volta Específico — ${formState?.nome || 'Aluno'}`
             }
-            return { ...prev, latVolta: lat, lngVolta: lng };
-          });
-          setAltMapPicker(null);
-        }}
-        onClose={() => setAltMapPicker(null)}
-      />
+            subtitle={
+              altMapPicker === 'ida'
+                ? formState?.enderecoIda || ''
+                : formState?.enderecoVolta || ''
+            }
+            defaultSearchQuery={
+              altMapPicker === 'ida'
+                ? formState?.enderecoIda || ''
+                : formState?.enderecoVolta || ''
+            }
+            currentUser={currentUser}
+            initialLat={
+              altMapPicker === 'ida'
+                ? formState?.latIda ?? null
+                : formState?.latVolta ?? null
+            }
+            initialLng={
+              altMapPicker === 'ida'
+                ? formState?.lngIda ?? null
+                : formState?.lngVolta ?? null
+            }
+            schoolLat={config?.lat ?? null}
+            schoolLng={config?.lng ?? null}
+            onConfirm={(lat, lng) => {
+              setFormState((prev) => {
+                if (!prev) return null;
+                if (altMapPicker === 'ida') {
+                  return { ...prev, latIda: lat, lngIda: lng };
+                }
+                return { ...prev, latVolta: lat, lngVolta: lng };
+              });
+              setAltMapPicker(null);
+            }}
+            onClose={() => setAltMapPicker(null)}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

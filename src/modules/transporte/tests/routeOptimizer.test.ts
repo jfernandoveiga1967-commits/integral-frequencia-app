@@ -4,10 +4,13 @@ import {
   MAX_ROUTE_DISTANCE_KM,
   MAX_ROUTE_DURATION_MIN,
   MAX_SCHOOL_RADIUS_KM,
+  SOBE_DESCE_MAX_DURATION_MIN,
   extractEligibleStudentsForTrip,
   haversineDistanceKm,
+  mergeSobeDesceParadasForDisplay,
   optimizeTripRoutes,
   recalculateRouteMetrics,
+  recalculateSobeDesceRoutePair,
   validateCoordinateInRmcPerimeter,
 } from '../server/routeOptimizer';
 import {
@@ -976,6 +979,422 @@ function runAllTests() {
       'Volta das 18:00 deve aproveitar afinidade mesmo quando rotas da Ida ainda estão como rascunho'
     );
     console.log('✓ Teste 11 passou: viagens de Volta funcionam normalmente antes de Ida confirmada (sem Ida ou com rascunho)');
+  }
+
+  // 12. Modo Por Região + Circular respeita regiaoRota fixa nos veículos sem invasão territorial
+  {
+    const vOuroVerde: TransporteVeiculo = {
+      ...makeVeiculo('v_ov', 'Carro 1013', 10),
+      regiaoRota: 'Ouro Verde, Vida Nova',
+    };
+    const vBarao: TransporteVeiculo = {
+      ...makeVeiculo('v_bg', 'Carro 1024', 10),
+      regiaoRota: 'Barão Geraldo, Cidade Universitária',
+    };
+
+    const alunos: TransporteAluno[] = [
+      makeAluno('ov_1', 'OV 1'),
+      makeAluno('ov_2', 'OV 2'),
+      makeAluno('ov_3', 'OV 3'),
+      makeAluno('bg_1', 'BG 1'),
+      makeAluno('bg_2', 'BG 2'),
+      makeAluno('bg_3', 'BG 3'),
+    ];
+
+    const enderecos: TransporteEndereco[] = [
+      makeEndereco('ov_1', ESCOLA.lat - 0.045, ESCOLA.lng - 0.055, { bairro: 'Jardim Ouro Verde' }),
+      makeEndereco('ov_2', ESCOLA.lat - 0.048, ESCOLA.lng - 0.052, { bairro: 'Parque Vida Nova' }),
+      makeEndereco('ov_3', ESCOLA.lat - 0.044, ESCOLA.lng - 0.049, { bairro: 'Ouro Verde' }),
+      makeEndereco('bg_1', ESCOLA.lat + 0.095, ESCOLA.lng + 0.025, { bairro: 'Barão Geraldo' }),
+      makeEndereco('bg_2', ESCOLA.lat + 0.098, ESCOLA.lng + 0.028, { bairro: 'Cidade Universitária' }),
+      makeEndereco('bg_3', ESCOLA.lat + 0.092, ESCOLA.lng + 0.022, { bairro: 'Barão Geraldo' }),
+    ];
+
+    const res = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [vOuroVerde, vBarao],
+      modoRoteirizacao: 'regional_circular',
+    });
+
+    assert.equal(res.totalAlocados, 6);
+    assert.equal(res.rotas.length, 2);
+
+    const rotaOV = res.rotas.find((r) => r.veiculoId === 'v_ov')!;
+    const rotaBG = res.rotas.find((r) => r.veiculoId === 'v_bg')!;
+    assert.ok(rotaOV && rotaBG);
+    assert.equal(rotaOV.modoRoteirizacao, 'regional_circular');
+    assert.equal(rotaBG.modoRoteirizacao, 'regional_circular');
+    assert.equal(rotaOV.regiaoRota, 'Ouro Verde, Vida Nova');
+    assert.equal(rotaBG.regiaoRota, 'Barão Geraldo, Cidade Universitária');
+
+    assert.deepEqual(
+      rotaOV.paradas.map((p) => p.alunoId).sort(),
+      ['ov_1', 'ov_2', 'ov_3'],
+      'Veículo de Ouro Verde deve atender exclusivamente os alunos da sua região'
+    );
+    assert.deepEqual(
+      rotaBG.paradas.map((p) => p.alunoId).sort(),
+      ['bg_1', 'bg_2', 'bg_3'],
+      'Veículo de Barão Geraldo deve atender exclusivamente os alunos da sua região'
+    );
+    console.log('✓ Teste 12 passou: modo regional_circular ancora veículos pela regiaoRota sem invasão');
+  }
+
+  // 13. Modo Por Região + Circular sem regiaoRota prévia particiona bairros em zonas disjuntas e gera resumo da região
+  {
+    const v1 = makeVeiculo('v_z1', 'Carro 1001', 10);
+    const v2 = makeVeiculo('v_z2', 'Carro 1002', 10);
+
+    const alunos: TransporteAluno[] = [
+      makeAluno('n1', 'Norte 1'),
+      makeAluno('n2', 'Norte 2'),
+      makeAluno('n3', 'Norte 3'),
+      makeAluno('s1', 'Sul 1'),
+      makeAluno('s2', 'Sul 2'),
+      makeAluno('s3', 'Sul 3'),
+    ];
+
+    // Dois bairros bem distintos (Norte vs Sul), sem regiaoRota cadastrada
+    const enderecos: TransporteEndereco[] = [
+      makeEndereco('n1', ESCOLA.lat + 0.08, ESCOLA.lng + 0.01, { bairro: 'Taquaral' }),
+      makeEndereco('n2', ESCOLA.lat + 0.083, ESCOLA.lng + 0.013, { bairro: 'Taquaral' }),
+      makeEndereco('n3', ESCOLA.lat + 0.079, ESCOLA.lng + 0.015, { bairro: 'Taquaral' }),
+      makeEndereco('s1', ESCOLA.lat - 0.07, ESCOLA.lng - 0.04, { bairro: 'Campos Elíseos' }),
+      makeEndereco('s2', ESCOLA.lat - 0.073, ESCOLA.lng - 0.038, { bairro: 'Campos Elíseos' }),
+      makeEndereco('s3', ESCOLA.lat - 0.068, ESCOLA.lng - 0.042, { bairro: 'Campos Elíseos' }),
+    ];
+
+    const res = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [v1, v2],
+      modoRoteirizacao: 'regional_circular',
+    });
+
+    assert.equal(res.totalAlocados, 6);
+    assert.equal(res.rotas.length, 2);
+    const set0 = new Set(res.rotas[0].paradas.map((p) => p.alunoId[0]));
+    const set1 = new Set(res.rotas[1].paradas.map((p) => p.alunoId[0]));
+    assert.equal(set0.size, 1, 'Cada carro deve ficar restrito a um único bairro/zona');
+    assert.equal(set1.size, 1, 'Cada carro deve ficar restrito a um único bairro/zona');
+    assert.notEqual(Array.from(set0)[0], Array.from(set1)[0], 'Os dois carros não devem invadir o bairro do outro');
+    res.rotas.forEach((r) => {
+      assert.ok(r.regiaoRota && r.regiaoRota.length > 0, 'Deve gerar rótulo automático de região na rota');
+      assert.equal(r.modoRoteirizacao, 'regional_circular');
+    });
+    console.log('✓ Teste 13 passou: regional_circular sem região fixa separa bairros sem invasão e resume região');
+  }
+
+  // 14. Modo Circular realiza percurso em circuito contínuo ao redor da região sem ser travado por retorno radial > 2,5 km
+  {
+    const v1 = makeVeiculo('v_circ', 'Carro Circular', 15);
+    // Anel circular em torno de um centro distante (~7 km ao norte da escola), com diâmetro de ~4 km
+    // Um circuito perfeito percorre o anel em ordem angular (~13 km entre paradas),
+    // cruzando um retorno radial de ~4 km ao fechar a alça do bairro antes de seguir para o colégio.
+    const centerLat = ESCOLA.lat + 0.065;
+    const centerLng = ESCOLA.lng + 0.02;
+    const ringRadius = 0.018;
+    const alunos: TransporteAluno[] = [];
+    const enderecos: TransporteEndereco[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = `ring_${i}`;
+      const ang = (i / 6) * Math.PI * 2;
+      alunos.push(makeAluno(id, `Ring ${i}`));
+      enderecos.push(
+        makeEndereco(
+          id,
+          centerLat + Math.sin(ang) * ringRadius,
+          centerLng + Math.cos(ang) * ringRadius,
+          { bairro: 'Anel Residencial' }
+        )
+      );
+    }
+
+    const resCircular = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [v1],
+      modoRoteirizacao: 'regional_circular',
+    });
+
+    const resRadial = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos,
+      enderecos,
+      veiculos: [v1],
+      modoRoteirizacao: 'radial',
+    });
+
+    assert.equal(resCircular.totalAlocados, 6);
+    assert.equal(resCircular.rotas.length, 1);
+    assert.ok(
+      resCircular.rotas[0].distanciaTotalKm <= resRadial.rotas[0].distanciaTotalKm + 0.5,
+      `Percurso circular (${resCircular.rotas[0].distanciaTotalKm} km) deve manter circuito eficiente comparado ao radial (${resRadial.rotas[0].distanciaTotalKm} km)`
+    );
+    assert.equal(resCircular.rotas[0].horarioChegadaPrevisto, '07:00');
+    console.log('✓ Teste 14 passou: sequenciamento circular fecha o circuito da região chegando pontualmente às 07:00');
+  }
+
+  // 15. Regra das 18:00: proíbe ônibus e aciona veículos reserva apenas incrementalmente quando houver excedente
+  {
+    const viagemVolta1800: TransporteViagem = {
+      id: 'viagem_volta_1800',
+      nome: 'Volta das 18:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '18:00',
+      regraAlunosAtendidos: {
+        turnos: ['tarde', 'integral'],
+        segmentos: ['Infantil', 'Fundamental I', 'Fundamental II', 'EM'],
+        descricao: 'Integral + Ida das 12:00',
+      },
+      ordem: 5,
+    };
+
+    const bus40 = makeVeiculo('v_bus_18', 'Carro 2001', 40, true);
+    const van1: TransporteVeiculo = { ...makeVeiculo('v_van1_18', 'Carro 1001', 8, true), tipo: 'van' };
+    const van2: TransporteVeiculo = { ...makeVeiculo('v_van2_18', 'Carro 1002', 8, true), tipo: 'van' };
+    const vanReserva1: TransporteVeiculo = {
+      ...makeVeiculo('v_res1_18', 'Carro 1091 Reserva', 8, false),
+      tipo: 'van',
+      statusOperacional: 'reserva',
+    };
+    const vanReserva2: TransporteVeiculo = {
+      ...makeVeiculo('v_res2_18', 'Carro 1092 Reserva', 8, false),
+      tipo: 'van',
+      statusOperacional: 'reserva',
+    };
+
+    const makeBatchStudents1800 = (count: number) => {
+      const alunos: TransporteAluno[] = [];
+      const enderecos: TransporteEndereco[] = [];
+      for (let i = 0; i < count; i++) {
+        const id = `v18_al_${i}`;
+        const ang = (i / Math.max(1, count)) * Math.PI * 2;
+        alunos.push(
+          makeAluno(id, `Aluno 18h ${i + 1}`, {
+            turno: 'integral',
+            viagensIds: ['ida_manha', 'viagem_volta_1800'],
+          })
+        );
+        enderecos.push(
+          makeEndereco(
+            id,
+            ESCOLA.lat + Math.sin(ang) * 0.02,
+            ESCOLA.lng + Math.cos(ang) * 0.02
+          )
+        );
+      }
+      return { alunos, enderecos };
+    };
+
+    // Caso A: 12 alunos cabem nas 2 vans ativas (16 vagas) -> nenhum ônibus e nenhuma reserva acionada
+    const batch12 = makeBatchStudents1800(12);
+    const resNoReserveNeeded = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: viagemVolta1800,
+      escola: ESCOLA,
+      alunos: batch12.alunos,
+      enderecos: batch12.enderecos,
+      veiculos: [bus40, van1, van2, vanReserva1, vanReserva2],
+      allViagens: [VIAGEM_IDA, viagemVolta1800],
+    });
+
+    assert.equal(resNoReserveNeeded.totalAlocados, 12);
+    assert.equal(resNoReserveNeeded.excedentes.length, 0);
+    assert.ok(
+      resNoReserveNeeded.rotas.every((r) => r.veiculoTipo !== 'ônibus'),
+      'Ônibus não pode ser escalado na Volta das 18:00'
+    );
+    assert.ok(
+      !resNoReserveNeeded.rotas.some((r) => r.usaVeiculoReserva),
+      'Reservas não devem ser acionados quando vans ativas comportam a demanda'
+    );
+    assert.equal(resNoReserveNeeded.onibusExcluidos1800, 1);
+
+    // Caso B: 20 alunos superam as 16 vagas ativas -> aciona apenas 1 van reserva (16 + 8 = 24), mantendo a 2ª reserva ociosa
+    const batch20 = makeBatchStudents1800(20);
+    const rotaIdaComOnibus = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      alunos: batch20.alunos.slice(0, 6),
+      enderecos: batch20.enderecos.slice(0, 6),
+      veiculos: [bus40],
+    }).rotas;
+
+    const resWithOneReserve = optimizeTripRoutes({
+      anoLetivo: 2027,
+      viagem: viagemVolta1800,
+      escola: ESCOLA,
+      alunos: batch20.alunos,
+      enderecos: batch20.enderecos,
+      veiculos: [bus40, van1, van2, vanReserva1, vanReserva2],
+      rotasIda: rotaIdaComOnibus,
+      allViagens: [VIAGEM_IDA, viagemVolta1800],
+    });
+
+    assert.equal(resWithOneReserve.totalAlocados, 20);
+    assert.equal(resWithOneReserve.excedentes.length, 0);
+    assert.ok(resWithOneReserve.rotas.every((r) => r.veiculoTipo !== 'ônibus'));
+    const usedReserves = resWithOneReserve.rotas.filter(
+      (r) => r.usaVeiculoReserva && r.paradas.length > 0
+    );
+    assert.equal(usedReserves.length, 1, 'Deve acionar exatamente 1 van reserva de forma incremental');
+    assert.equal(usedReserves[0].veiculoId, 'v_res1_18');
+    assert.equal((resWithOneReserve.reservasAcionados || []).length, 1);
+    const displacedFromBusStop = resWithOneReserve.rotas
+      .flatMap((r) => r.paradas)
+      .find((p) => p.alunoId === 'v18_al_0');
+    assert.ok(
+      displacedFromBusStop?.motivoRealocacaoVolta?.includes('Ônibus restrito às 18:00'),
+      'Aluno vindo de ônibus na Ida deve registrar motivo de realocação na regra das 18:00'
+    );
+    console.log('✓ Teste 15 passou: Volta das 18:00 exclui ônibus e aciona van reserva incrementalmente');
+  }
+
+  // 16. Regra Sobe-Desce 12:00 + 13:00 (Ida das 12:00): circuito integrado respeitando lotação <= capacidade e prazo 13:00
+  {
+    const viagemVolta1200: TransporteViagem = {
+      id: 'viagem_volta_1200',
+      nome: 'Volta das 12:00',
+      sentido: 'volta',
+      horarioLimiteChegada: null,
+      horarioSaidaEscola: '12:00',
+      regraAlunosAtendidos: {
+        turnos: ['manhã'],
+        segmentos: ['Infantil', 'Fundamental I', 'Fundamental II'],
+        descricao: 'Entrega manhã 12:00',
+      },
+      ordem: 2,
+    };
+    const viagemIda1200: TransporteViagem = {
+      id: 'viagem_ida_1200',
+      nome: 'Ida das 12:00',
+      sentido: 'ida',
+      horarioLimiteChegada: '13:00',
+      horarioSaidaEscola: null,
+      regraAlunosAtendidos: {
+        turnos: ['tarde'],
+        segmentos: ['Infantil', 'Fundamental I', 'Fundamental II'],
+        descricao: 'Recolha tarde para 13:00',
+      },
+      ordem: 3,
+    };
+
+    // Van única de 15 lugares executando 10 entregas (12h) + 10 recolhas (13h) = 20 movimentos na região!
+    const van15: TransporteVeiculo = {
+      ...makeVeiculo('v_sd_1', 'Carro 1010', 15, true),
+      tipo: 'van',
+      regiaoRota: 'Jardim Lago',
+    };
+
+    const alunos: TransporteAluno[] = [];
+    const enderecos: TransporteEndereco[] = [];
+    for (let i = 0; i < 10; i++) {
+      const idDrop = `sd_drop_${i}`;
+      const idPick = `sd_pick_${i}`;
+      alunos.push(
+        makeAluno(idDrop, `Manhã Entrega ${i + 1}`, {
+          turno: 'manhã',
+          viagensIds: ['ida_manha', 'viagem_volta_1200'],
+        }),
+        makeAluno(idPick, `Tarde Recolha ${i + 1}`, {
+          turno: 'tarde',
+          viagensIds: ['viagem_ida_1200', 'viagem_volta_1800'],
+        })
+      );
+      enderecos.push(
+        makeEndereco(
+          idDrop,
+          ESCOLA.lat + 0.012 + i * 0.0008,
+          ESCOLA.lng + 0.01 + (i % 3) * 0.001,
+          { bairro: 'Jardim Lago' }
+        ),
+        makeEndereco(
+          idPick,
+          ESCOLA.lat + 0.0125 + i * 0.0008,
+          ESCOLA.lng + 0.011 + (i % 3) * 0.001,
+          { bairro: 'Jardim Lago' }
+        )
+      );
+    }
+
+    for (const modo of ['radial', 'regional_circular'] as const) {
+      const res = optimizeTripRoutes({
+        anoLetivo: 2027,
+        viagem: viagemVolta1200,
+        escola: ESCOLA,
+        alunos,
+        enderecos,
+        veiculos: [van15],
+        allViagens: [VIAGEM_IDA, viagemVolta1200, viagemIda1200],
+        modoRoteirizacao: modo,
+        integrarSobeDesce1200: true,
+        config: { tempoParadaPorAlunoMin: 1 },
+      });
+
+      assert.equal(res.totalAlocados, 10);
+      assert.equal(res.excedentes.length, 0);
+      assert.equal(res.viagemParceiraId, 'viagem_ida_1200');
+      assert.equal(res.totalAlocadosParceira, 10);
+      assert.equal((res.excedentesParceira || []).length, 0);
+      assert.equal(res.rotas.length, 1);
+      assert.equal(res.rotasSobeDesceParceira?.length, 1);
+
+      const rotaVolta = res.rotas[0];
+      const rotaIda = res.rotasSobeDesceParceira![0];
+      assert.equal(rotaVolta.sobeDesceAtivo, true);
+      assert.equal(rotaIda.sobeDesceAtivo, true);
+      assert.ok(rotaVolta.paradas.length <= 15);
+      assert.ok(rotaIda.paradas.length <= 15);
+      assert.ok(
+        rotaVolta.tempoEstimadoMin <= SOBE_DESCE_MAX_DURATION_MIN,
+        `Circuito Sobe-Desce (${rotaVolta.tempoEstimadoMin} min) deve fechar até 13:00 (<= ${SOBE_DESCE_MAX_DURATION_MIN} min)`
+      );
+      assert.ok(rotaVolta.horarioChegadaPrevisto <= '13:00');
+
+      const merged = mergeSobeDesceParadasForDisplay(rotaVolta, rotaIda);
+      assert.equal(merged.isCombined, true);
+      assert.equal(merged.paradas.length, 20);
+      assert.ok(
+        merged.peakOnboard <= 15,
+        `Pico instantâneo (${merged.peakOnboard}) nunca pode exceder a capacidade (15)`
+      );
+      merged.paradas.forEach((p) => {
+        assert.ok(p.lotacaoAposEfetiva >= 0 && p.lotacaoAposEfetiva <= 15);
+      });
+
+      // Testa bloqueio caso reordenação manual tente embarcar todos os 10 da tarde antes de desembarcar os 10 da manhã (10 + 10 = 20 > 15)
+      const invalidOrder = [
+        ...merged.paradas.filter((p) => p.acaoEfetiva === 'embarque'),
+        ...merged.paradas.filter((p) => p.acaoEfetiva === 'desembarque'),
+      ];
+      const manualAttempt = recalculateSobeDesceRoutePair({
+        voltaRota: rotaVolta,
+        idaRota: rotaIda,
+        orderedCombinedStops: invalidOrder,
+        tempoParadaPorAlunoMin: 1,
+      });
+      assert.ok(
+        manualAttempt.capacityViolationAtOrder !== null,
+        'Reordenação que excede a capacidade instantânea deve apontar violação'
+      );
+    }
+
+    console.log('✓ Teste 16 passou: Sobe-Desce 12h/13h integra entregas e recolhas sem violar capacidade ou janela das 13:00');
   }
 }
 

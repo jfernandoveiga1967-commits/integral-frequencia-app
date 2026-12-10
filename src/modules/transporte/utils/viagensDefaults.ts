@@ -165,6 +165,40 @@ export function classifyReturnTripKind(viagem: {
   return null;
 }
 
+export function findSobeDescePartnerTrip(
+  viagem: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'> | null | undefined,
+  allViagens: TransporteViagem[] = DEFAULT_TRANSPORTE_VIAGENS
+): TransporteViagem | null {
+  if (!viagem || !Array.isArray(allViagens) || allViagens.length === 0) {
+    return null;
+  }
+  if (classifyReturnTripKind(viagem) === 'volta_1200') {
+    return (
+      allViagens.find(
+        (v) => v.id !== viagem.id && classifyIdaTripKind(v) === 'ida_1200'
+      ) || null
+    );
+  }
+  if (classifyIdaTripKind(viagem) === 'ida_1200') {
+    return (
+      allViagens.find(
+        (v) => v.id !== viagem.id && classifyReturnTripKind(v) === 'volta_1200'
+      ) || null
+    );
+  }
+  return null;
+}
+
+export function isSobeDesce1200Trip(
+  viagem: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'> | null | undefined
+): boolean {
+  if (!viagem) return false;
+  return (
+    classifyReturnTripKind(viagem) === 'volta_1200' ||
+    classifyIdaTripKind(viagem) === 'ida_1200'
+  );
+}
+
 function isAnyReturnTripId(
   viagemId: string,
   allViagens: Pick<TransporteViagem, 'id' | 'nome' | 'sentido'>[] = DEFAULT_TRANSPORTE_VIAGENS

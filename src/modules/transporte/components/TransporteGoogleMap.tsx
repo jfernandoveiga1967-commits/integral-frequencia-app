@@ -34,6 +34,9 @@ const DEFAULT_CENTER: google.maps.LatLngLiteral = {
 };
 
 const MAX_INTERMEDIATES_PER_REQUEST = 25;
+const OVERVIEW_STOP_CLUSTER_THRESHOLD = 45;
+const OVERVIEW_POLYLINE_DETAIL_LIMIT = 15;
+const SPATIAL_GRID_DEG = 0.005;
 
 // Cache em memória da sessão por veiculoId + assinatura ordenada de paradas + escola
 const routeGeometryMemoryCache: Record<string, google.maps.LatLngLiteral[]> = {};
@@ -132,7 +135,7 @@ function buildOrderedWaypoints(
   const hasSchool = isValidCoord(escola.lat, escola.lng);
   const pts: google.maps.LatLngLiteral[] = [];
 
-  if (rota.sentido === 'volta' && hasSchool) {
+  if ((rota.sentido === 'volta' || rota.sobeDesceAtivo) && hasSchool) {
     pts.push({ lat: escola.lat!, lng: escola.lng! });
   }
   rota.paradas.forEach((p) => {
@@ -140,7 +143,7 @@ function buildOrderedWaypoints(
       pts.push({ lat: p.lat, lng: p.lng });
     }
   });
-  if (rota.sentido === 'ida' && hasSchool) {
+  if ((rota.sentido === 'ida' || rota.sobeDesceAtivo) && hasSchool) {
     pts.push({ lat: escola.lat!, lng: escola.lng! });
   }
   return pts;
@@ -153,7 +156,7 @@ function buildRouteCacheKey(
   const sig = waypoints
     .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
     .join(';');
-  return `${rota.veiculoId}:${rota.sentido}:${sig}`;
+  return `${rota.veiculoId}:${rota.sobeDesceAtivo ? 'sd' : rota.sentido}:${sig}`;
 }
 
 function isQuotaError(err: unknown): boolean {
@@ -202,6 +205,81 @@ const AdvancedMarkerWithRef: React.FC<AdvancedMarkerWithRefProps> = ({
   );
 };
 
+interface MarkerRenderEntry {
+  key: string;
+  rota: TransporteRota;
+  position: google.maps.LatLngLiteral;
+  label: string;
+  title: string;
+  zIndex: number;
+  size: number;
+  fontSize: number;
+  isCluster: boolean;
+  parada: TransporteRotaParada;
+  clusterStops?: TransporteRotaParada[];
+}
+
+interface MemoizedStopPinProps {
+  entry: MarkerRenderEntry;
+  onSelectEntry: (
+    entry: MarkerRenderEntry,
+    anchor: google.maps.marker.AdvancedMarkerElement
+  ) => void;
+}
+
+const MemoizedStopPin = React.memo<MemoizedStopPinProps>(
+  ({ entry, onSelectEntry }) => {
+    const [markerRef, marker] = useAdvancedMarkerRef();
+
+    return (
+      <AdvancedMarker
+        ref={markerRef}
+        position={entry.position}
+        zIndex={entry.zIndex}
+        anchorLeft="-50%"
+        anchorTop="-50%"
+        title={entry.title}
+        onClick={() => {
+          if (marker) {
+            onSelectEntry(entry, marker);
+          }
+        }}
+      >
+        <div
+          style={{
+            width: `${entry.size}px`,
+            height: `${entry.size}px`,
+            borderRadius: '9999px',
+            backgroundColor: entry.rota.corHex || '#2563EB',
+            color: '#FFFFFF',
+            border: entry.isCluster ? '2.5px solid #0F172A' : '2.5px solid #FFFFFF',
+            boxShadow: '0 2px 6px rgba(15,23,42,0.38)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace',
+            fontSize: `${entry.fontSize}px`,
+            fontWeight: 800,
+            lineHeight: 1,
+            cursor: 'pointer',
+          }}
+        >
+          {entry.label}
+        </div>
+      </AdvancedMarker>
+    );
+  },
+  (prev, next) =>
+    prev.entry.key === next.entry.key &&
+    prev.entry.position.lat === next.entry.position.lat &&
+    prev.entry.position.lng === next.entry.position.lng &&
+    prev.entry.label === next.entry.label &&
+    prev.entry.size === next.entry.size &&
+    prev.entry.zIndex === next.entry.zIndex &&
+    prev.entry.rota.corHex === next.entry.rota.corHex &&
+    prev.onSelectEntry === next.onSelectEntry
+);
+
 type ActiveInfoWindowState =
   | {
       kind: 'escola';
@@ -214,11 +292,11 @@ type ActiveInfoWindowState =
       anchor: google.maps.marker.AdvancedMarkerElement;
       rota: TransporteRota;
       parada: TransporteRotaParada;
+      clusterStops?: TransporteRotaParada[];
     }
   | null;
 
 interface GoogleMapInnerProps {
-  rotas: TransporteRota[];
   visibleRotas: TransporteRota[];
   selectedVeiculoId: string;
   escola: {
@@ -226,16 +304,20 @@ interface GoogleMapInnerProps {
     lng: number | null;
     endereco?: string;
   };
+  useOverviewGrouping: boolean;
+  simplifyOverviewPolylines: boolean;
   onSelectVeiculo?: (veiculoId: string) => void;
   onAuthFailure?: (reason: string) => void;
   onQuotaExceeded?: () => void;
   onRouteTracingStatusChange: (loading: boolean, viaRoad: boolean) => void;
 }
 
-const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
+const GoogleMapInner: React.FC<GoogleMapInnerProps> = React.memo(({
   visibleRotas,
   selectedVeiculoId,
   escola,
+  useOverviewGrouping,
+  simplifyOverviewPolylines,
   onSelectVeiculo,
   onAuthFailure,
   onQuotaExceeded,
@@ -247,7 +329,10 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
 
   const [activeInfo, setActiveInfo] = useState<ActiveInfoWindowState>(null);
 
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
+  // Pool de polylines por chave de rota para evitar recriação destrutiva
+  const polylinesByKeyRef = useRef<
+    Map<string, { poly: google.maps.Polyline; sig: string }>
+  >(new Map());
   const lastBoundsSigRef = useRef<string>('');
   const lastFetchedRouteKeyRef = useRef<string | null>(null);
   const inFlightRouteRef = useRef<{
@@ -280,17 +365,76 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
 
   const hasSchool = isValidCoord(escola.lat, escola.lng);
 
-  // Calcular deslocamentos leves para irmãos/condomínios na mesma coordenada
-  const markerPositions = useMemo(() => {
-    const coordOccurrences: Record<string, number> = {};
-    const items: Array<{
-      key: string;
-      rota: TransporteRota;
-      parada: TransporteRotaParada;
-      position: google.maps.LatLngLiteral;
-    }> = [];
+  // Marcadores: agrupados por região/veículo em "Todos os veículos" (evita 459+ DOM pins)
+  // ou paradas numeradas individuais quando um veículo específico está selecionado.
+  const markerEntries = useMemo<MarkerRenderEntry[]>(() => {
+    const items: MarkerRenderEntry[] = [];
 
+    if (useOverviewGrouping) {
+      visibleRotas.forEach((rota) => {
+        if (rota.paradas.length === 0) return;
+        const clusterBuckets = new Map<
+          string,
+          { stops: TransporteRotaParada[]; latSum: number; lngSum: number }
+        >();
+
+        rota.paradas.forEach((p) => {
+          if (!isValidCoord(p.lat, p.lng)) return;
+          const gy = Math.round(p.lat / SPATIAL_GRID_DEG);
+          const gx = Math.round(p.lng / SPATIAL_GRID_DEG);
+          const cellKey = `${rota.id}:${gy}:${gx}`;
+          const existing = clusterBuckets.get(cellKey);
+          if (existing) {
+            existing.stops.push(p);
+            existing.latSum += p.lat;
+            existing.lngSum += p.lng;
+          } else {
+            clusterBuckets.set(cellKey, {
+              stops: [p],
+              latSum: p.lat,
+              lngSum: p.lng,
+            });
+          }
+        });
+
+        clusterBuckets.forEach((bucket, cellKey) => {
+          const count = bucket.stops.length;
+          const isGroup = count > 1;
+          const first = bucket.stops[0];
+          items.push({
+            key: `ov:${cellKey}`,
+            rota,
+            parada: first,
+            clusterStops: isGroup ? bucket.stops : undefined,
+            position: {
+              lat: bucket.latSum / count,
+              lng: bucket.lngSum / count,
+            },
+            label: isGroup ? String(count) : String(first.ordem),
+            title: isGroup
+              ? `${rota.veiculoIdentificacao}${
+                  rota.veiculoPlaca ? ` (${rota.veiculoPlaca})` : ''
+                } — ${count} aluno(s) nesta área`
+              : `${rota.veiculoIdentificacao}${
+                  rota.veiculoPlaca ? ` (${rota.veiculoPlaca})` : ''
+                } — Parada #${first.ordem}: ${first.alunoNome}`,
+            zIndex: isGroup ? 320 + count : 200 + first.ordem,
+            size: isGroup ? 28 : 22,
+            fontSize: isGroup ? 12 : 10,
+            isCluster: isGroup,
+          });
+        });
+      });
+
+      return items;
+    }
+
+    const coordOccurrences: Record<string, number> = {};
     visibleRotas.forEach((rota) => {
+      const isHighlighted = selectedVeiculoId === rota.veiculoId;
+      const size = isHighlighted ? 28 : 24;
+      const fontSize = isHighlighted ? 12 : 11;
+
       rota.paradas.forEach((parada) => {
         if (!isValidCoord(parada.lat, parada.lng)) return;
 
@@ -312,12 +456,37 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
           rota,
           parada,
           position: { lat: displayLat, lng: displayLng },
+          label: String(parada.ordem),
+          title: `${rota.veiculoIdentificacao}${
+            rota.veiculoPlaca ? ` (${rota.veiculoPlaca})` : ''
+          } — Parada #${parada.ordem}: ${parada.alunoNome}`,
+          zIndex: (isHighlighted ? 500 : 200) + parada.ordem,
+          size,
+          fontSize,
+          isCluster: false,
         });
       });
     });
 
     return items;
-  }, [visibleRotas]);
+  }, [visibleRotas, selectedVeiculoId, useOverviewGrouping]);
+
+  const handleSelectEntry = useCallback(
+    (
+      entry: MarkerRenderEntry,
+      anchor: google.maps.marker.AdvancedMarkerElement
+    ) => {
+      setActiveInfo({
+        kind: 'parada',
+        key: entry.key,
+        anchor,
+        rota: entry.rota,
+        parada: entry.parada,
+        clusterStops: entry.clusterStops,
+      });
+    },
+    []
+  );
 
   // Fechar InfoWindow se a parada deixar de existir no filtro atual
   useEffect(() => {
@@ -328,22 +497,22 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
     }
     if (
       activeInfo.kind === 'parada' &&
-      !markerPositions.some((m) => m.key === activeInfo.key)
+      !markerEntries.some((m) => m.key === activeInfo.key)
     ) {
       setActiveInfo(null);
     }
-  }, [activeInfo, hasSchool, markerPositions]);
+  }, [activeInfo, hasSchool, markerEntries]);
 
   // Ajustar enquadramento da câmera ao mudar filtro ou rota
   const boundsSignature = useMemo(() => {
-    const pts = markerPositions.map(
-      (m) => `${m.position.lat.toFixed(5)},${m.position.lng.toFixed(5)}`
+    const pts = markerEntries.map(
+      (m) => `${m.position.lat.toFixed(4)},${m.position.lng.toFixed(4)}`
     );
     const schoolSig = hasSchool
       ? `${escola.lat!.toFixed(5)},${escola.lng!.toFixed(5)}`
       : 'no-school';
     return `${selectedVeiculoId}|${schoolSig}|${pts.join(';')}`;
-  }, [markerPositions, selectedVeiculoId, hasSchool, escola.lat, escola.lng]);
+  }, [markerEntries, selectedVeiculoId, hasSchool, escola.lat, escola.lng]);
 
   useEffect(() => {
     if (!map) return;
@@ -354,7 +523,7 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
     if (hasSchool) {
       allPoints.push({ lat: escola.lat!, lng: escola.lng! });
     }
-    markerPositions.forEach((m) => allPoints.push(m.position));
+    markerEntries.forEach((m) => allPoints.push(m.position));
 
     if (allPoints.length === 0) {
       map.setCenter(DEFAULT_CENTER);
@@ -371,19 +540,18 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
     const bounds = new google.maps.LatLngBounds();
     allPoints.forEach((pt) => bounds.extend(pt));
     map.fitBounds(bounds, 44);
-  }, [map, boundsSignature, hasSchool, escola.lat, escola.lng, markerPositions]);
+  }, [map, boundsSignature, hasSchool, escola.lat, escola.lng, markerEntries]);
 
-  const clearPolylines = useCallback(() => {
-    polylinesRef.current.forEach((poly) => poly.setMap(null));
-    polylinesRef.current = [];
+  const clearAllPolylines = useCallback(() => {
+    polylinesByKeyRef.current.forEach(({ poly }) => poly.setMap(null));
+    polylinesByKeyRef.current.clear();
   }, []);
 
-  // Limpar polylines ao desmontar
   useEffect(() => {
     return () => {
-      clearPolylines();
+      clearAllPolylines();
     };
-  }, [clearPolylines]);
+  }, [clearAllPolylines]);
 
   const singleSelectedRota = useMemo(() => {
     if (selectedVeiculoId === 'todos') return null;
@@ -406,86 +574,131 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
       .map((r) => {
         const wps = buildOrderedWaypoints(r, escola);
         return `${r.id}:${r.corHex}:${wps
-          .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
+          .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
           .join(';')}`;
       })
       .join('|');
   }, [selectedVeiculoId, visibleRotas, escola.lat, escola.lng]);
 
-  // Renderizar polylines:
-  // - "Todos os veículos": linhas leves diretas pelos pontos sem disparar chamadas em lote à Routes API
-  // - Veículo único selecionado: traçado real pelas ruas via Route.computeRoutes (com cache em memória)
+  // Renderizar polylines reutilizando instâncias e limitando detalhe quando > 15 rotas simultâneas
   useEffect(() => {
     if (!map) return;
 
-    const drawPath = (
-      path: google.maps.LatLngLiteral[],
-      color: string,
-      weight: number,
-      opacity: number,
-      veiculoIdToSelect?: string
+    const syncPolylines = (
+      specs: Array<{
+        key: string;
+        path: google.maps.LatLngLiteral[];
+        color: string;
+        weight: number;
+        opacity: number;
+        veiculoIdToSelect?: string;
+      }>
     ) => {
-      if (path.length < 2) return;
-      const polyline = new google.maps.Polyline({
-        path,
-        strokeColor: color || '#2563EB',
-        strokeWeight: weight,
-        strokeOpacity: opacity,
-        geodesic: false,
-        clickable: Boolean(veiculoIdToSelect),
-        map,
+      const desiredKeys = new Set(specs.map((s) => s.key));
+      polylinesByKeyRef.current.forEach((entry, key) => {
+        if (!desiredKeys.has(key)) {
+          entry.poly.setMap(null);
+          polylinesByKeyRef.current.delete(key);
+        }
       });
-      if (veiculoIdToSelect) {
-        polyline.addListener('click', () => {
-          onSelectVeiculoRef.current?.(veiculoIdToSelect);
-        });
-      }
-      polylinesRef.current.push(polyline);
+
+      specs.forEach((spec) => {
+        if (spec.path.length < 2) return;
+        const sig = `${spec.color}|${spec.weight}|${spec.opacity}|${spec.path.length}|${
+          spec.path[0]?.lat.toFixed(4) ?? ''
+        },${spec.path[spec.path.length - 1]?.lat.toFixed(4) ?? ''}`;
+        const existing = polylinesByKeyRef.current.get(spec.key);
+        if (existing) {
+          if (existing.sig !== sig) {
+            existing.poly.setPath(spec.path);
+            existing.poly.setOptions({
+              strokeColor: spec.color || '#2563EB',
+              strokeWeight: spec.weight,
+              strokeOpacity: spec.opacity,
+            });
+            existing.sig = sig;
+          }
+          if (existing.poly.getMap() !== map) {
+            existing.poly.setMap(map);
+          }
+        } else {
+          const poly = new google.maps.Polyline({
+            path: spec.path,
+            strokeColor: spec.color || '#2563EB',
+            strokeWeight: spec.weight,
+            strokeOpacity: spec.opacity,
+            geodesic: false,
+            clickable: Boolean(spec.veiculoIdToSelect),
+            map,
+          });
+          if (spec.veiculoIdToSelect) {
+            const targetId = spec.veiculoIdToSelect;
+            poly.addListener('click', () => {
+              onSelectVeiculoRef.current?.(targetId);
+            });
+          }
+          polylinesByKeyRef.current.set(spec.key, { poly, sig });
+        }
+      });
     };
 
     if (selectedVeiculoId === 'todos') {
-      clearPolylines();
       onRouteTracingStatusChangeRef.current(false, false);
-      visibleRotas.forEach((rota) => {
+      const specs = visibleRotas.map((rota) => {
         const wps = buildOrderedWaypoints(rota, escola);
         const cacheKey = buildRouteCacheKey(rota, wps);
-        const cached = routeGeometryMemoryCache[cacheKey];
-        drawPath(
-          cached && cached.length >= 2 ? cached : wps,
-          rota.corHex || '#2563EB',
-          4,
-          0.8,
-          rota.veiculoId
-        );
+        const cached = simplifyOverviewPolylines
+          ? undefined
+          : routeGeometryMemoryCache[cacheKey];
+        return {
+          key: `multi:${rota.id}`,
+          path: cached && cached.length >= 2 ? cached : wps,
+          color: rota.corHex || '#2563EB',
+          weight: simplifyOverviewPolylines ? 3 : 4,
+          opacity: simplifyOverviewPolylines ? 0.62 : 0.8,
+          veiculoIdToSelect: rota.veiculoId,
+        };
       });
+      syncPolylines(specs);
       return;
     }
 
     if (!singleSelectedRota || singleWaypoints.length < 2 || !singleRouteCacheKey) {
-      clearPolylines();
+      syncPolylines([]);
       onRouteTracingStatusChangeRef.current(false, false);
       return;
     }
 
-    // Se já estiver em cache em memória, desenha imediatamente sem nova requisição
     const cachedPath = routeGeometryMemoryCache[singleRouteCacheKey];
     if (cachedPath && cachedPath.length >= 2) {
-      clearPolylines();
-      drawPath(cachedPath, singleSelectedRota.corHex || '#2563EB', 5, 0.95);
+      syncPolylines([
+        {
+          key: `single:${singleSelectedRota.id}`,
+          path: cachedPath,
+          color: singleSelectedRota.corHex || '#2563EB',
+          weight: 5,
+          opacity: 0.95,
+        },
+      ]);
       onRouteTracingStatusChangeRef.current(false, true);
       return;
     }
 
-    // Desenha fallback imediato enquanto carrega ou caso routesLib não esteja disponível
-    clearPolylines();
-    drawPath(singleWaypoints, singleSelectedRota.corHex || '#2563EB', 4, 0.65);
+    syncPolylines([
+      {
+        key: `single:${singleSelectedRota.id}`,
+        path: singleWaypoints,
+        color: singleSelectedRota.corHex || '#2563EB',
+        weight: 4,
+        opacity: 0.65,
+      },
+    ]);
 
     if (!routesLib) {
       onRouteTracingStatusChangeRef.current(false, false);
       return;
     }
 
-    // Se esta chave já falhou/foi tentada recentemente sem retry automático
     if (lastFetchedRouteKeyRef.current === singleRouteCacheKey) {
       onRouteTracingStatusChangeRef.current(false, false);
       return;
@@ -501,7 +714,6 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
         google.maps.LatLngLiteral[] | null
       > => {
         const fullPath: google.maps.LatLngLiteral[] = [];
-        // Cada chamada suporta origin + até 25 intermediates + destination = 27 pontos
         const maxChunkPoints = MAX_INTERMEDIATES_PER_REQUEST + 2;
 
         for (
@@ -566,13 +778,15 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
 
         if (resolvedPath && resolvedPath.length >= 2) {
           routeGeometryMemoryCache[singleRouteCacheKey] = resolvedPath;
-          clearPolylines();
-          drawPath(
-            resolvedPath,
-            singleSelectedRota.corHex || '#2563EB',
-            5,
-            0.95
-          );
+          syncPolylines([
+            {
+              key: `single:${singleSelectedRota.id}`,
+              path: resolvedPath,
+              color: singleSelectedRota.corHex || '#2563EB',
+              weight: 5,
+              opacity: 0.95,
+            },
+          ]);
         }
       })
       .catch((err: unknown) => {
@@ -600,9 +814,14 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
     map,
     routesLib,
     selectedVeiculoId,
+    singleSelectedRota,
+    singleWaypoints,
     singleRouteCacheKey,
     multiRouteSignature,
-    clearPolylines,
+    simplifyOverviewPolylines,
+    visibleRotas,
+    escola.lat,
+    escola.lng,
   ]);
 
   return (
@@ -642,54 +861,14 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
         </AdvancedMarkerWithRef>
       )}
 
-      {/* Pinos numerados das paradas */}
-      {markerPositions.map(({ key, rota, parada, position }) => {
-        const isHighlighted = selectedVeiculoId === rota.veiculoId;
-        const size = isHighlighted ? 28 : 24;
-        const fontSize = isHighlighted ? 12 : 11;
-
-        return (
-          <AdvancedMarkerWithRef
-            key={key}
-            position={position}
-            zIndex={(isHighlighted ? 500 : 200) + parada.ordem}
-            anchorLeft="-50%"
-            anchorTop="-50%"
-            title={`${rota.veiculoIdentificacao}${rota.veiculoPlaca ? ` (${rota.veiculoPlaca})` : ''} — Parada #${parada.ordem}: ${parada.alunoNome}`}
-            onMarkerClick={(marker) =>
-              setActiveInfo({
-                kind: 'parada',
-                key,
-                anchor: marker,
-                rota,
-                parada,
-              })
-            }
-          >
-            <div
-              style={{
-                width: `${size}px`,
-                height: `${size}px`,
-                borderRadius: '9999px',
-                backgroundColor: rota.corHex || '#2563EB',
-                color: '#FFFFFF',
-                border: '2.5px solid #FFFFFF',
-                boxShadow: '0 2px 6px rgba(15,23,42,0.38)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                fontSize: `${fontSize}px`,
-                fontWeight: 800,
-                lineHeight: 1,
-                cursor: 'pointer',
-              }}
-            >
-              {parada.ordem}
-            </div>
-          </AdvancedMarkerWithRef>
-        );
-      })}
+      {/* Pinos memorizados das paradas / grupos regionais */}
+      {markerEntries.map((entry) => (
+        <MemoizedStopPin
+          key={entry.key}
+          entry={entry}
+          onSelectEntry={handleSelectEntry}
+        />
+      ))}
 
       {/* InfoWindow de detalhe ao clicar em Escola ou Parada */}
       {activeInfo && (
@@ -704,6 +883,47 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
               <div className="text-slate-600 mt-0.5">
                 {escola.endereco || 'Localização configurada'}
               </div>
+            </div>
+          ) : activeInfo.clusterStops && activeInfo.clusterStops.length > 1 ? (
+            <div className="text-xs leading-relaxed min-w-[225px] text-slate-800 pr-2 space-y-1.5">
+              <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                <span
+                  className="w-2.5 h-2.5 rounded-full inline-block shrink-0"
+                  style={{ backgroundColor: activeInfo.rota.corHex }}
+                />
+                <span>
+                  {activeInfo.rota.veiculoIdentificacao}
+                  {activeInfo.rota.veiculoPlaca
+                    ? ` · ${activeInfo.rota.veiculoPlaca}`
+                    : ''}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-600">
+                Motorista: {activeInfo.rota.condutorNome || 'Não informado'} ·{' '}
+                {activeInfo.clusterStops.length} aluno(s) neste ponto
+              </div>
+              <div className="max-h-32 overflow-y-auto space-y-0.5 border-t border-slate-100 pt-1 text-[11px]">
+                {activeInfo.clusterStops.slice(0, 8).map((st) => (
+                  <div key={st.alunoId}>
+                    <strong>#{st.ordem}</strong> {st.alunoNome} ({st.horarioPrevisto})
+                  </div>
+                ))}
+                {activeInfo.clusterStops.length > 8 && (
+                  <div className="text-slate-500">
+                    +{activeInfo.clusterStops.length - 8} aluno(s)...
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectVeiculoRef.current?.(activeInfo.rota.veiculoId);
+                  setActiveInfo(null);
+                }}
+                className="mt-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold cursor-pointer"
+              >
+                Filtrar somente este veículo
+              </button>
             </div>
           ) : (
             <div className="text-xs leading-relaxed min-w-[220px] text-slate-800 pr-2">
@@ -725,8 +945,28 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
               </div>
               <div className="text-[11px] text-slate-600 mb-1">
                 Motorista: {activeInfo.rota.condutorNome || 'Não informado'} · Cap.{' '}
-                {activeInfo.rota.totalAlunos}/{activeInfo.rota.veiculoCapacidade} lug.
+                {activeInfo.rota.sobeDesceAtivo &&
+                typeof activeInfo.rota.sobeDesceLotacaoPico === 'number'
+                  ? `Pico ${activeInfo.rota.sobeDesceLotacaoPico}/${activeInfo.rota.veiculoCapacidade}`
+                  : `${activeInfo.rota.totalAlunos}/${activeInfo.rota.veiculoCapacidade}`}{' '}
+                lug.
               </div>
+              {activeInfo.rota.sobeDesceAtivo && activeInfo.parada.sobeDesceAcao && (
+                <div
+                  className={`text-[11px] font-bold mb-1 ${
+                    activeInfo.parada.sobeDesceAcao === 'desembarque'
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {activeInfo.parada.sobeDesceAcao === 'desembarque'
+                    ? 'DESCE · Entrega 12:00'
+                    : 'SOBE · Retira 13:00'}
+                  {typeof activeInfo.parada.sobeDesceLotacaoApos === 'number'
+                    ? ` · A bordo: ${activeInfo.parada.sobeDesceLotacaoApos}/${activeInfo.rota.veiculoCapacidade}`
+                    : ''}
+                </div>
+              )}
               <div className="font-bold text-slate-900">
                 {activeInfo.parada.alunoNome}
               </div>
@@ -759,9 +999,9 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = ({
       )}
     </>
   );
-};
+});
 
-export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
+const TransporteGoogleMapBase: React.FC<TransporteGoogleMapProps> = ({
   apiKey,
   rotas,
   selectedVeiculoId,
@@ -772,6 +1012,11 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
 }) => {
   const [isTracingRoad, setIsTracingRoad] = useState(false);
   const [isRoadTraced, setIsRoadTraced] = useState(false);
+  const onSelectVeiculoRef = useRef(onSelectVeiculo);
+
+  useEffect(() => {
+    onSelectVeiculoRef.current = onSelectVeiculo;
+  });
 
   useEffect(() => {
     installGmpRuntimeMonitor();
@@ -781,6 +1026,20 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
     if (selectedVeiculoId === 'todos') return rotas;
     return rotas.filter((r) => r.veiculoId === selectedVeiculoId);
   }, [rotas, selectedVeiculoId]);
+
+  const totalVisibleStops = useMemo(
+    () => visibleRotas.reduce((sum, r) => sum + r.paradas.length, 0),
+    [visibleRotas]
+  );
+
+  const useOverviewGrouping =
+    selectedVeiculoId === 'todos' &&
+    (totalVisibleStops > OVERVIEW_STOP_CLUSTER_THRESHOLD ||
+      visibleRotas.length > OVERVIEW_POLYLINE_DETAIL_LIMIT);
+
+  const simplifyOverviewPolylines =
+    selectedVeiculoId === 'todos' &&
+    visibleRotas.length > OVERVIEW_POLYLINE_DETAIL_LIMIT;
 
   const initialCenter = useMemo<google.maps.LatLngLiteral>(() => {
     if (isValidCoord(escola.lat, escola.lng)) {
@@ -825,10 +1084,11 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
             style={{ width: '100%', height: '100%' }}
           >
             <GoogleMapInner
-              rotas={rotas}
               visibleRotas={visibleRotas}
               selectedVeiculoId={selectedVeiculoId}
               escola={escola}
+              useOverviewGrouping={useOverviewGrouping}
+              simplifyOverviewPolylines={simplifyOverviewPolylines}
               onSelectVeiculo={onSelectVeiculo}
               onAuthFailure={onAuthFailure}
               onQuotaExceeded={onQuotaExceeded}
@@ -836,6 +1096,12 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
             />
           </GoogleMap>
         </APIProvider>
+
+        {useOverviewGrouping && (
+          <div className="pointer-events-none absolute top-3 left-3 z-10 rounded-lg bg-white/95 border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-sm">
+            Visão agrupada ({totalVisibleStops} paradas) • Selecione um veículo para ver o traçado completo
+          </div>
+        )}
 
         {/* Indicador sutil de traçado viário quando 1 veículo está selecionado */}
         {selectedVeiculoId !== 'todos' && (isTracingRoad || isRoadTraced) && (
@@ -871,7 +1137,7 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
               key={rota.id}
               type="button"
               onClick={() =>
-                onSelectVeiculo?.(
+                onSelectVeiculoRef.current?.(
                   selectedVeiculoId === rota.veiculoId ? 'todos' : rota.veiculoId
                 )
               }
@@ -899,3 +1165,14 @@ export const TransporteGoogleMap: React.FC<TransporteGoogleMapProps> = ({
     </div>
   );
 };
+
+export const TransporteGoogleMap = React.memo(
+  TransporteGoogleMapBase,
+  (prev, next) =>
+    prev.apiKey === next.apiKey &&
+    prev.rotas === next.rotas &&
+    prev.selectedVeiculoId === next.selectedVeiculoId &&
+    prev.escola.lat === next.escola.lat &&
+    prev.escola.lng === next.escola.lng &&
+    prev.escola.endereco === next.escola.endereco
+);
