@@ -17,6 +17,7 @@ import {
   TransporteAluno,
   TransporteEndereco,
   TransporteVeiculo,
+  TransporteVeiculoTipo,
   TransporteViagem,
 } from '../types';
 
@@ -92,12 +93,13 @@ function makeVeiculo(
   id: string,
   identificacao: string,
   capacidade: number,
-  ativo = true
+  ativo = true,
+  tipo: TransporteVeiculoTipo = 'van'
 ): TransporteVeiculo {
   return {
     id,
     identificacao,
-    tipo: capacidade >= 20 ? 'ônibus' : 'van',
+    tipo,
     capacidade,
     condutorNome: `Motorista ${identificacao}`,
     condutorTelefone: '(19) 99999-0000',
@@ -523,9 +525,9 @@ function runAllTests() {
     // Ônibus 01 (44 lugares) comportaria todos os 24 por assento, mas 24 paradas + deslocamento
     // ultrapassariam 65 min, forçando a divisão automática com outros veículos disponíveis.
     const veiculos = [
-      makeVeiculo('bus_1', 'Ônibus 01', 44),
-      makeVeiculo('bus_2', 'Ônibus 02', 44),
-      makeVeiculo('van_3', 'Van Apoio 03', 15),
+      makeVeiculo('bus_1', 'Ônibus 01', 44, true, 'ônibus'),
+      makeVeiculo('bus_2', 'Ônibus 02', 44, true, 'ônibus'),
+      makeVeiculo('van_3', 'Van Apoio 03', 15, true, 'van'),
     ];
 
     const res = optimizeTripRoutes({
@@ -563,7 +565,7 @@ function runAllTests() {
       escola: ESCOLA,
       alunos,
       enderecos,
-      veiculos: [makeVeiculo('bus_1', 'Ônibus 01', 44)],
+      veiculos: [makeVeiculo('bus_1', 'Ônibus 01', 44, true, 'ônibus')],
       config: { tempoParadaPorAlunoMin: 2 },
     });
     assert.equal(singleBusRes.rotas.length, 1);
@@ -1163,7 +1165,7 @@ function runAllTests() {
       ordem: 5,
     };
 
-    const bus40 = makeVeiculo('v_bus_18', 'Carro 2001', 40, true);
+    const bus40 = makeVeiculo('v_bus_18', 'Carro 2001', 40, true, 'ônibus');
     const van1: TransporteVeiculo = { ...makeVeiculo('v_van1_18', 'Carro 1001', 8, true), tipo: 'van' };
     const van2: TransporteVeiculo = { ...makeVeiculo('v_van2_18', 'Carro 1002', 8, true), tipo: 'van' };
     const vanReserva1: TransporteVeiculo = {

@@ -1485,7 +1485,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     rotasForTrip.forEach((r) => {
       usedVehicleIds.add(r.veiculoId);
       if (r.status === 'confirmada') return;
-      if (isVolta1800 && r.veiculoTipo === 'ônibus') return;
+      const effectiveTipo = veiculoById.get(r.veiculoId)?.tipo || r.veiculoTipo;
+      if (isVolta1800 && effectiveTipo === 'ônibus') return;
       const freeSeats = r.veiculoCapacidade - r.paradas.length;
       if (freeSeats > 0) {
         const fleet = resolveRotaFleetDisplay(r);
@@ -2003,7 +2004,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       setLocalError('Não é possível transferir aluno para uma rota confirmada/travada.');
       return;
     }
-    if (isVolta1800 && targetRota.veiculoTipo === 'ônibus') {
+    const targetEffectiveTipo =
+      veiculoById.get(targetRota.veiculoId)?.tipo || targetRota.veiculoTipo;
+    if (isVolta1800 && targetEffectiveTipo === 'ônibus') {
       setLocalError('Ônibus não podem ser utilizados na entrega das 18:00.');
       return;
     }
@@ -2085,7 +2088,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       setLocalError('Destrave a rota de destino antes de alocar um aluno excedente.');
       return;
     }
-    if (isVolta1800 && targetRota.veiculoTipo === 'ônibus') {
+    const targetEffectiveTipo =
+      veiculoById.get(targetRota.veiculoId)?.tipo || targetRota.veiculoTipo;
+    if (isVolta1800 && targetEffectiveTipo === 'ônibus') {
       setLocalError('Ônibus não podem ser utilizados na entrega das 18:00.');
       return;
     }
@@ -2295,11 +2300,12 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
 
       const rows = rotasForTrip.map((r) => {
         const fleet = resolveRotaFleetDisplay(r);
+        const effectiveTipo = veiculoById.get(r.veiculoId)?.tipo || r.veiculoTipo;
         return [
           fleet.prefixo || fleet.identificacao,
           fleet.placa,
           fleet.motorista,
-          r.veiculoTipo === 'ônibus' ? 'Ônibus' : 'Van',
+          effectiveTipo === 'ônibus' ? 'Ônibus' : 'Van',
           `${fleet.capacidade} lug.`,
           `${r.totalAlunos}/${fleet.capacidade}`,
           `${r.horarioSaidaPrevisto} - ${r.horarioChegadaPrevisto}`,

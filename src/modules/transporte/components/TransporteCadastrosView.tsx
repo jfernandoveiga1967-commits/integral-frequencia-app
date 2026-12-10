@@ -232,6 +232,12 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
       isSimulatedTransporteVeiculo(v)
     ).length;
     const activeFleetCount = veiculos.filter((v) => v.ativo).length;
+    const activeBusesCount = veiculos.filter(
+      (v) => v.ativo && v.tipo === 'ônibus'
+    ).length;
+    const activeVansCount = veiculos.filter(
+      (v) => v.ativo && v.tipo === 'van'
+    ).length;
     const reserveCount = veiculos.filter(
       (v) =>
         !v.ativo &&
@@ -252,6 +258,10 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
             </h3>
             <p className="text-xs text-slate-500">
               <strong className="text-slate-700">{activeFleetCount} ativo(s)</strong> (
+              <span className="font-mono font-semibold text-indigo-700">{activeBusesCount} ônibus</span>
+              {' · '}
+              <span className="font-mono font-semibold text-slate-700">{activeVansCount} vans</span>
+              {' · '}
               <span className="font-mono">{totalActiveSeats}</span> lugares disponíveis por viagem)
               {reserveCount > 0 && (
                 <span className="ml-1.5 text-amber-700 font-medium">
@@ -283,9 +293,9 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     },
                     {
                       pendingMessage:
-                        'Carregando Frota Oficial Real (48 veículos) e limpando vínculos fictícios no Firestore...',
+                        'Carregando Frota Oficial Real (2 ônibus de 30 lugares, 43 vans ativas e 3 reservas) no Firestore...',
                       successMessage:
-                        'Frota Oficial Real do Colégio Crescer carregada (48 veículos: 45 ativos + 3 reserva) e vínculos fictícios limpos.',
+                        'Frota Oficial Real do Colégio Crescer carregada (48 veículos: 2 ônibus de 30 lugares, 43 vans ativas e 3 vans reserva).',
                     }
                   );
                 } finally {
@@ -511,8 +521,51 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                             <span className="text-slate-400">—</span>
                           )}
                         </td>
-                        <td className="py-2.5 px-4 capitalize text-slate-700">
-                          {v.tipo}
+                        <td className="py-2.5 px-4">
+                          <select
+                            aria-label={`Tipo do veículo ${prefixo}`}
+                            value={v.tipo}
+                            disabled={isBusy}
+                            onChange={async (e) => {
+                              const nextTipo =
+                                e.target.value === 'ônibus' ? 'ônibus' : 'van';
+                              if (nextTipo === v.tipo || isBusy) return;
+                              setIsSaving(true);
+                              try {
+                                await runConfirmedAction(
+                                  async () => {
+                                    await saveTransporteVeiculo({
+                                      veiculo: {
+                                        ...v,
+                                        tipo: nextTipo,
+                                      },
+                                      anterior: v,
+                                      actor: getActorLabel(currentUser),
+                                    });
+                                    await onDataUpdated();
+                                  },
+                                  {
+                                    pendingMessage: `Atualizando tipo do ${v.identificacao} para ${
+                                      nextTipo === 'ônibus' ? 'Ônibus' : 'Van'
+                                    }...`,
+                                    successMessage: `${v.identificacao} atualizado para ${
+                                      nextTipo === 'ônibus' ? 'Ônibus' : 'Van'
+                                    }.`,
+                                  }
+                                );
+                              } finally {
+                                setIsSaving(false);
+                              }
+                            }}
+                            className={`px-2 py-1 rounded-lg border text-xs font-semibold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500/20 ${
+                              v.tipo === 'ônibus'
+                                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                : 'bg-white text-slate-700 border-slate-300'
+                            }`}
+                          >
+                            <option value="van">Van</option>
+                            <option value="ônibus">Ônibus</option>
+                          </select>
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
                           {v.capacidade} lugares

@@ -36,6 +36,7 @@ import {
   fetchTransporteRotasBySentido,
   fetchTransporteRotasByViagem,
   getActorLabel,
+  reconcileOfficialCrescerFleetTypesInFirestore,
 } from '../services/transporteFirestoreService';
 import {
   DEFAULT_ANO_LETIVO_TRANSPORTE,
@@ -145,6 +146,7 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
   const loadedIdaYearsRef = useRef<Set<number>>(new Set());
   const loadedAllRotasRef = useRef<boolean>(false);
   const seedAttemptedRef = useRef<boolean>(false);
+  const fleetReconcileAttemptedRef = useRef<boolean>(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -440,7 +442,24 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
           'veiculos',
           'Frota',
           fetchAllTransporteVeiculos,
-          setVeiculos
+          (list) => {
+            setVeiculos(list);
+            if (list.length > 0 && !fleetReconcileAttemptedRef.current) {
+              fleetReconcileAttemptedRef.current = true;
+              void reconcileOfficialCrescerFleetTypesInFirestore({
+                veiculos: list,
+                actor,
+              })
+                .then((res) => {
+                  if (isMountedRef.current && res.migratedCount > 0) {
+                    setVeiculos(res.updatedVeiculos);
+                  }
+                })
+                .catch(() => {
+                  // Falha eventual de migração em segundo plano não bloqueia a exibição da tela
+                });
+            }
+          }
         ),
         runIndependent('alunos', 'Alunos', fetchAllTransporteAlunos, setAlunos),
         runIndependent(

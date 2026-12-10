@@ -10,7 +10,7 @@ import {
   sortRoutesByCarroPrefix,
 } from '../utils/manifestPdfGenerator';
 import { DEFAULT_TRANSPORTE_VIAGENS } from '../utils/viagensDefaults';
-import { TransporteRota, TransporteVeiculo } from '../types';
+import { TransporteRota, TransporteVeiculo, TransporteVeiculoTipo } from '../types';
 
 function makeRoute(params: {
   id: string;
@@ -21,6 +21,7 @@ function makeRoute(params: {
   placa: string;
   motorista: string;
   capacidade: number;
+  veiculoTipo?: TransporteVeiculoTipo;
   alunosCount?: number;
   anoLetivo?: number;
 }): TransporteRota {
@@ -54,7 +55,7 @@ function makeRoute(params: {
     veiculoPrefixo: params.carro,
     veiculoIdentificacao: `Carro ${params.carro}`,
     veiculoPlaca: params.placa,
-    veiculoTipo: params.capacidade >= 23 ? 'ônibus' : 'van',
+    veiculoTipo: params.veiculoTipo || 'van',
     veiculoCapacidade: params.capacidade,
     condutorNome: params.motorista,
     condutorTelefone: '',
@@ -114,7 +115,7 @@ async function runManifestPdfGeneratorTests() {
         carro: '2012',
         identificacao: 'Carro 2012',
         placa: 'FGA1964',
-        tipo: 'ônibus',
+        tipo: 'van',
         capacidade: 39,
         condutorNome: 'ADRIANA',
         condutorTelefone: '',
@@ -153,6 +154,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
+    veiculoTipo: 'ônibus',
   });
 
   const sorted = sortRoutesByCarroPrefix([r2012, r1013, r1005], veiculos);
@@ -217,6 +219,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
+    veiculoTipo: 'ônibus',
   });
   const rVolta12 = makeRoute({
     id: 'r_v12_1013',
@@ -238,6 +241,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
+    veiculoTipo: 'ônibus',
     anoLetivo: 2026,
   });
 

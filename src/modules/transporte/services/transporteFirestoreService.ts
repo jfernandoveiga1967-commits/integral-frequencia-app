@@ -46,6 +46,7 @@ import {
 } from '../utils/viagensDefaults';
 import {
   buildOfficialCrescerFleet,
+  computeOfficialFleetReclassificationUpdates,
   isFictitiousTransporteVeiculo,
 } from '../utils/officialFleet';
 import {
@@ -1202,6 +1203,128 @@ export interface OfficialFleetSyncResult {
   cleanedDraftRoutesCount: number;
 }
 
+export const OFFICIAL_FLEET_2_BUS_MIGRATION_SENTINEL_ID =
+  'migracao_frota_2_onibus_v1';
+
+export interface OfficialFleetReclassificationResult {
+  migratedCount: number;
+  alreadyMigrated: boolean;
+  updatedVeiculos: TransporteVeiculo[];
+}
+
+export async function reconcileOfficialCrescerFleetTypesInFirestore(
+  params: {
+    veiculos: TransporteVeiculo[];
+    actor: string;
+  },
+  db: Firestore = defaultDb
+): Promise<OfficialFleetReclassificationResult> {
+  if (params.veiculos.length === 0) {
+    return {
+      migratedCount: 0,
+      alreadyMigrated: false,
+      updatedVeiculos: params.veiculos,
+    };
+  }
+
+  await ensureFirestoreReadyForRead(db);
+
+  const sentinelRef = doc(
+    db,
+    'transporte_config',
+    OFFICIAL_FLEET_2_BUS_MIGRATION_SENTINEL_ID
+  );
+  try {
+    const sentinelSnap = await withFirestoreTimeout(
+      getDoc(sentinelRef),
+      FIRESTORE_READ_TIMEOUT_MS,
+      'verificar reclassificação oficial da frota'
+    );
+    if (sentinelSnap.exists()) {
+      return {
+        migratedCount: 0,
+        alreadyMigrated: true,
+        updatedVeiculos: params.veiculos,
+      };
+    }
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.GET,
+      `transporte_config/${OFFICIAL_FLEET_2_BUS_MIGRATION_SENTINEL_ID}`
+    );
+    throw error;
+  }
+
+  const updates = computeOfficialFleetReclassificationUpdates(params.veiculos);
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  const updatedById = new Map<string, TransporteVeiculo>();
+
+  updates.forEach(({ after }) => {
+    const payload = sanitizeVeiculoPayload(after);
+    updatedById.set(payload.id, payload);
+    batch.set(doc(db, 'transporte_veiculos', payload.id), payload);
+  });
+
+  if (updates.length > 0) {
+    const auditId = generateTransporteId('aud');
+    batch.set(
+      doc(db, 'transporte_auditoria', auditId),
+      sanitizeForFirestore({
+        id: auditId,
+        quem: normalizeActorLabel(params.actor),
+        quando: nowIso,
+        acao: 'RECLASSIFICACAO_FROTA_2_ONIBUS',
+        colecao: 'transporte_veiculos',
+        documentoId: 'frota_oficial_2_onibus_43_vans',
+        valorAnterior: updates.map((u) => ({
+          id: u.before.id,
+          carro: u.before.carro || null,
+          tipo: u.before.tipo,
+          capacidade: u.before.capacidade,
+        })),
+        valorNovo: updates.map((u) => ({
+          id: u.after.id,
+          carro: u.after.carro || null,
+          tipo: u.after.tipo,
+          capacidade: u.after.capacidade,
+        })),
+      })
+    );
+  }
+
+  batch.set(
+    sentinelRef,
+    sanitizeForFirestore({
+      anoLetivoAtivo: DEFAULT_ANO_LETIVO_TRANSPORTE,
+      atualizadoEm: nowIso,
+    })
+  );
+
+  await commitBatchWithGuard(
+    batch,
+    db,
+    'transporte_veiculos',
+    'reclassificar frota oficial para 2 ônibus (30 lugares) e vans',
+    FIRESTORE_BULK_WRITE_TIMEOUT_MS
+  );
+
+  const updatedVeiculos = params.veiculos
+    .map((v) => updatedById.get(v.id) || v)
+    .sort((a, b) => {
+      const aKey = String(a.carro || a.identificacao || '');
+      const bKey = String(b.carro || b.identificacao || '');
+      return aKey.localeCompare(bKey, 'pt-BR', { numeric: true });
+    });
+
+  return {
+    migratedCount: updates.length,
+    alreadyMigrated: false,
+    updatedVeiculos,
+  };
+}
+
 export async function syncOfficialCrescerFleet(
   params: {
     actor: string;
@@ -1240,6 +1363,7 @@ export async function syncOfficialCrescerFleet(
       r.veiculoIdentificacao !== official.identificacao ||
       (r.veiculoPlaca || '') !== (official.placa || '') ||
       (r.veiculoPrefixo || '') !== (official.carro || '') ||
+      r.veiculoTipo !== official.tipo ||
       r.condutorNome !== official.condutorNome ||
       r.veiculoCapacidade !== official.capacidade ||
       !official.ativo
@@ -1247,7 +1371,7 @@ export async function syncOfficialCrescerFleet(
   });
 
   type BatchOp =
-    | { kind: 'set'; col: 'transporte_veiculos' | 'transporte_auditoria'; id: string; data: DocumentData }
+    | { kind: 'set'; col: 'transporte_veiculos' | 'transporte_auditoria' | 'transporte_config'; id: string; data: DocumentData }
     | { kind: 'delete'; col: 'transporte_veiculos' | 'transporte_rotas'; id: string };
 
   const ops: BatchOp[] = [];
@@ -1280,6 +1404,15 @@ export async function syncOfficialCrescerFleet(
   const activeCount = officialFleet.filter((v) => v.ativo).length;
   const reserveCount = officialFleet.length - activeCount;
   const nowIso = new Date().toISOString();
+  ops.push({
+    kind: 'set',
+    col: 'transporte_config',
+    id: OFFICIAL_FLEET_2_BUS_MIGRATION_SENTINEL_ID,
+    data: sanitizeForFirestore({
+      anoLetivoAtivo: DEFAULT_ANO_LETIVO_TRANSPORTE,
+      atualizadoEm: nowIso,
+    }),
+  });
   const auditId = generateTransporteId('aud');
   ops.push({
     kind: 'set',
@@ -1300,6 +1433,8 @@ export async function syncOfficialCrescerFleet(
         totalOficial: officialFleet.length,
         ativos: activeCount,
         reserva: reserveCount,
+        onibusOficiais: 2,
+        vansAtivas: activeCount - 2,
       },
     }),
   });
@@ -1474,6 +1609,47 @@ export async function clearSimulatedTransporteFleet(
   return { deletedCount: targets.length };
 }
 
+function sanitizeVeiculoPayload(veiculo: TransporteVeiculo): TransporteVeiculo {
+  const identificacao = clampOptStr(veiculo.identificacao, 120);
+  if (!identificacao) {
+    throw new Error('Identificação do veículo é obrigatória.');
+  }
+  const capRaw = Number(veiculo.capacidade);
+  if (!Number.isFinite(capRaw) || capRaw < 1 || capRaw > 120) {
+    throw new Error('Capacidade do veículo deve ser um número entre 1 e 120.');
+  }
+
+  const veiculoId = clampOptStr(veiculo.id, 160) || generateTransporteId('veic');
+  const placa = clampOptStr(veiculo.placa, 24).toUpperCase();
+  const carro = clampOptStr(veiculo.carro, 40);
+  const statusOperacional =
+    veiculo.statusOperacional === 'reserva' ||
+    veiculo.statusOperacional === 'inativo' ||
+    veiculo.statusOperacional === 'ativo'
+      ? veiculo.statusOperacional
+      : veiculo.ativo
+      ? 'ativo'
+      : 'inativo';
+  const isSim = veiculo.simulacao === true || veiculoId.startsWith('sim_veic_');
+
+  return sanitizeForFirestore({
+    id: veiculoId,
+    ...(carro ? { carro } : {}),
+    identificacao,
+    ...(placa ? { placa } : {}),
+    tipo: veiculo.tipo === 'ônibus' ? 'ônibus' : 'van',
+    capacidade: Math.round(capRaw),
+    condutorNome: clampOptStr(veiculo.condutorNome, 160),
+    condutorTelefone: clampOptStr(veiculo.condutorTelefone, 40),
+    regiaoRota: clampOptStr(veiculo.regiaoRota, 160),
+    monitorNome: clampOptStr(veiculo.monitorNome, 160),
+    monitorTelefone: clampOptStr(veiculo.monitorTelefone, 40),
+    ativo: Boolean(veiculo.ativo),
+    statusOperacional,
+    ...(isSim ? { simulacao: true } : {}),
+  });
+}
+
 export async function saveTransporteVeiculo(
   params: {
     veiculo: TransporteVeiculo;
@@ -1482,45 +1658,7 @@ export async function saveTransporteVeiculo(
   },
   db: Firestore = defaultDb
 ): Promise<void> {
-  const identificacao = clampOptStr(params.veiculo.identificacao, 120);
-  if (!identificacao) {
-    throw new Error('Identificação do veículo é obrigatória.');
-  }
-  const capRaw = Number(params.veiculo.capacidade);
-  if (!Number.isFinite(capRaw) || capRaw < 1 || capRaw > 120) {
-    throw new Error('Capacidade do veículo deve ser um número entre 1 e 120.');
-  }
-
-  const veiculoId = clampOptStr(params.veiculo.id, 160) || generateTransporteId('veic');
-  const placa = clampOptStr(params.veiculo.placa, 24).toUpperCase();
-  const carro = clampOptStr(params.veiculo.carro, 40);
-  const statusOperacional =
-    params.veiculo.statusOperacional === 'reserva' ||
-    params.veiculo.statusOperacional === 'inativo' ||
-    params.veiculo.statusOperacional === 'ativo'
-      ? params.veiculo.statusOperacional
-      : params.veiculo.ativo
-      ? 'ativo'
-      : 'inativo';
-  const isSim =
-    params.veiculo.simulacao === true || veiculoId.startsWith('sim_veic_');
-
-  const veiculoPayload: TransporteVeiculo = sanitizeForFirestore({
-    id: veiculoId,
-    ...(carro ? { carro } : {}),
-    identificacao,
-    ...(placa ? { placa } : {}),
-    tipo: params.veiculo.tipo === 'ônibus' ? 'ônibus' : 'van',
-    capacidade: Math.round(capRaw),
-    condutorNome: clampOptStr(params.veiculo.condutorNome, 160),
-    condutorTelefone: clampOptStr(params.veiculo.condutorTelefone, 40),
-    regiaoRota: clampOptStr(params.veiculo.regiaoRota, 160),
-    monitorNome: clampOptStr(params.veiculo.monitorNome, 160),
-    monitorTelefone: clampOptStr(params.veiculo.monitorTelefone, 40),
-    ativo: Boolean(params.veiculo.ativo),
-    statusOperacional,
-    ...(isSim ? { simulacao: true } : {}),
-  });
+  const veiculoPayload = sanitizeVeiculoPayload(params.veiculo);
 
   const nowIso = new Date().toISOString();
   const batch = writeBatch(db);
