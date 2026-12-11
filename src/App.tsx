@@ -38,7 +38,7 @@ import {
   parseUpdatedAtMs,
 } from './utils/storageUtils';
 import { loadLocalQuadroAtribuicoes, saveLocalQuadroAtribuicoes, reconcileAtribuicoesWithTurmas, generateTurmaAtribuicaoId } from './utils/atribuicoesStorage';
-import { getISOWeekNumber, getWeekInfo, toISODateString, formatDateBR, formatDiasFrequencia } from './utils/dateUtils';
+import { getISOWeekNumber, getWeekInfo, toISODateString, formatDateBR, formatDiasFrequencia, isHolidayOrRecess, mergeHolidaysIdempotent, deduplicateHolidaysList, sanitizeMisplacedAndDuplicate2026Holidays } from './utils/dateUtils';
 import { sortTurmasPedagogical } from './utils/turmaUtils';
 import { getDailyConsolidatedMetrics } from './utils/frequenciaUtils';
 import { getStoredUser, saveStoredUser, getLocalUsersList, saveLocalUsersList, normalizeAndDeduplicateUsers, ADMIN_EMAIL, PRESET_USERS, isCoordenador, isAdmin, isTabAllowed, getUserAllowedTabs, isPurgedUser } from './utils/authUtils';
@@ -142,6 +142,7 @@ import {
   batchSyncSchedulesToFirestore,
   saveHolidayToFirestore,
   deleteHolidayFromFirestore,
+  batchDeleteHolidaysFromFirestore,
   batchSaveHolidaysToFirestore,
   testFirestoreConnection,
   getIsFirestoreQuotaExceeded,
@@ -181,6 +182,9 @@ export default function App() {
   const [activitiesList, setActivitiesList] = useState<ActivityItem[]>(() => loadActivities());
   const [schedules, setSchedules] = useState<ScheduleBlock[]>(() => loadSchedules());
   const [holidays, setHolidays] = useState<HolidayItem[]>(() => loadHolidays());
+  const holidaysRef = useRef<HolidayItem[]>(holidays);
+  holidaysRef.current = holidays;
+  const sanitizedDeletedHolidayIdsRef = useRef<Set<string>>(new Set());
   const [students, setStudents] = useState<Student[]>(() => {
     const local = loadStudents().filter((s) => !isMockStudent(s));
     return local.length > 0 ? local : INITIAL_STUDENTS.map((s) => normalizeStudent(s));
@@ -658,7 +662,7 @@ export default function App() {
   const shouldSyncUsers = isLogged; // Otimização ativa: a lista de 24 usuários só é sincronizada após o login; antes do login, a autenticação faz busca pontual por e-mail no Firestore
   const shouldSyncActivities = isLogged && (isCoord || isTabAllowed('momento', currentUser) || isTabAllowed('frequencia', currentUser) || isTabAllowed('semanario', currentUser) || isTabAllowed('alunos', currentUser) || isTabAllowed('relatorio', currentUser) || isTabAllowed('usuarios', currentUser));
   const shouldSyncSchedules = isLogged && (isCoord || isTabAllowed('momento', currentUser) || isTabAllowed('frequencia', currentUser) || isTabAllowed('semanario', currentUser) || isTabAllowed('biblioteca', currentUser) || isTabAllowed('usuarios', currentUser) || isTabAllowed('financeiro', currentUser));
-  const shouldSyncHolidays = isLogged && (isCoord || isTabAllowed('ponto', currentUser) || isTabAllowed('semanario', currentUser) || isTabAllowed('relatorio', currentUser) || isTabAllowed('usuarios', currentUser) || isTabAllowed('financeiro', currentUser));
+  const shouldSyncHolidays = isLogged && (isCoord || isTabAllowed('momento', currentUser) || isTabAllowed('frequencia', currentUser) || isTabAllowed('ponto', currentUser) || isTabAllowed('semanario', currentUser) || isTabAllowed('relatorio', currentUser) || isTabAllowed('usuarios', currentUser) || isTabAllowed('financeiro', currentUser));
   const shouldSyncPonto = isLogged && (isCoord || isTabAllowed('ponto', currentUser) || isTabAllowed('financeiro', currentUser));
   const shouldSyncSemanario = isLogged && (isCoord || isTabAllowed('semanario', currentUser) || isTabAllowed('biblioteca', currentUser) || isTabAllowed('financeiro', currentUser));
   const shouldSyncQuadro = isLogged && (isCoord || isTabAllowed('momento', currentUser) || isTabAllowed('alunos', currentUser) || isTabAllowed('usuarios', currentUser));
@@ -879,31 +883,51 @@ export default function App() {
         const initialMap = new Map<string, HolidayItem>();
         INITIAL_HOLIDAYS.forEach((initH) => {
           initialMap.set(initH.id, initH);
-          initialMap.set(initH.name.toLowerCase().trim(), initH);
+          const initYear = (initH.date || '').slice(0, 4);
+          if (initYear) {
+            initialMap.set(`${initYear}|${initH.name.toLowerCase().trim()}`, initH);
+          }
         });
 
-        let needsSync = false;
         const normalized = fsHolidays.map((h) => {
           let updated = { ...h };
           if ((updated.type as string) === 'ferias' || (updated.type as string) === 'ponto_facultativo') {
             updated.type = 'recesso';
-            needsSync = true;
+          }
+          const hYear = (updated.date || '').slice(0, 4);
+          if (typeof updated.ano !== 'number' && /^\d{4}$/.test(hYear)) {
+            updated.ano = Number(hYear);
           }
           if (!updated.endDate || updated.endDate === updated.date) {
             const hName = (updated.name || '').toLowerCase().trim();
-            const match = initialMap.get(updated.id) || (hName ? initialMap.get(hName) : undefined);
+            const match =
+              initialMap.get(updated.id) ||
+              (hYear && hName ? initialMap.get(`${hYear}|${hName}`) : undefined);
             if (match && match.endDate && match.endDate !== updated.endDate) {
               updated.endDate = match.endDate;
-              needsSync = true;
             }
           }
           return updated;
         });
 
-        setHolidays(normalized);
-        saveHolidays(normalized);
+        const { cleaned, removedIds } = sanitizeMisplacedAndDuplicate2026Holidays(normalized);
+        const cleanHolidays = deduplicateHolidaysList(cleaned);
+        holidaysRef.current = cleanHolidays;
+        setHolidays(cleanHolidays);
+        saveHolidays(cleanHolidays);
+
+        const pendingRemoteDeletes = removedIds.filter(
+          (id) => !sanitizedDeletedHolidayIdsRef.current.has(id)
+        );
+        if (pendingRemoteDeletes.length > 0) {
+          pendingRemoteDeletes.forEach((id) => sanitizedDeletedHolidayIdsRef.current.add(id));
+          batchDeleteHolidaysFromFirestore(pendingRemoteDeletes).catch((err) =>
+            console.warn('Falha ao limpar feriados duplicados no Firestore:', err)
+          );
+        }
       } else {
         const defaultHols = loadHolidays();
+        holidaysRef.current = defaultHols;
         setHolidays(defaultHols);
       }
     });
@@ -2079,28 +2103,54 @@ export default function App() {
 
   // Holiday and Recess Management Handlers
   const handleSaveHoliday = (holiday: HolidayItem) => {
-    setHolidays((prev) => {
-      const filtered = prev.filter((h) => h.id !== holiday.id);
-      const updated = [...filtered, holiday].sort((a, b) => a.date.localeCompare(b.date));
-      saveHolidays(updated);
-      return updated;
-    });
-    saveHolidayToFirestore(holiday).catch((err) => console.warn('Falha na gravação remota:', err));
+    const derivedYear = parseInt((holiday.date || '').slice(0, 4), 10);
+    const normalizedHoliday: HolidayItem = {
+      ...holiday,
+      ano:
+        typeof holiday.ano === 'number' && !isNaN(holiday.ano)
+          ? holiday.ano
+          : !isNaN(derivedYear)
+          ? derivedYear
+          : undefined,
+    };
+    const filtered = (holidaysRef.current || []).filter((h) => h.id !== normalizedHoliday.id);
+    const updated = deduplicateHolidaysList([...filtered, normalizedHoliday]);
+    holidaysRef.current = updated;
+    setHolidays(updated);
+    saveHolidays(updated);
+    saveHolidayToFirestore(normalizedHoliday).catch((err) => console.warn('Falha na gravação remota:', err));
   };
 
   const handleDeleteHoliday = (holidayId: string) => {
-    setHolidays((prev) => {
-      const updated = prev.filter((h) => h.id !== holidayId);
-      saveHolidays(updated);
-      return updated;
-    });
+    const updated = (holidaysRef.current || []).filter((h) => h.id !== holidayId);
+    holidaysRef.current = updated;
+    setHolidays(updated);
+    saveHolidays(updated);
     deleteHolidayFromFirestore(holidayId).catch((err) => console.warn('Falha na gravação remota:', err));
   };
 
   const handleBatchSaveHolidays = (batch: HolidayItem[]) => {
-    setHolidays(batch);
-    saveHolidays(batch);
-    batchSaveHolidaysToFirestore(batch).catch((err) => console.warn('Falha na gravação remota:', err));
+    const { cleaned, removedIds } = sanitizeMisplacedAndDuplicate2026Holidays(holidaysRef.current || []);
+    const { merged, changedItems } = mergeHolidaysIdempotent(cleaned, batch);
+    holidaysRef.current = merged;
+    setHolidays(merged);
+    saveHolidays(merged);
+
+    const pendingRemoteDeletes = removedIds.filter(
+      (id) => !sanitizedDeletedHolidayIdsRef.current.has(id)
+    );
+    if (pendingRemoteDeletes.length > 0) {
+      pendingRemoteDeletes.forEach((id) => sanitizedDeletedHolidayIdsRef.current.add(id));
+      batchDeleteHolidaysFromFirestore(pendingRemoteDeletes).catch((err) =>
+        console.warn('Falha ao limpar feriados duplicados no Firestore:', err)
+      );
+    }
+
+    if (changedItems.length > 0) {
+      batchSaveHolidaysToFirestore(changedItems).catch((err) =>
+        console.warn('Falha na gravação remota:', err)
+      );
+    }
   };
 
   // Ponto Records & Closings Handlers
@@ -2363,6 +2413,9 @@ export default function App() {
     if (!currentUser) return;
 
     const runGlobalDepartureCheck = () => {
+      if (isHolidayOrRecess(selectedDate, holidays)) {
+        return;
+      }
       cleanOldDepartureAlertStorageKeys(selectedDate);
 
       const newAlerts = evaluateDepartureAlerts({
@@ -2429,6 +2482,7 @@ export default function App() {
     records,
     effectiveQuadroAtribuicoes,
     selectedDate,
+    holidays,
   ]);
 
   // Navigate from Atividades do Momento directly to attendance sheet with filters
@@ -2520,8 +2574,11 @@ export default function App() {
     return getDailyConsolidatedMetrics(todayStr, students, records, activeHeaderTurma);
   }, [todayStr, students, records, activeHeaderTurma]);
 
-  // Ano letivo ativo para o cabeçalho (segue a aba Alunos e Turmas quando aberta; padrão 2026)
-  const activeHeaderYear = activeTab === 'alunos' ? selectedAcademicYear : 2026;
+  // Ano letivo ativo para o cabeçalho (segue a aba Alunos e Turmas quando aberta; ou o ano da data/semana selecionada)
+  const activeHeaderYear =
+    activeTab === 'alunos'
+      ? selectedAcademicYear
+      : parseInt((selectedDate || '').split('-')[0], 10) || selectedAcademicYear;
 
   // Total Matriculados reativo conectado ao estado compartilhado `students`,
   // filtrando estritamente alunos ATIVOS (status === 'ativo'/'regular') do ano letivo ativo (e turma selecionada, se houver)

@@ -198,6 +198,7 @@ service cloud.firestore {
         && data.usaTransporte is bool
         && data.viagensIds is list
         && data.viagensIds.size() <= 20
+        && isOptBool(data.get('viagensManualOverride', null))
         && data.ativo is bool
         && isValidAnoLetivo(data.anoLetivo)
         && isOptString(data.get('responsavelNome', null), 160)
@@ -233,15 +234,18 @@ service cloud.firestore {
     function isValidTransporteVeiculo(data) {
       return data.keys().hasAll(['id', 'identificacao', 'tipo', 'capacidade', 'ativo'])
         && isNonEmptyString(data.id, 160)
+        && isOptString(data.get('carro', null), 40)
         && isNonEmptyString(data.identificacao, 120)
         && isOptString(data.get('placa', null), 24)
-        && data.tipo in ['van', 'ônibus']
+        && data.tipo in ['van', 'ônibus', 'micro-ônibus']
         && data.capacidade is number && data.capacidade > 0 && data.capacidade <= 120
         && isOptString(data.get('condutorNome', null), 160)
         && isOptString(data.get('condutorTelefone', null), 40)
+        && isOptString(data.get('regiaoRota', null), 160)
         && isOptString(data.get('monitorNome', null), 160)
         && isOptString(data.get('monitorTelefone', null), 40)
         && data.ativo is bool
+        && (data.get('statusOperacional', null) == null || data.get('statusOperacional', null) in ['ativo', 'reserva', 'inativo'])
         && isOptBool(data.get('simulacao', null));
     }
 
@@ -252,6 +256,7 @@ service cloud.firestore {
         && data.sentido in ['ida', 'volta']
         && isOptString(data.get('horarioLimiteChegada', null), 16)
         && isOptString(data.get('horarioSaidaEscola', null), 16)
+        && isOptNumber(data.get('ordem', null))
         && data.regraAlunosAtendidos is map;
     }
 
@@ -316,15 +321,25 @@ service cloud.firestore {
         && isNonEmptyString(data.viagemNome, 120)
         && data.sentido in ['ida', 'volta']
         && isNonEmptyString(data.veiculoId, 160)
+        && isOptString(data.get('veiculoPrefixo', null), 40)
         && isNonEmptyString(data.veiculoIdentificacao, 120)
-        && data.veiculoTipo in ['van', 'ônibus']
+        && isOptString(data.get('veiculoPlaca', null), 24)
+        && data.veiculoTipo in ['van', 'ônibus', 'micro-ônibus']
         && data.veiculoCapacidade is number && data.veiculoCapacidade > 0 && data.veiculoCapacidade <= 120
         && isOptString(data.get('condutorNome', null), 160)
         && isOptString(data.get('condutorTelefone', null), 40)
+        && isOptString(data.get('regiaoRota', null), 160)
+        && (data.get('modoRoteirizacao', null) == null || data.get('modoRoteirizacao', null) in ['radial', 'regional_circular', 'por_condutor'])
         && isOptString(data.get('monitorNome', null), 160)
         && isOptString(data.get('monitorTelefone', null), 40)
         && isOptString(data.get('corHex', null), 24)
         && data.status in ['rascunho', 'confirmada']
+        && isOptBool(data.get('usaVeiculoReserva', null))
+        && isOptBool(data.get('sobeDesceAtivo', null))
+        && isOptString(data.get('sobeDesceParceiraViagemId', null), 160)
+        && isOptNumber(data.get('sobeDesceTotalDesembarques', null))
+        && isOptNumber(data.get('sobeDesceTotalEmbarques', null))
+        && isOptNumber(data.get('sobeDesceLotacaoPico', null))
         && isNonEmptyString(data.horarioSaidaPrevisto, 16)
         && isNonEmptyString(data.horarioChegadaPrevisto, 16)
         && data.escolaLat is number

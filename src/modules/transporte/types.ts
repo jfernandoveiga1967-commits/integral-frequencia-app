@@ -2,11 +2,38 @@ export type TransporteTurno = 'manhã' | 'tarde' | 'integral';
 
 export type TransporteEnderecoStatus = 'localizado' | 'pendente' | 'ajustado_manual';
 
-export type TransporteVeiculoTipo = 'van' | 'ônibus';
+export type TransporteVeiculoTipo = 'van' | 'micro-ônibus';
+
+export function normalizeTransporteVeiculoTipo(
+  tipo: unknown
+): TransporteVeiculoTipo {
+  const clean = String(tipo || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (
+    clean === 'micro-onibus' ||
+    clean === 'microonibus' ||
+    clean === 'micro onibus' ||
+    clean === 'onibus'
+  ) {
+    return 'micro-ônibus';
+  }
+  return 'van';
+}
+
+export function isMicroOnibusTipo(tipo: unknown): boolean {
+  return normalizeTransporteVeiculoTipo(tipo) === 'micro-ônibus';
+}
+
+export function formatTransporteVeiculoTipoLabel(tipo: unknown): string {
+  return isMicroOnibusTipo(tipo) ? 'Micro-ônibus' : 'Van';
+}
 
 export type TransporteViagemSentido = 'ida' | 'volta';
 
-export type TransporteRoteirizacaoModo = 'radial' | 'regional_circular';
+export type TransporteRoteirizacaoModo = 'radial' | 'regional_circular' | 'por_condutor';
 
 export type TransporteEnderecoPrecisao =
   | 'exata'

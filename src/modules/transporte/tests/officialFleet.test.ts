@@ -10,6 +10,7 @@ import {
 } from '../utils/officialFleet';
 import { optimizeTripRoutes } from '../server/routeOptimizer';
 import {
+  normalizeTransporteVeiculoTipo,
   TransporteAluno,
   TransporteEndereco,
   TransporteVeiculo,
@@ -19,17 +20,17 @@ import {
 function runOfficialFleetTests() {
   const fleet = buildOfficialCrescerFleet();
 
-  // 1. Deve gerar exatamente 48 veículos oficiais (2 ônibus + 43 vans ativas + 3 vans reserva)
+  // 1. Deve gerar exatamente 48 veículos oficiais (2 micro-ônibus + 43 vans ativas + 3 vans reserva)
   assert.equal(OFFICIAL_CRESCER_FLEET_RAW.length, 48);
   assert.equal(fleet.length, 48);
 
   const ativos = fleet.filter((v) => v.ativo);
   const reservas = fleet.filter((v) => !v.ativo && v.statusOperacional === 'reserva');
-  const activeBuses = ativos.filter((v) => v.tipo === 'ônibus');
+  const activeBuses = ativos.filter((v) => v.tipo === 'micro-ônibus');
   const activeVans = ativos.filter((v) => v.tipo === 'van');
 
   assert.equal(ativos.length, 45);
-  assert.equal(activeBuses.length, 2, 'Devem existir exclusivamente 2 ônibus oficiais ativos');
+  assert.equal(activeBuses.length, 2, 'Devem existir exclusivamente 2 micro-ônibus oficiais ativos');
   assert.equal(activeVans.length, 43, 'Devem existir exatamente 43 vans ativas');
   assert.equal(reservas.length, 3);
   assert.ok(reservas.every((v) => v.tipo === 'van'), 'As 3 reservas devem ser vans');
@@ -43,8 +44,10 @@ function runOfficialFleetTests() {
   );
   assert.ok(
     activeBuses.every((v) => v.capacidade === 30),
-    'Ambos os ônibus oficiais devem possuir 30 lugares'
+    'Ambos os micro-ônibus oficiais devem possuir 30 lugares'
   );
+  assert.equal(normalizeTransporteVeiculoTipo('ônibus'), 'micro-ônibus');
+  assert.equal(normalizeTransporteVeiculoTipo('micro-ônibus'), 'micro-ônibus');
 
   // 2. Conferência de prefixo, placa, motorista, capacidade e tipo
   const byCarro = new Map(fleet.map((v) => [v.carro, v]));
@@ -54,7 +57,7 @@ function runOfficialFleetTests() {
   assert.equal(c1005.placa, 'DBB2616');
   assert.equal(c1005.condutorNome, 'NUNES');
   assert.equal(c1005.capacidade, 30);
-  assert.equal(c1005.tipo, 'ônibus');
+  assert.equal(c1005.tipo, 'micro-ônibus');
   assert.equal(c1005.ativo, true);
 
   const c1016 = byCarro.get('1016');
@@ -62,7 +65,7 @@ function runOfficialFleetTests() {
   assert.equal(c1016.placa, 'DBB5419');
   assert.equal(c1016.condutorNome, 'ARMENIA');
   assert.equal(c1016.capacidade, 30);
-  assert.equal(c1016.tipo, 'ônibus');
+  assert.equal(c1016.tipo, 'micro-ônibus');
   assert.equal(c1016.ativo, true);
 
   // Os 8 carros de 23/25/39 lugares que antes eram marcados como ônibus devem ser vans
@@ -105,13 +108,13 @@ function runOfficialFleetTests() {
   // 3. Reclassificação automática para documentos legados salvos anteriormente no Firestore
   const legacySavedFleet: TransporteVeiculo[] = fleet.map((v) => {
     if (v.carro === '1016') {
-      return { ...v, capacidade: 35, tipo: 'ônibus', regiaoRota: 'Barao Geraldo' };
+      return { ...v, capacidade: 35, tipo: 'ônibus' as unknown as 'micro-ônibus', regiaoRota: 'Barao Geraldo' };
     }
     if (['1017', '1018', '1023', '1030', '1031', '2003', '2012', '2018'].includes(v.carro || '')) {
-      return { ...v, tipo: 'ônibus', regiaoRota: 'Centro' };
+      return { ...v, tipo: 'ônibus' as unknown as 'micro-ônibus', regiaoRota: 'Centro' };
     }
     if (v.carro === '2006') {
-      return { ...v, tipo: 'ônibus' };
+      return { ...v, tipo: 'ônibus' as unknown as 'micro-ônibus' };
     }
     return { ...v };
   });
@@ -120,7 +123,7 @@ function runOfficialFleetTests() {
   assert.equal(migrationUpdates.length, 10, 'Deve detectar exatamente os 10 veículos divergentes do cadastro legado');
   const migrated1016 = migrationUpdates.find((u) => u.after.carro === '1016');
   assert.ok(migrated1016);
-  assert.equal(migrated1016.after.tipo, 'ônibus');
+  assert.equal(migrated1016.after.tipo, 'micro-ônibus');
   assert.equal(migrated1016.after.capacidade, 30);
   assert.equal(migrated1016.after.regiaoRota, 'Barao Geraldo', 'Deve preservar campos operacionais existentes');
   assert.ok(
@@ -153,14 +156,14 @@ function runOfficialFleetTests() {
   assert.equal(
     isFictitiousTransporteVeiculo({
       id: 'veic_old',
-      identificacao: 'Ônibus 01',
+      identificacao: 'Micro-ônibus 01',
       placa: 'ABC-1234',
       condutorNome: 'João',
     }),
     true
   );
 
-  // 5. Otimização de rotas na Ida usa os 45 ativos (933 vagas: 60 ônibus + 873 vans)
+  // 5. Otimização de rotas na Ida usa os 45 ativos (933 vagas: 60 micro-ônibus + 873 vans)
   const expectedActiveCapacity = ativos.reduce((s, v) => s + v.capacidade, 0);
   assert.equal(expectedActiveCapacity, 933);
   const expectedVansActiveCapacity = activeVans.reduce((s, v) => s + v.capacidade, 0);
@@ -227,7 +230,7 @@ function runOfficialFleetTests() {
     assert.equal(src.ativo, true, 'Veículo reserva não deve ser roteirizado automaticamente');
   });
 
-  // 6. Volta das 18:00 com a frota oficial: exclui exatamente 2 ônibus (1005 e 1016) e escala apenas as 43 vans ativas (873 vagas)
+  // 6. Volta das 18:00 com a frota oficial: exclui exatamente 2 micro-ônibus (1005 e 1016) e escala apenas as 43 vans ativas (873 vagas)
   const viagem1800: TransporteViagem = {
     id: 'viagem_volta_1800',
     nome: 'Volta das 18:00',
@@ -245,19 +248,19 @@ function runOfficialFleetTests() {
     veiculos: fleet,
   });
 
-  assert.equal(opt1800.onibusExcluidos1800, 2, 'Volta das 18:00 deve desconsiderar exatamente 2 ônibus');
+  assert.equal(opt1800.onibusExcluidos1800, 2, 'Volta das 18:00 deve desconsiderar exatamente 2 micro-ônibus');
   assert.equal(opt1800.capacidadeTotalFrota, expectedVansActiveCapacity);
   assert.equal(opt1800.totalAlocados, 40);
   assert.ok(
     opt1800.rotas.every((r) => r.veiculoTipo === 'van' && r.veiculoPrefixo !== '1005' && r.veiculoPrefixo !== '1016'),
-    'Nenhuma rota das 18:00 deve utilizar os 2 ônibus oficiais (1005 e 1016)'
+    'Nenhuma rota das 18:00 deve utilizar os 2 micro-ônibus oficiais (1005 e 1016)'
   );
   assert.ok(
     opt1800.rotas.some((r) => ['2012', '1023', '1030', '2003', '2018', '1017', '1018', '1031'].includes(String(r.veiculoPrefixo || ''))),
     'Vans de 23/25/39 lugares reclassificadas devem operar normalmente na Volta das 18:00'
   );
 
-  console.log('✓ Testes da Frota Oficial Real (48 veículos: 2 ônibus de 30 lug., 43 vans ativas + 3 reserva) aprovados!');
+  console.log('✓ Testes da Frota Oficial Real (48 veículos: 2 micro-ônibus de 30 lug., 43 vans ativas + 3 reserva) aprovados!');
 }
 
 runOfficialFleetTests();

@@ -24,7 +24,7 @@ function decodeGooglePolyline(encoded: string): Array<[number, number]> {
   while (index < encoded.length) {
     let shift = 0;
     let result = 0;
-    let byte = 0;
+    let byte: number;
     do {
       byte = encoded.charCodeAt(index++) - 63;
       result |= (byte & 0x1f) << shift;
@@ -224,6 +224,8 @@ export function createTransporteRouter(
         modoRoteirizacao:
           body.modoRoteirizacao === 'regional_circular'
             ? 'regional_circular'
+            : body.modoRoteirizacao === 'por_condutor'
+            ? 'por_condutor'
             : 'radial',
         ...(typeof body.integrarSobeDesce1200 === 'boolean'
           ? { integrarSobeDesce1200: body.integrarSobeDesce1200 }
@@ -238,20 +240,31 @@ export function createTransporteRouter(
         success: true,
         ...result,
       });
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : '';
       return res.status(400).json({
         success: false,
-        error: err?.message || 'Não foi possível gerar as rotas para a viagem selecionada.',
+        error: errMsg || 'Não foi possível gerar as rotas para a viagem selecionada.',
       });
     }
   });
 
   router.post('/roteirizar/geometria', async (req, res) => {
     try {
-      const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+      const rawPoints: unknown[] = Array.isArray(req.body?.points) ? req.body.points : [];
       const points = rawPoints
-        .filter((p: any) => p && isValidCoordPair(Number(p.lat), Number(p.lng)))
-        .map((p: any) => ({
+        .filter(
+          (p: unknown): p is { lat: unknown; lng: unknown } =>
+            Boolean(
+              p &&
+                typeof p === 'object' &&
+                isValidCoordPair(
+                  Number((p as { lat?: unknown }).lat),
+                  Number((p as { lng?: unknown }).lng)
+                )
+            )
+        )
+        .map((p) => ({
           lat: Number(Number(p.lat).toFixed(6)),
           lng: Number(Number(p.lng).toFixed(6)),
         }));

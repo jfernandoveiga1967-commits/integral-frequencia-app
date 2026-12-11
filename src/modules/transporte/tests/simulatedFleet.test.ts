@@ -14,10 +14,10 @@ import {
 function runSimulatedFleetTests() {
   const fleet = buildSimulatedTransporteFleet();
 
-  // 1. Deve gerar exatamente 50 vans + 2 ônibus = 52 veículos (838 vagas)
+  // 1. Deve gerar exatamente 50 vans + 2 micro-ônibus = 52 veículos (838 vagas)
   assert.equal(fleet.length, 52);
   const vans = fleet.filter((v) => v.tipo === 'van');
-  const buses = fleet.filter((v) => v.tipo === 'ônibus');
+  const buses = fleet.filter((v) => v.tipo === 'micro-ônibus');
   assert.equal(vans.length, 50);
   assert.equal(buses.length, 2);
 
@@ -30,11 +30,11 @@ function runSimulatedFleetTests() {
   assert.equal(vans[49].condutorNome, 'Motorista 50');
   assert.equal(vans[49].capacidade, 15);
 
-  assert.equal(buses[0].identificacao, 'Ônibus 01');
+  assert.equal(buses[0].identificacao, 'Micro-ônibus 01');
   assert.equal(buses[0].placa, 'SIM-0051');
   assert.equal(buses[0].condutorNome, 'Motorista 51');
   assert.equal(buses[0].capacidade, 44);
-  assert.equal(buses[1].identificacao, 'Ônibus 02');
+  assert.equal(buses[1].identificacao, 'Micro-ônibus 02');
   assert.equal(buses[1].placa, 'SIM-0052');
   assert.equal(buses[1].condutorNome, 'Motorista 52');
   assert.equal(buses[1].capacidade, 44);
@@ -119,7 +119,7 @@ function runSimulatedFleetTests() {
   assert.equal(opt.excedentes.length, 0);
   assert.ok(opt.rotas.every((r) => r.totalAlunos <= r.veiculoCapacidade));
 
-  console.log('✓ Testes da Frota de Simulação (50 Vans + 2 Ônibus / 585 alunos) aprovados!');
+  console.log('✓ Testes da Frota de Simulação (50 Vans + 2 Micro-ônibus / 585 alunos) aprovados!');
 }
 
 runSimulatedFleetTests();

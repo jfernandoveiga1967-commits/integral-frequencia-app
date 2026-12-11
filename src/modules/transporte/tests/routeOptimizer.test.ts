@@ -8,6 +8,7 @@ import {
   extractEligibleStudentsForTrip,
   haversineDistanceKm,
   mergeSobeDesceParadasForDisplay,
+  optimizeStopsSequenceForDriver,
   optimizeTripRoutes,
   recalculateRouteMetrics,
   recalculateSobeDesceRoutePair,
@@ -16,6 +17,7 @@ import {
 import {
   TransporteAluno,
   TransporteEndereco,
+  TransporteRota,
   TransporteVeiculo,
   TransporteVeiculoTipo,
   TransporteViagem,
@@ -522,11 +524,11 @@ function runAllTests() {
       );
     }
 
-    // Ônibus 01 (44 lugares) comportaria todos os 24 por assento, mas 24 paradas + deslocamento
+    // Micro-ônibus 01 (44 lugares) comportaria todos os 24 por assento, mas 24 paradas + deslocamento
     // ultrapassariam 65 min, forçando a divisão automática com outros veículos disponíveis.
     const veiculos = [
-      makeVeiculo('bus_1', 'Ônibus 01', 44, true, 'ônibus'),
-      makeVeiculo('bus_2', 'Ônibus 02', 44, true, 'ônibus'),
+      makeVeiculo('bus_1', 'Micro-ônibus 01', 44, true, 'micro-ônibus'),
+      makeVeiculo('bus_2', 'Micro-ônibus 02', 44, true, 'micro-ônibus'),
       makeVeiculo('van_3', 'Van Apoio 03', 15, true, 'van'),
     ];
 
@@ -558,14 +560,14 @@ function runAllTests() {
       }
     });
 
-    // Com apenas 1 ônibus disponível, respeita o teto de 65 min/35 km e reporta excedentes operacionais
+    // Com apenas 1 micro-ônibus disponível, respeita o teto de 65 min/35 km e reporta excedentes operacionais
     const singleBusRes = optimizeTripRoutes({
       anoLetivo: 2027,
       viagem: VIAGEM_IDA,
       escola: ESCOLA,
       alunos,
       enderecos,
-      veiculos: [makeVeiculo('bus_1', 'Ônibus 01', 44, true, 'ônibus')],
+      veiculos: [makeVeiculo('bus_1', 'Micro-ônibus 01', 44, true, 'micro-ônibus')],
       config: { tempoParadaPorAlunoMin: 2 },
     });
     assert.equal(singleBusRes.rotas.length, 1);
@@ -1149,7 +1151,7 @@ function runAllTests() {
     console.log('✓ Teste 14 passou: sequenciamento circular fecha o circuito da região chegando pontualmente às 07:00');
   }
 
-  // 15. Regra das 18:00: proíbe ônibus e aciona veículos reserva apenas incrementalmente quando houver excedente
+  // 15. Regra das 18:00: proíbe micro-ônibus e aciona veículos reserva apenas incrementalmente quando houver excedente
   {
     const viagemVolta1800: TransporteViagem = {
       id: 'viagem_volta_1800',
@@ -1165,7 +1167,7 @@ function runAllTests() {
       ordem: 5,
     };
 
-    const bus40 = makeVeiculo('v_bus_18', 'Carro 2001', 40, true, 'ônibus');
+    const bus40 = makeVeiculo('v_bus_18', 'Carro 2001', 40, true, 'micro-ônibus');
     const van1: TransporteVeiculo = { ...makeVeiculo('v_van1_18', 'Carro 1001', 8, true), tipo: 'van' };
     const van2: TransporteVeiculo = { ...makeVeiculo('v_van2_18', 'Carro 1002', 8, true), tipo: 'van' };
     const vanReserva1: TransporteVeiculo = {
@@ -1202,7 +1204,7 @@ function runAllTests() {
       return { alunos, enderecos };
     };
 
-    // Caso A: 12 alunos cabem nas 2 vans ativas (16 vagas) -> nenhum ônibus e nenhuma reserva acionada
+    // Caso A: 12 alunos cabem nas 2 vans ativas (16 vagas) -> nenhum micro-ônibus e nenhuma reserva acionada
     const batch12 = makeBatchStudents1800(12);
     const resNoReserveNeeded = optimizeTripRoutes({
       anoLetivo: 2027,
@@ -1217,8 +1219,8 @@ function runAllTests() {
     assert.equal(resNoReserveNeeded.totalAlocados, 12);
     assert.equal(resNoReserveNeeded.excedentes.length, 0);
     assert.ok(
-      resNoReserveNeeded.rotas.every((r) => r.veiculoTipo !== 'ônibus'),
-      'Ônibus não pode ser escalado na Volta das 18:00'
+      resNoReserveNeeded.rotas.every((r) => r.veiculoTipo !== 'micro-ônibus'),
+      'Micro-ônibus não pode ser escalado na Volta das 18:00'
     );
     assert.ok(
       !resNoReserveNeeded.rotas.some((r) => r.usaVeiculoReserva),
@@ -1250,7 +1252,7 @@ function runAllTests() {
 
     assert.equal(resWithOneReserve.totalAlocados, 20);
     assert.equal(resWithOneReserve.excedentes.length, 0);
-    assert.ok(resWithOneReserve.rotas.every((r) => r.veiculoTipo !== 'ônibus'));
+    assert.ok(resWithOneReserve.rotas.every((r) => r.veiculoTipo !== 'micro-ônibus'));
     const usedReserves = resWithOneReserve.rotas.filter(
       (r) => r.usaVeiculoReserva && r.paradas.length > 0
     );
@@ -1261,10 +1263,10 @@ function runAllTests() {
       .flatMap((r) => r.paradas)
       .find((p) => p.alunoId === 'v18_al_0');
     assert.ok(
-      displacedFromBusStop?.motivoRealocacaoVolta?.includes('Ônibus restrito às 18:00'),
-      'Aluno vindo de ônibus na Ida deve registrar motivo de realocação na regra das 18:00'
+      displacedFromBusStop?.motivoRealocacaoVolta?.includes('Micro-ônibus restrito às 18:00'),
+      'Aluno vindo de micro-ônibus na Ida deve registrar motivo de realocação na regra das 18:00'
     );
-    console.log('✓ Teste 15 passou: Volta das 18:00 exclui ônibus e aciona van reserva incrementalmente');
+    console.log('✓ Teste 15 passou: Volta das 18:00 exclui micro-ônibus e aciona van reserva incrementalmente');
   }
 
   // 16. Regra Sobe-Desce 12:00 + 13:00 (Ida das 12:00): circuito integrado respeitando lotação <= capacidade e prazo 13:00
@@ -1397,6 +1399,133 @@ function runAllTests() {
     }
 
     console.log('✓ Teste 16 passou: Sobe-Desce 12h/13h integra entregas e recolhas sem violar capacidade ou janela das 13:00');
+  }
+
+  // 17. Modo Por Condutor (optimizeStopsSequenceForDriver): TSP NN + 2-opt em Ida e Volta e agrupamento de irmãos
+  {
+    const makeManualStop = (
+      ordem: number,
+      alunoId: string,
+      alunoNome: string,
+      lat: number,
+      lng: number
+    ) => ({
+      ordem,
+      alunoId,
+      alunoNome,
+      turma: '5º Ano A',
+      segmento: 'Fundamental I' as const,
+      enderecoTexto: `Rua ${alunoNome}, 10`,
+      lat,
+      lng,
+      origemCoordenada: 'principal' as const,
+      distanciaAnteriorKm: 0,
+      tempoDeslocamentoMin: 0,
+      horarioPrevisto: '00:00',
+    });
+
+    // Stops propositalmente fora de ordem (zigue-zague) com 1 ponto bem distante e dois irmãos no mesmo endereço
+    const scrambledParadas = [
+      makeManualStop(1, 'p_perto', 'Aluno Perto', ESCOLA.lat + 0.008, ESCOLA.lng + 0.002),
+      makeManualStop(2, 'p_irm1', 'Bia Irmã', ESCOLA.lat + 0.025, ESCOLA.lng + 0.015),
+      makeManualStop(3, 'p_longe', 'Aluno Longe', ESCOLA.lat + 0.06, ESCOLA.lng + 0.03),
+      makeManualStop(4, 'p_medio', 'Aluno Médio', ESCOLA.lat + 0.04, ESCOLA.lng + 0.025),
+      makeManualStop(5, 'p_irm2', 'Carlos Irmão', ESCOLA.lat + 0.02504, ESCOLA.lng + 0.01504),
+    ];
+
+    const baseRotaIda: TransporteRota = {
+      id: '2027__ida_manha__v_cond',
+      anoLetivo: 2027,
+      viagemId: VIAGEM_IDA.id,
+      viagemNome: VIAGEM_IDA.nome,
+      sentido: 'ida',
+      veiculoId: 'v_cond',
+      veiculoPrefixo: '1010',
+      veiculoIdentificacao: 'Van 1010',
+      veiculoTipo: 'van',
+      veiculoCapacidade: 15,
+      condutorNome: 'Condutor Teste',
+      condutorTelefone: '(19) 99999-0000',
+      corHex: '#2563EB',
+      status: 'rascunho',
+      modoRoteirizacao: 'por_condutor',
+      horarioSaidaPrevisto: '06:30',
+      horarioChegadaPrevisto: '07:00',
+      escolaLat: ESCOLA.lat,
+      escolaLng: ESCOLA.lng,
+      escolaEndereco: ESCOLA.endereco,
+      totalAlunos: scrambledParadas.length,
+      distanciaTotalKm: 0,
+      tempoEstimadoMin: 0,
+      paradas: scrambledParadas,
+      criadoEm: '2026-01-10T10:00:00.000Z',
+      atualizadoEm: '2026-01-10T10:00:00.000Z',
+    };
+
+    const unoptimizedIda = recalculateRouteMetrics({
+      rota: baseRotaIda,
+      viagem: VIAGEM_IDA,
+      tempoParadaPorAlunoMin: 2,
+    });
+
+    const optimizedIda = optimizeStopsSequenceForDriver({
+      rota: baseRotaIda,
+      viagem: VIAGEM_IDA,
+      escola: ESCOLA,
+      tempoParadaPorAlunoMin: 2,
+      modoRoteirizacao: 'por_condutor',
+    });
+
+    assert.equal(optimizedIda.modoRoteirizacao, 'por_condutor');
+    assert.equal(optimizedIda.horarioChegadaPrevisto, '07:00');
+    assert.equal(optimizedIda.paradas[0].alunoId, 'p_longe', 'Ida Por Condutor deve começar no ponto mais distante');
+    assert.equal(optimizedIda.paradas[optimizedIda.paradas.length - 1].alunoId, 'p_perto');
+    assert.ok(
+      optimizedIda.distanciaTotalKm < unoptimizedIda.distanciaTotalKm,
+      `Rota Ida otimizada (${optimizedIda.distanciaTotalKm} km) deve ser menor que rota embaralhada (${unoptimizedIda.distanciaTotalKm} km)`
+    );
+    const idxIrm1Ida = optimizedIda.paradas.findIndex((p) => p.alunoId === 'p_irm1');
+    const idxIrm2Ida = optimizedIda.paradas.findIndex((p) => p.alunoId === 'p_irm2');
+    assert.equal(Math.abs(idxIrm1Ida - idxIrm2Ida), 1, 'Irmãos no mesmo endereço devem permanecer consecutivos na Ida');
+
+    const baseRotaVolta: TransporteRota = {
+      ...baseRotaIda,
+      id: '2027__volta_1200__v_cond',
+      viagemId: VIAGEM_VOLTA.id,
+      viagemNome: VIAGEM_VOLTA.nome,
+      sentido: 'volta',
+      horarioSaidaPrevisto: '12:00',
+      horarioChegadaPrevisto: '12:30',
+      paradas: [...scrambledParadas].reverse(),
+    };
+
+    const unoptimizedVolta = recalculateRouteMetrics({
+      rota: baseRotaVolta,
+      viagem: VIAGEM_VOLTA,
+      tempoParadaPorAlunoMin: 2,
+    });
+
+    const optimizedVolta = optimizeStopsSequenceForDriver({
+      rota: baseRotaVolta,
+      viagem: VIAGEM_VOLTA,
+      escola: ESCOLA,
+      tempoParadaPorAlunoMin: 2,
+      modoRoteirizacao: 'por_condutor',
+    });
+
+    assert.equal(optimizedVolta.modoRoteirizacao, 'por_condutor');
+    assert.equal(optimizedVolta.horarioSaidaPrevisto, '12:00');
+    assert.equal(optimizedVolta.paradas[0].alunoId, 'p_perto', 'Volta Por Condutor deve partir da escola entregando primeiro o mais próximo');
+    assert.equal(optimizedVolta.paradas[optimizedVolta.paradas.length - 1].alunoId, 'p_longe');
+    assert.ok(
+      optimizedVolta.distanciaTotalKm <= unoptimizedVolta.distanciaTotalKm,
+      `Rota Volta otimizada (${optimizedVolta.distanciaTotalKm} km) deve ser menor ou igual à embaralhada (${unoptimizedVolta.distanciaTotalKm} km)`
+    );
+    const idxIrm1Volta = optimizedVolta.paradas.findIndex((p) => p.alunoId === 'p_irm1');
+    const idxIrm2Volta = optimizedVolta.paradas.findIndex((p) => p.alunoId === 'p_irm2');
+    assert.equal(Math.abs(idxIrm1Volta - idxIrm2Volta), 1, 'Irmãos no mesmo endereço devem permanecer consecutivos na Volta');
+
+    console.log('✓ Teste 17 passou: modo Por Condutor (optimizeStopsSequenceForDriver) ordena TSP Ida/Volta e agrupa irmãos');
   }
 }
 

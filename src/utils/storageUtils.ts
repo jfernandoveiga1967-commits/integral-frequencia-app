@@ -1,6 +1,6 @@
 import { Student, AttendanceRecord, ActivityType, TurmaType, AttendanceStatus, ActivityItem, ScheduleBlock, HolidayItem, PontoRecord, PontoMonthClosing, SemanarioPlan, DayOfWeek, StudentStatus, ContractType, UserProfile, ExtraDayRecord, DaySwapRecord } from '../types';
 import { INITIAL_STUDENTS, TURMAS_LIST, ACTIVITIES_LIST, INITIAL_HOLIDAYS, REMOVED_CATEGORY_NAMES } from '../data/initialData';
-import { getISOWeekNumber, getWeekInfo, getWeekDays, toISODateString } from './dateUtils';
+import { getISOWeekNumber, getWeekInfo, getWeekDays, toISODateString, deduplicateHolidaysList, sanitizeMisplacedAndDuplicate2026Holidays } from './dateUtils';
 import { normalizeAttendanceStatus } from './frequenciaUtils';
 import { getInitialSamplePlans } from './semanarioUtils';
 import { getDefaultScheduleBlocks } from './scheduleDefaults';
@@ -1131,26 +1131,37 @@ export function loadHolidays(): HolidayItem[] {
     if (data) {
       const parsed: HolidayItem[] = JSON.parse(data);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        // Create lookup map for initial data to enrich any missing endDates
+        // Year-scoped lookup map so 2026 and 2027 entries never cross-pollinate endDate
         const initialMap = new Map<string, HolidayItem>();
         INITIAL_HOLIDAYS.forEach((initH) => {
           initialMap.set(initH.id, initH);
-          initialMap.set(initH.name.toLowerCase().trim(), initH);
+          const initYear = (initH.date || '').slice(0, 4);
+          if (initYear) {
+            initialMap.set(`${initYear}|${initH.name.toLowerCase().trim()}`, initH);
+          }
         });
 
         let migrated = false;
         const normalized = parsed.map((h) => {
           let updated = { ...h };
-          
+
           // Normalize any old types ('ferias', 'ponto_facultativo') to 'recesso'
           if ((updated.type as string) === 'ferias' || (updated.type as string) === 'ponto_facultativo') {
             updated.type = 'recesso';
             migrated = true;
           }
 
+          const hYear = (updated.date || '').slice(0, 4);
+          if (typeof updated.ano !== 'number' && /^\d{4}$/.test(hYear)) {
+            updated.ano = Number(hYear);
+            migrated = true;
+          }
+
           // If this is a known initial holiday that originally lacked endDate in previous storage versions, enrich it
           if (!updated.endDate) {
-            const initMatch = initialMap.get(updated.id) || initialMap.get(updated.name.toLowerCase().trim());
+            const initMatch =
+              initialMap.get(updated.id) ||
+              (hYear ? initialMap.get(`${hYear}|${(updated.name || '').toLowerCase().trim()}`) : undefined);
             if (initMatch && initMatch.endDate) {
               updated.endDate = initMatch.endDate;
               migrated = true;
@@ -1160,23 +1171,27 @@ export function loadHolidays(): HolidayItem[] {
           return updated;
         });
 
-        if (migrated) {
-          saveHolidays(normalized);
+        const { cleaned, removedIds } = sanitizeMisplacedAndDuplicate2026Holidays(normalized);
+        const deduplicated = deduplicateHolidaysList(cleaned);
+        if (migrated || removedIds.length > 0 || deduplicated.length !== normalized.length) {
+          saveHolidays(deduplicated);
         }
-        return normalized.sort((a, b) => a.date.localeCompare(b.date));
+        return deduplicated;
       }
     }
   } catch (e) {
     console.error('Erro ao carregar feriados do LocalStorage:', e);
   }
-  saveHolidays(INITIAL_HOLIDAYS);
-  return INITIAL_HOLIDAYS;
+  const initialClean = deduplicateHolidaysList(INITIAL_HOLIDAYS);
+  saveHolidays(initialClean);
+  return initialClean;
 }
 
 export function saveHolidays(holidays: HolidayItem[]): void {
   try {
-    const sorted = [...holidays].sort((a, b) => a.date.localeCompare(b.date));
-    localStorage.setItem(HOLIDAYS_KEY, JSON.stringify(sorted));
+    const { cleaned } = sanitizeMisplacedAndDuplicate2026Holidays(holidays);
+    const clean = deduplicateHolidaysList(cleaned);
+    localStorage.setItem(HOLIDAYS_KEY, JSON.stringify(clean));
   } catch (e) {
     console.error('Erro ao salvar feriados:', e);
   }

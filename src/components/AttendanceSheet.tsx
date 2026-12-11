@@ -211,7 +211,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
     (actId: string, turmaName: string) => {
       if (!students || students.length === 0) return 0;
       const targetAcademicYear = parseInt(selectedDate.split('-')[0], 10) || 2026;
-      const yearStudents = students.filter((s) => (s.anoLetivo !== undefined ? Number(s.anoLetivo) : 2026) === targetAcademicYear);
+      const yearStudents = students.filter((s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetAcademicYear);
       const turmaList = turmaName === 'TODAS'
         ? yearStudents
         : yearStudents.filter((s) => s.turma === turmaName);
@@ -252,6 +252,11 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
     return 'TODAS';
   });
   const [searchTerm, setSearchTerm] = useState('');
+
+  const selectedDayHoliday = useMemo(
+    () => isHolidayOrRecess(selectedDate, holidays),
+    [selectedDate, holidays]
+  );
 
   // Estado de filtro de status interativo acionado pelos cards do Resumo do Dia
   const [filterStatus, setFilterStatus] = useState<AttendanceFilterStatus>('TODOS');
@@ -595,7 +600,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
     return (students || [])
       .filter((student) => {
         if (!student) return false;
-        const studentYear = student.anoLetivo !== undefined ? Number(student.anoLetivo) : 2026;
+        const studentYear = student.anoLetivo !== undefined && student.anoLetivo !== null ? Number(student.anoLetivo) : 2026;
         if (studentYear !== targetAcademicYear) return false;
         if (!isCoordenador && !allowedTurmas.includes(student.turma)) return false;
         if (!isStudentActiveOnDate(student, selectedDate)) return false;
@@ -796,6 +801,22 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
   const currentWeekRef = React.useRef(currentWeek);
   currentWeekRef.current = currentWeek;
 
+  const holidaysRef = React.useRef(holidays);
+  holidaysRef.current = holidays;
+
+  const selectedDayHolidayRef = React.useRef(selectedDayHoliday);
+  selectedDayHolidayRef.current = selectedDayHoliday;
+
+  const handleGuardedSaveRecord = useCallback(
+    async (record: Omit<AttendanceRecord, 'id' | 'createdAt'>) => {
+      if (selectedDayHolidayRef.current || isHolidayOrRecess(record.date, holidaysRef.current)) {
+        return;
+      }
+      return onSaveRecordRef.current(record);
+    },
+    []
+  );
+
   // Handlers for status click memoizado com useCallback
   const onStatusChange = useCallback(
     async (
@@ -807,6 +828,9 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
       obs?: string,
       exitTimeParam?: string
     ) => {
+      if (selectedDayHolidayRef.current || isHolidayOrRecess(date, holidaysRef.current)) {
+        return;
+      }
       const activeRecordMap = recordMapRef.current;
       const activeSaveRecord = onSaveRecordRef.current;
       const activeUser = currentUserRef.current;
@@ -936,7 +960,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
   const handleExportGeneralDailyPDF = (saveImmediately = false) => {
     try {
       const targetAcademicYear = parseInt(selectedDate.split('-')[0], 10) || 2026;
-      const yearStudents = (students || []).filter((s) => s.anoLetivo === targetAcademicYear);
+      const yearStudents = (students || []).filter((s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetAcademicYear);
       const result = generateAttendanceDailyPDFReport({
         date: selectedDate,
         activityName: 'TODAS',
@@ -968,7 +992,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
   const handlePrintAttendanceDaily = () => {
     try {
       const targetAcademicYear = parseInt(selectedDate.split('-')[0], 10) || 2026;
-      const yearStudents = (students || []).filter((s) => s.anoLetivo === targetAcademicYear);
+      const yearStudents = (students || []).filter((s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetAcademicYear);
       const pdf = generateAttendanceDailyPDFReport({
         date: selectedDate,
         activityName: 'TODAS',
@@ -1301,34 +1325,27 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
         </div>
 
         {/* Selected Date Holiday / Recess Notice Banner */}
-        {(() => {
-          const selectedDayHoliday = isHolidayOrRecess(selectedDate, holidays);
-          if (!selectedDayHoliday) return null;
-
-          if (selectedDayHoliday.type === 'recesso') {
-            return (
-              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-indigo-950">
-                <div className="flex items-center space-x-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                    <Coffee className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <span className="font-black text-indigo-950 block">
-                      Recesso Escolar: {selectedDayHoliday.name}
-                    </span>
-                    <span className="text-indigo-700 text-[11px]">
-                      Atividades pedagógicas e chamadas do Programa Integral suspensas durante este período.
-                    </span>
-                  </div>
+        {selectedDayHoliday && (
+          selectedDayHoliday.type === 'recesso' ? (
+            <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-indigo-950">
+              <div className="flex items-center space-x-2.5">
+                <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <Coffee className="w-4 h-4" />
                 </div>
-                <span className="px-2.5 py-1 bg-indigo-100 text-indigo-900 rounded-lg font-mono font-bold text-[11px] shrink-0 border border-indigo-200">
-                  {formatDateBR(selectedDate)}
-                </span>
+                <div>
+                  <span className="font-black text-indigo-950 block">
+                    Recesso Escolar: {selectedDayHoliday.name}
+                  </span>
+                  <span className="text-indigo-700 text-[11px]">
+                    Atividades pedagógicas e chamadas do Programa Integral suspensas e bloqueadas automaticamente durante este período.
+                  </span>
+                </div>
               </div>
-            );
-          }
-
-          return (
+              <span className="px-2.5 py-1 bg-indigo-100 text-indigo-900 rounded-lg font-mono font-bold text-[11px] shrink-0 border border-indigo-200">
+                {formatDateBR(selectedDate)}
+              </span>
+            </div>
+          ) : (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-2xl flex items-center justify-between gap-3 text-xs text-rose-950">
               <div className="flex items-center space-x-2.5">
                 <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs">
@@ -1339,7 +1356,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
                     Feriado Oficial: {selectedDayHoliday.name}
                   </span>
                   <span className="text-rose-700 text-[11px]">
-                    Não há registro de frequência obrigatório para esta data.
+                    Chamadas e alertas bloqueados automaticamente para esta data não letiva.
                   </span>
                 </div>
               </div>
@@ -1347,8 +1364,8 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
                 {formatDateBR(selectedDate)}
               </span>
             </div>
-          );
-        })()}
+          )
+        )}
 
         {/* Batch Actions and Counters Bar */}
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-100 bg-slate-50/70 p-3 rounded-xl">
@@ -1533,7 +1550,7 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
               <button
                 onClick={() => {
                   const targetAcademicYear = parseInt(selectedDate.split('-')[0], 10) || 2026;
-                  const yearStudents = (students || []).filter((s) => s.anoLetivo === targetAcademicYear);
+                  const yearStudents = (students || []).filter((s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetAcademicYear);
                   const result = generateTurmaPDFReport(selectedTurma, currentWeek, yearStudents, records);
                   setPdfPreviewState({
                     isOpen: true,
@@ -1865,7 +1882,10 @@ export const AttendanceSheet: React.FC<AttendanceSheetProps> = ({
                     recordsForStudent={recordsForStudent}
                     reforcoRecord={reforcoRec}
                     onStatusChange={onStatusChange}
-                    onSaveRecord={onSaveRecord}
+                    onSaveRecord={handleGuardedSaveRecord}
+                    isBlockedByHoliday={Boolean(selectedDayHoliday)}
+                    holidayBlockName={selectedDayHoliday?.name}
+                    holidayBlockType={selectedDayHoliday?.type}
                   />
                 );
               })

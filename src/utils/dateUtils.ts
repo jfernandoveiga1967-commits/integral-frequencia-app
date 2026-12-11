@@ -365,21 +365,31 @@ export function getISOWeekNumber(date: Date): { year: number; weekNumber: number
 }
 
 export function getWeekDateRange(year: number, weekNumber: number): { startDate: Date; endDate: Date } {
-  // Simple calculation for ISO week Monday
+  // Simple calculation for ISO week Monday (treat Sunday as ISO day 7)
   const simple = new Date(year, 0, 1 + (weekNumber - 1) * 7);
-  const dow = simple.getDay();
+  const dow = simple.getDay() || 7;
   const ISOweekStart = simple;
   if (dow <= 4) {
-    ISOweekStart.setDate(simple.getDate() - simple.getDay() + 1);
+    ISOweekStart.setDate(simple.getDate() - dow + 1);
   } else {
-    ISOweekStart.setDate(simple.getDate() + (8 - simple.getDay()));
+    ISOweekStart.setDate(simple.getDate() + (8 - dow));
   }
-  
+
   const startDate = new Date(ISOweekStart);
   const endDate = new Date(ISOweekStart);
   endDate.setDate(startDate.getDate() + 4); // Monday to Friday
 
   return { startDate, endDate };
+}
+
+/**
+ * Returns total ISO-8601 weeks in a given year (52 or 53).
+ * Dec 28 is always inside the final ISO week of the calendar year.
+ */
+export function getISOWeeksCountInYear(year: number): number {
+  const dec28 = new Date(year, 11, 28, 12, 0, 0);
+  const info = getISOWeekNumber(dec28);
+  return info.year === year ? info.weekNumber : 52;
 }
 
 export function formatDateBR(dateString: string): string {
@@ -692,4 +702,501 @@ export function getEffectiveSchoolDays(
   };
 }
 
+/**
+ * Normalizes a holiday title for semantic idempotency comparison.
+ */
+function normalizeHolidayNameKey(name?: string): string {
+  return (name || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
 
+/**
+ * Checks whether a holiday interval intersects with a given year (YYYY).
+ */
+export function doesHolidayIntersectYear(holiday: HolidayItem, targetYear: string | number): boolean {
+  if (!holiday || !holiday.date) return false;
+  if (targetYear === 'TODOS' || targetYear === '') return true;
+  const yr = String(targetYear).trim();
+  if (!/^\d{4}$/.test(yr)) return true;
+  const yearStart = `${yr}-01-01`;
+  const yearEnd = `${yr}-12-31`;
+  const start = holiday.date;
+  const end = holiday.endDate && holiday.endDate >= holiday.date ? holiday.endDate : holiday.date;
+  return start <= yearEnd && end >= yearStart;
+}
+
+/**
+ * Calculates calendar/school/weekend duration for a holiday, optionally clipped to a specific year.
+ */
+export function calculateHolidayDurationForYear(
+  holiday: HolidayItem,
+  targetYear?: string | number
+): {
+  totalCalendarDays: number;
+  schoolDaysCount: number;
+  weekendDaysCount: number;
+} {
+  if (!holiday || !holiday.date) {
+    return { totalCalendarDays: 0, schoolDaysCount: 0, weekendDaysCount: 0 };
+  }
+  const rawStart = holiday.date;
+  const rawEnd = holiday.endDate && holiday.endDate >= holiday.date ? holiday.endDate : holiday.date;
+
+  if (!targetYear || targetYear === 'TODOS') {
+    return calculateHolidayDuration(rawStart, rawEnd);
+  }
+
+  const yr = String(targetYear).trim();
+  if (!/^\d{4}$/.test(yr)) {
+    return calculateHolidayDuration(rawStart, rawEnd);
+  }
+
+  const yearStart = `${yr}-01-01`;
+  const yearEnd = `${yr}-12-31`;
+  const clippedStart = rawStart > yearStart ? rawStart : yearStart;
+  const clippedEnd = rawEnd < yearEnd ? rawEnd : yearEnd;
+
+  if (clippedEnd < clippedStart) {
+    return { totalCalendarDays: 0, schoolDaysCount: 0, weekendDaysCount: 0 };
+  }
+
+  return calculateHolidayDuration(clippedStart, clippedEnd);
+}
+
+/**
+ * Expands a holiday interval (optionally clipped to targetYear) into individual YYYY-MM-DD strings.
+ */
+function expandHolidayDateStrings(holiday: HolidayItem, targetYear?: string): string[] {
+  if (!holiday || !holiday.date) return [];
+  const rawStart = holiday.date;
+  const rawEnd = holiday.endDate && holiday.endDate >= holiday.date ? holiday.endDate : holiday.date;
+
+  let startStr = rawStart;
+  let endStr = rawEnd;
+  if (targetYear && targetYear !== 'TODOS' && /^\d{4}$/.test(targetYear)) {
+    const yearStart = `${targetYear}-01-01`;
+    const yearEnd = `${targetYear}-12-31`;
+    startStr = rawStart > yearStart ? rawStart : yearStart;
+    endStr = rawEnd < yearEnd ? rawEnd : yearEnd;
+  }
+
+  if (endStr < startStr) return [];
+
+  const [sY, sM, sD] = startStr.split('-').map(Number);
+  const [eY, eM, eD] = endStr.split('-').map(Number);
+  const cur = new Date(sY, sM - 1, sD, 12, 0, 0);
+  const end = new Date(eY, eM - 1, eD, 12, 0, 0);
+  if (isNaN(cur.getTime()) || isNaN(end.getTime())) return [];
+
+  const dates: string[] = [];
+  while (cur <= end) {
+    dates.push(toISODateString(cur));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return dates;
+}
+
+export interface HolidaySummaryStats {
+  totalEvents: number;
+  totalDays: number;
+  totalSchoolDays: number;
+  totalWeekendDays: number;
+  totalRecessoDays: number;
+  totalRecessoSchoolDays: number;
+  totalRecessoWeekendDays: number;
+  recessoPeriodsCount: number;
+  totalFeriadoDays: number;
+  totalFeriadoSchoolDays: number;
+  totalFeriadoWeekendDays: number;
+  feriadoDatesCount: number;
+}
+
+/**
+ * Computes exact non-double-counted calendar and weekday (school-day) summary counts
+ * for a given year filter ('TODOS' or '2026'/'2027'/...).
+ */
+export function computeHolidaySummaryStats(
+  holidays: HolidayItem[],
+  selectedYear: string
+): HolidaySummaryStats {
+  const inYear = (holidays || []).filter((h) => doesHolidayIntersectYear(h, selectedYear));
+
+  const recessoDates = new Set<string>();
+  const feriadoDates = new Set<string>();
+  const allDates = new Set<string>();
+
+  let recessoPeriodsCount = 0;
+  let feriadoDatesCount = 0;
+
+  inYear.forEach((h) => {
+    const normalizedType = h.type === 'feriado' ? 'feriado' : 'recesso';
+    const expanded = expandHolidayDateStrings(h, selectedYear);
+
+    if (normalizedType === 'recesso') {
+      recessoPeriodsCount++;
+      expanded.forEach((d) => {
+        recessoDates.add(d);
+        allDates.add(d);
+      });
+    } else {
+      feriadoDatesCount++;
+      expanded.forEach((d) => {
+        feriadoDates.add(d);
+        allDates.add(d);
+      });
+    }
+  });
+
+  const countSplit = (dateSet: Set<string>) => {
+    let schoolDays = 0;
+    let weekendDays = 0;
+    dateSet.forEach((d) => {
+      if (isWeekend(d)) weekendDays++;
+      else schoolDays++;
+    });
+    return {
+      total: dateSet.size,
+      schoolDays,
+      weekendDays,
+    };
+  };
+
+  const recessoSplit = countSplit(recessoDates);
+  const feriadoSplit = countSplit(feriadoDates);
+  const allSplit = countSplit(allDates);
+
+  return {
+    totalEvents: inYear.length,
+    totalDays: allSplit.total,
+    totalSchoolDays: allSplit.schoolDays,
+    totalWeekendDays: allSplit.weekendDays,
+    totalRecessoDays: recessoSplit.total,
+    totalRecessoSchoolDays: recessoSplit.schoolDays,
+    totalRecessoWeekendDays: recessoSplit.weekendDays,
+    recessoPeriodsCount,
+    totalFeriadoDays: feriadoSplit.total,
+    totalFeriadoSchoolDays: feriadoSplit.schoolDays,
+    totalFeriadoWeekendDays: feriadoSplit.weekendDays,
+    feriadoDatesCount,
+  };
+}
+
+function deriveHolidayYear(holiday: HolidayItem): number | undefined {
+  if (typeof holiday.ano === 'number' && !isNaN(holiday.ano) && holiday.ano > 1900) {
+    return holiday.ano;
+  }
+  const match = /^(\d{4})-/.exec(holiday.date || '');
+  return match ? Number(match[1]) : undefined;
+}
+
+const OFFICIAL_2026_BASE_LOOKUP: Array<{ id: string; date: string; endDate: string }> = [
+  { id: 'hol_2026_01_01', date: '2026-01-01', endDate: '2026-01-01' },
+  { id: 'hol_2026_02_16', date: '2026-02-16', endDate: '2026-02-18' },
+  { id: 'hol_2026_04_03', date: '2026-04-03', endDate: '2026-04-03' },
+  { id: 'hol_2026_04_21', date: '2026-04-21', endDate: '2026-04-21' },
+  { id: 'hol_2026_05_01', date: '2026-05-01', endDate: '2026-05-01' },
+  { id: 'hol_2026_06_04', date: '2026-06-04', endDate: '2026-06-05' },
+  { id: 'hol_2026_07_13', date: '2026-07-13', endDate: '2026-07-24' },
+  { id: 'hol_2026_09_07', date: '2026-09-07', endDate: '2026-09-07' },
+  { id: 'hol_2026_10_12', date: '2026-10-12', endDate: '2026-10-12' },
+  { id: 'hol_2026_10_15', date: '2026-10-15', endDate: '2026-10-15' },
+  { id: 'hol_2026_11_02', date: '2026-11-02', endDate: '2026-11-02' },
+  { id: 'hol_2026_11_15', date: '2026-11-15', endDate: '2026-11-15' },
+  { id: 'hol_2026_11_20', date: '2026-11-20', endDate: '2026-11-20' },
+  { id: 'hol_2026_12_21', date: '2026-12-21', endDate: '2026-12-31' },
+];
+
+const OFFICIAL_2026_IDS = new Set(OFFICIAL_2026_BASE_LOOKUP.map((item) => item.id));
+const OFFICIAL_2026_RANGES = new Set(OFFICIAL_2026_BASE_LOOKUP.map((item) => `${item.date}|${item.endDate}`));
+
+function isMisplaced2027HolidayIn2026(h: HolidayItem): boolean {
+  if (!h.date || !h.date.startsWith('2026-')) return false;
+  const normName = normalizeHolidayNameKey(h.name);
+  const normDesc = normalizeHolidayNameKey(h.description);
+  const effectiveEnd = h.endDate && h.endDate >= h.date ? h.endDate : h.date;
+
+  // Explicit 2027 metadata or label stored with a 2026 date
+  if (
+    h.ano === 2027 ||
+    (h.id && h.id.includes('2027')) ||
+    /\b2027\b/.test(normName) ||
+    /\b2027\b/.test(normDesc)
+  ) {
+    return true;
+  }
+
+  // 2027-only movable / shifted dates stamped in 2026 (in 2026: Carnaval 02-16..18, Sexta Santa 04-03, Corpus 06-04..05, Julho 07-13..24, Fim de Ano 12-21..31)
+  if (h.date >= '2026-02-08' && h.date <= '2026-02-10' && normName.includes('carnaval')) {
+    return true;
+  }
+  if (h.date === '2026-03-26' && (normName.includes('sexta-feira santa') || normName.includes('sexta feira santa') || normName.includes('paixao'))) {
+    return true;
+  }
+  if (h.date === '2026-05-27' && normName.includes('corpus christi')) {
+    return true;
+  }
+  if (h.date === '2026-07-12' && effectiveEnd === '2026-07-23' && normName.includes('recesso') && (normName.includes('julho') || normName.includes('meio de ano'))) {
+    return true;
+  }
+  if (h.date === '2026-12-20' && effectiveEnd === '2026-12-31' && normName.includes('recesso') && normName.includes('fim de ano')) {
+    return true;
+  }
+
+  return false;
+}
+
+function get2026CanonicalFamilyKey(h: HolidayItem): string {
+  const normName = normalizeHolidayNameKey(h.name);
+  if (normName.includes('confraternizacao universal') || normName.includes('ano novo')) return '2026_family_ano_novo';
+  if (normName.includes('tiradentes')) return '2026_family_tiradentes';
+  if (normName.includes('trabalho')) return '2026_family_trabalho';
+  if (normName.includes('independencia')) return '2026_family_independencia';
+  if (normName.includes('aparecida') || normName.includes('criancas')) return '2026_family_aparecida';
+  if (normName.includes('finados')) return '2026_family_finados';
+  if (normName.includes('proclamacao da republica')) return '2026_family_republica';
+  if (normName.includes('consciencia negra') || normName.includes('zumbi')) return '2026_family_consciencia_negra';
+  if (normName.includes('imaculada conceicao')) return '2026_family_imaculada';
+  if (normName.includes('revolucao constitucionalista')) return '2026_family_revolucao_sp';
+  if (normName.includes('dia do professor')) return '2026_family_professor';
+  if (normName.includes('sexta-feira santa') || normName.includes('sexta feira santa') || normName.includes('paixao de cristo')) return '2026_family_sexta_santa';
+  if (normName.includes('corpus christi')) return '2026_family_corpus_christi';
+  if (normName.includes('recesso') && (normName.includes('julho') || normName.includes('meio de ano'))) return '2026_family_recesso_julho';
+  if (normName.includes('recesso') && normName.includes('fim de ano')) return '2026_family_recesso_fim_ano';
+  const effectiveEnd = h.endDate && h.endDate >= h.date ? h.endDate : h.date;
+  return `2026_range_${h.date}|${effectiveEnd}`;
+}
+
+function scoreOriginal2026Priority(h: HolidayItem): number {
+  const effectiveEnd = h.endDate && h.endDate >= h.date ? h.endDate : h.date;
+  let score = 0;
+  if (OFFICIAL_2026_IDS.has(h.id)) score += 2000;
+  if (OFFICIAL_2026_RANGES.has(`${h.date}|${effectiveEnd}`)) score += 1000;
+  if (/^hol_2026_\d{2}_\d{2}$/.test(h.id)) score += 400;
+  if (!h.id.includes('2027') && h.ano !== 2027) score += 200;
+  return score;
+}
+
+/**
+ * Sanitizes misplaced 2027 records that were saved with 2026 dates and deduplicates
+ * duplicated 2026 entries, preserving original 2026 history intact and returning
+ * the removed record IDs so Firestore can also be cleaned up automatically.
+ */
+export function sanitizeMisplacedAndDuplicate2026Holidays(holidays: HolidayItem[]): {
+  cleaned: HolidayItem[];
+  removedIds: string[];
+} {
+  const removedIdsSet = new Set<string>();
+  const keptNon2026: HolidayItem[] = [];
+  const candidates2026: HolidayItem[] = [];
+
+  (holidays || []).forEach((h) => {
+    if (!h || !h.id || !h.date || !h.name) return;
+
+    if (!h.date.startsWith('2026-')) {
+      keptNon2026.push({
+        ...h,
+        ano: deriveHolidayYear(h),
+      });
+      return;
+    }
+
+    if (isMisplaced2027HolidayIn2026(h)) {
+      removedIdsSet.add(h.id);
+      return;
+    }
+
+    candidates2026.push({
+      ...h,
+      ano: 2026,
+    });
+  });
+
+  // Group 2026 candidates by exact range first, then canonical 2026 holiday family
+  const byRange = new Map<string, HolidayItem[]>();
+  candidates2026.forEach((h) => {
+    const effectiveEnd = h.endDate && h.endDate >= h.date ? h.endDate : h.date;
+    const rangeKey = `${h.date}|${effectiveEnd}`;
+    const bucket = byRange.get(rangeKey) || [];
+    bucket.push(h);
+    byRange.set(rangeKey, bucket);
+  });
+
+  const pickWinner = (group: HolidayItem[]): HolidayItem => {
+    const sorted = [...group].sort((a, b) => {
+      const scoreDiff = scoreOriginal2026Priority(b) - scoreOriginal2026Priority(a);
+      if (scoreDiff !== 0) return scoreDiff;
+      const aMs = a.createdAt ? Date.parse(a.createdAt) : Number.MAX_SAFE_INTEGER;
+      const bMs = b.createdAt ? Date.parse(b.createdAt) : Number.MAX_SAFE_INTEGER;
+      if (!isNaN(aMs) && !isNaN(bMs) && aMs !== bMs) return aMs - bMs;
+      return a.id.localeCompare(b.id);
+    });
+    const winner = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].id !== winner.id) {
+        removedIdsSet.add(sorted[i].id);
+      }
+    }
+    return winner;
+  };
+
+  const rangeWinners: HolidayItem[] = [];
+  byRange.forEach((group) => {
+    rangeWinners.push(pickWinner(group));
+  });
+
+  const byFamily = new Map<string, HolidayItem[]>();
+  rangeWinners.forEach((h) => {
+    const familyKey = get2026CanonicalFamilyKey(h);
+    const bucket = byFamily.get(familyKey) || [];
+    bucket.push(h);
+    byFamily.set(familyKey, bucket);
+  });
+
+  const final2026: HolidayItem[] = [];
+  byFamily.forEach((group) => {
+    final2026.push(pickWinner(group));
+  });
+
+  const cleaned = deduplicateHolidaysList([...final2026, ...keptNon2026]);
+  return {
+    cleaned,
+    removedIds: Array.from(removedIdsSet),
+  };
+}
+
+/**
+ * Deduplicates a holidays array cleanly by ID and semantic key (date + endDate + normalizedName).
+ */
+export function deduplicateHolidaysList(holidays: HolidayItem[]): HolidayItem[] {
+  const seenIds = new Set<string>();
+  const seenSemantic = new Set<string>();
+  const result: HolidayItem[] = [];
+
+  (holidays || []).forEach((h) => {
+    if (!h || !h.id || !h.date || !h.name) return;
+    const effectiveEnd = h.endDate && h.endDate >= h.date ? h.endDate : h.date;
+    const normalizedType = h.type === 'feriado' ? 'feriado' : 'recesso';
+    const semanticKey = `${h.date}|${effectiveEnd}|${normalizeHolidayNameKey(h.name)}`;
+
+    if (seenIds.has(h.id) || seenSemantic.has(semanticKey)) {
+      return;
+    }
+
+    seenIds.add(h.id);
+    seenSemantic.add(semanticKey);
+    result.push({
+      ...h,
+      ano: deriveHolidayYear(h),
+      endDate: h.endDate && h.endDate !== h.date ? h.endDate : undefined,
+      type: normalizedType,
+    });
+  });
+
+  return result.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export interface IdempotentHolidayMergeResult {
+  merged: HolidayItem[];
+  changedItems: HolidayItem[];
+  addedCount: number;
+  updatedCount: number;
+  unchangedCount: number;
+}
+
+/**
+ * Idempotently merges incoming holidays (e.g. Official 2027 preset) into existing holidays,
+ * preserving all untouched records (such as 2026 history and custom user entries)
+ * and avoiding duplicates even if clicked multiple times.
+ */
+export function mergeHolidaysIdempotent(
+  existing: HolidayItem[],
+  incoming: HolidayItem[]
+): IdempotentHolidayMergeResult {
+  const { cleaned } = sanitizeMisplacedAndDuplicate2026Holidays(existing || []);
+  const working = [...cleaned];
+
+  const changedItems: HolidayItem[] = [];
+  let addedCount = 0;
+  let updatedCount = 0;
+  let unchangedCount = 0;
+
+  const nowIso = new Date().toISOString();
+
+  (incoming || []).forEach((inc) => {
+    if (!inc || !inc.id || !inc.date || !inc.name) return;
+
+    const incEnd = inc.endDate && inc.endDate >= inc.date ? inc.endDate : undefined;
+    const incEffectiveEnd = incEnd || inc.date;
+    const incType = inc.type === 'feriado' ? 'feriado' : 'recesso';
+    const incAno = deriveHolidayYear(inc);
+    const incSemantic = `${inc.date}|${incEffectiveEnd}|${normalizeHolidayNameKey(inc.name)}`;
+
+    const matchIdx = working.findIndex((ex) => {
+      if (ex.id === inc.id) return true;
+      const exEffectiveEnd = ex.endDate && ex.endDate >= ex.date ? ex.endDate : ex.date;
+      const exSemantic = `${ex.date}|${exEffectiveEnd}|${normalizeHolidayNameKey(ex.name)}`;
+      return exSemantic === incSemantic;
+    });
+
+    if (matchIdx === -1) {
+      const created: HolidayItem = {
+        ...inc,
+        ano: incAno,
+        endDate: incEnd,
+        type: incType,
+        createdAt: inc.createdAt || nowIso,
+        updatedAt: inc.updatedAt || nowIso,
+      };
+      working.push(created);
+      changedItems.push(created);
+      addedCount++;
+      return;
+    }
+
+    const current = working[matchIdx];
+    const currentEnd = current.endDate && current.endDate >= current.date ? current.endDate : undefined;
+    const currentType = current.type === 'feriado' ? 'feriado' : 'recesso';
+    const currentAno = deriveHolidayYear(current);
+
+    const isSame =
+      current.date === inc.date &&
+      (currentEnd || '') === (incEnd || '') &&
+      current.name.trim() === inc.name.trim() &&
+      currentType === incType &&
+      currentAno === incAno &&
+      (current.description || '').trim() === (inc.description || '').trim();
+
+    if (isSame) {
+      unchangedCount++;
+      return;
+    }
+
+    const updated: HolidayItem = {
+      ...current,
+      ano: incAno,
+      date: inc.date,
+      endDate: incEnd,
+      name: inc.name.trim(),
+      type: incType,
+      description: inc.description || current.description,
+      createdAt: current.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    working[matchIdx] = updated;
+    changedItems.push(updated);
+    updatedCount++;
+  });
+
+  const merged = deduplicateHolidaysList(working);
+  return {
+    merged,
+    changedItems,
+    addedCount,
+    updatedCount,
+    unchangedCount,
+  };
+}

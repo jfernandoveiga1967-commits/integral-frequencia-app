@@ -26,6 +26,8 @@ import {
 } from '../../../firebase';
 import { UserProfile } from '../../../types';
 import {
+  isMicroOnibusTipo,
+  normalizeTransporteVeiculoTipo,
   TransporteAluno,
   TransporteAuditoria,
   TransporteConfig,
@@ -398,7 +400,8 @@ async function fetchCollectionPaginated<T>(
       if (snapshot.empty) break;
 
       snapshot.docs.forEach((d) => {
-        allDocs.push({ ...(d.data() as T), id: (d.data() as any)?.id || d.id });
+        const raw = d.data() as T & { id?: string };
+        allDocs.push({ ...raw, id: raw?.id || d.id });
       });
 
       if (snapshot.docs.length < FIRESTORE_PAGE_SIZE) break;
@@ -474,11 +477,16 @@ export async function fetchAllTransporteVeiculos(
   db: Firestore = defaultDb
 ): Promise<TransporteVeiculo[]> {
   const list = await fetchCollectionPaginated<TransporteVeiculo>('transporte_veiculos', db);
-  return list.sort((a, b) => {
-    const aKey = String(a.carro || a.identificacao || '');
-    const bKey = String(b.carro || b.identificacao || '');
-    return aKey.localeCompare(bKey, 'pt-BR', { numeric: true });
-  });
+  return list
+    .map((v) => ({
+      ...v,
+      tipo: normalizeTransporteVeiculoTipo(v.tipo),
+    }))
+    .sort((a, b) => {
+      const aKey = String(a.carro || a.identificacao || '');
+      const bKey = String(b.carro || b.identificacao || '');
+      return aKey.localeCompare(bKey, 'pt-BR', { numeric: true });
+    });
 }
 
 export async function fetchAllTransporteViagens(
@@ -1306,7 +1314,7 @@ export async function reconcileOfficialCrescerFleetTypesInFirestore(
     batch,
     db,
     'transporte_veiculos',
-    'reclassificar frota oficial para 2 ônibus (30 lugares) e vans',
+    'reclassificar frota oficial para micro-ônibus (30 lugares) e vans',
     FIRESTORE_BULK_WRITE_TIMEOUT_MS
   );
 
@@ -1363,7 +1371,7 @@ export async function syncOfficialCrescerFleet(
       r.veiculoIdentificacao !== official.identificacao ||
       (r.veiculoPlaca || '') !== (official.placa || '') ||
       (r.veiculoPrefixo || '') !== (official.carro || '') ||
-      r.veiculoTipo !== official.tipo ||
+      normalizeTransporteVeiculoTipo(r.veiculoTipo) !== official.tipo ||
       r.condutorNome !== official.condutorNome ||
       r.veiculoCapacidade !== official.capacidade ||
       !official.ativo
@@ -1433,8 +1441,8 @@ export async function syncOfficialCrescerFleet(
         totalOficial: officialFleet.length,
         ativos: activeCount,
         reserva: reserveCount,
-        onibusOficiais: 2,
-        vansAtivas: activeCount - 2,
+        microOnibusOficiais: officialFleet.filter((v) => isMicroOnibusTipo(v.tipo)).length,
+        vansAtivas: officialFleet.filter((v) => v.ativo && v.tipo === 'van').length,
       },
     }),
   });
@@ -1494,9 +1502,9 @@ export function buildSimulatedTransporteFleet(): TransporteVeiculo[] {
     const plateNum = String(50 + j).padStart(4, '0');
     fleet.push({
       id: `sim_veic_onibus_${num2}`,
-      identificacao: `Ônibus ${num2}`,
+      identificacao: `Micro-ônibus ${num2}`,
       placa: `SIM-${plateNum}`,
-      tipo: 'ônibus',
+      tipo: 'micro-ônibus',
       capacidade: 44,
       condutorNome: `Motorista ${driverNum}`,
       condutorTelefone: '',
@@ -1637,7 +1645,7 @@ function sanitizeVeiculoPayload(veiculo: TransporteVeiculo): TransporteVeiculo {
     ...(carro ? { carro } : {}),
     identificacao,
     ...(placa ? { placa } : {}),
-    tipo: veiculo.tipo === 'ônibus' ? 'ônibus' : 'van',
+    tipo: normalizeTransporteVeiculoTipo(veiculo.tipo),
     capacidade: Math.round(capRaw),
     condutorNome: clampOptStr(veiculo.condutorNome, 160),
     condutorTelefone: clampOptStr(veiculo.condutorTelefone, 40),
@@ -1969,13 +1977,16 @@ function sanitizeRotaPayload(
     ...(rota.veiculoPlaca
       ? { veiculoPlaca: clampOptStr(rota.veiculoPlaca, 24).toUpperCase() }
       : {}),
-    veiculoTipo: rota.veiculoTipo === 'ônibus' ? 'ônibus' : 'van',
+    veiculoTipo: normalizeTransporteVeiculoTipo(rota.veiculoTipo),
     veiculoCapacidade: capacidade,
     condutorNome: clampOptStr(rota.condutorNome, 160),
     condutorTelefone: clampOptStr(rota.condutorTelefone, 40),
     regiaoRota: rota.regiaoRota ? clampOptStr(rota.regiaoRota, 160) : null,
     modoRoteirizacao:
-      rota.modoRoteirizacao === 'regional_circular' ? 'regional_circular' : 'radial',
+      rota.modoRoteirizacao === 'regional_circular' ||
+      rota.modoRoteirizacao === 'por_condutor'
+        ? rota.modoRoteirizacao
+        : 'radial',
     monitorNome: rota.monitorNome ? clampOptStr(rota.monitorNome, 160) : null,
     monitorTelefone: rota.monitorTelefone ? clampOptStr(rota.monitorTelefone, 40) : null,
     corHex: clampOptStr(rota.corHex, 24) || '#2563EB',
@@ -2043,6 +2054,7 @@ export async function fetchAllTransporteRotas(
   return list
     .map((r) => ({
       ...r,
+      veiculoTipo: normalizeTransporteVeiculoTipo(r.veiculoTipo),
       anoLetivo: normalizeAnoLetivo(r.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
     }))
     .sort((a, b) =>
@@ -2083,6 +2095,7 @@ export async function fetchTransporteRotasByViagem(
         return {
           ...raw,
           id: raw.id || d.id,
+          veiculoTipo: normalizeTransporteVeiculoTipo(raw.veiculoTipo),
           anoLetivo: normalizeAnoLetivo(raw.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
         };
       })
@@ -2126,6 +2139,7 @@ export async function fetchTransporteRotasBySentido(
         return {
           ...raw,
           id: raw.id || d.id,
+          veiculoTipo: normalizeTransporteVeiculoTipo(raw.veiculoTipo),
           anoLetivo: normalizeAnoLetivo(raw.anoLetivo, DEFAULT_ANO_LETIVO_TRANSPORTE),
         };
       })

@@ -750,6 +750,7 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
     const isWeekendNow = currentDayOfWeekNum === 0 || currentDayOfWeekNum === 6;
     const isWeekendSelected = isWeekend(selectedDate);
     const isWeekendLocked = (isWeekendNow || isWeekendSelected) && !isSimulatingTime;
+    const isHolidayLocked = Boolean(holidayInfo) && !isSimulatingTime;
 
     return allowedTurmas.map((turmaName) => {
       // All blocks for this turma on this day
@@ -768,8 +769,8 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
         return minA - minB;
       });
 
-      // Se for final de semana e não estiver em modo de simulação, nenhum bloco está em andamento
-      if (isWeekendLocked) {
+      // Se for final de semana, feriado ou recesso (sem simulação), nenhum bloco está em andamento
+      if (isWeekendLocked || isHolidayLocked) {
         return {
           turmaName,
           turmaBlocks,
@@ -867,14 +868,15 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
     records,
     selectedDate,
     isSimulatingTime,
+    holidayInfo,
   ]);
 
   // Overall Statistics
   const stats = useMemo(() => {
     const totalTurmas = turmaStatuses.length;
 
-    // Trava de Fim de Semana nos Cards de Métricas:
-    // Verifique o estado atual do dia da semana (new Date().getDay()). Se for sábado (6) ou domingo (0)
+    // Trava de Fim de Semana, Feriados e Recessos nos Cards de Métricas:
+    // Se for sábado (6), domingo (0), feriado ou recesso escolar cadastrado
     // e o modo de simulação NÃO estiver ativado pelo usuário:
     // EM ATIVIDADE AGORA: Deve exibir 0.
     // ALUNOS ATIVOS: Deve exibir 0.
@@ -883,8 +885,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
     const isWeekendNow = currentDayOfWeekNum === 0 || currentDayOfWeekNum === 6;
     const isWeekendSelected = isWeekend(selectedDate);
     const isWeekendLocked = (isWeekendNow || isWeekendSelected) && !isSimulatingTime;
+    const isHolidayLocked = Boolean(holidayInfo) && !isSimulatingTime;
 
-    if (isWeekendLocked) {
+    if (isWeekendLocked || isHolidayLocked) {
       return {
         totalTurmas,
         inActivity: 0,
@@ -1023,7 +1026,7 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
       totalStudentsInActivePeriods,
       totalActiveStudents,
     };
-  }, [turmaStatuses, records, selectedDate, isSimulatingTime, yearStudents, targetAcademicYear, effectiveDayOfWeek]);
+  }, [turmaStatuses, records, selectedDate, isSimulatingTime, holidayInfo, yearStudents, targetAcademicYear, effectiveDayOfWeek]);
 
   // Filtered list of turmas
   const filteredTurmas = useMemo(() => {
@@ -2328,11 +2331,23 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                     /* Idle state */
                     <div className="py-4 px-2 text-center space-y-1.5 bg-white rounded-xl border border-slate-200/80">
                       <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-400 mx-auto flex items-center justify-center">
-                        <Clock className="w-4 h-4 text-slate-400" />
+                        {holidayInfo && !isSimulatingTime ? (
+                          <Palmtree className="w-4 h-4 text-amber-500" />
+                        ) : (
+                          <Clock className="w-4 h-4 text-slate-400" />
+                        )}
                       </div>
-                      <div className="text-[11px] font-bold text-slate-700">Sem atividade agora</div>
+                      <div className="text-[11px] font-bold text-slate-700">
+                        {holidayInfo && !isSimulatingTime
+                          ? holidayInfo.type === 'feriado'
+                            ? 'Feriado Oficial'
+                            : 'Recesso Escolar'
+                          : 'Sem atividade agora'}
+                      </div>
                       <p className="text-[10px] text-slate-400 max-w-xs mx-auto leading-tight">
-                        Intervalo ou aguardando próximo horário.
+                        {holidayInfo && !isSimulatingTime
+                          ? `Atividades e chamadas bloqueadas: ${holidayInfo.name}.`
+                          : 'Intervalo ou aguardando próximo horário.'}
                       </p>
                     </div>
                   )}
@@ -2569,6 +2584,16 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                 }}
               />
 
+              {Boolean(holidayInfo) && !isSimulatingTime && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-center gap-2">
+                  <Palmtree className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    <strong>Chamada bloqueada ({holidayInfo?.type === 'recesso' ? 'Recesso Escolar' : 'Feriado Oficial'}):</strong>{' '}
+                    {holidayInfo?.name}. As marcações ficam desabilitadas nesta data.
+                  </span>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-3 rounded-2xl border border-slate-200">
                 <div>
                   <span className="text-xs font-extrabold text-slate-800">
@@ -2582,8 +2607,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                 <div className="flex items-center space-x-2">
                   <button
                     type="button"
-                    disabled={quickModalStudents.length === 0 || quickRollCallAction.isPending}
+                    disabled={quickModalStudents.length === 0 || quickRollCallAction.isPending || (Boolean(holidayInfo) && !isSimulatingTime)}
                     onClick={async () => {
+                      if (Boolean(holidayInfo) && !isSimulatingTime) return;
                       const studentIds = quickModalStudents.map((s) => s.id);
                       setQuickModalSaveError(null);
                       await quickRollCallAction.execute(
@@ -2626,8 +2652,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
 
                   <button
                     type="button"
-                    disabled={quickRollCallAction.isPending}
+                    disabled={quickRollCallAction.isPending || (Boolean(holidayInfo) && !isSimulatingTime)}
                     onClick={() => {
+                      if (Boolean(holidayInfo) && !isSimulatingTime) return;
                       confirmBlockAttendance({
                         date: selectedDate,
                         turma: quickRollCallModal.turma,
@@ -2638,7 +2665,7 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                       setConfirmationTick((t) => t + 1);
                       setQuickRollCallModal((prev) => ({ ...prev, isOpen: false }));
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs transition-colors shadow-xs flex items-center space-x-1 cursor-pointer"
+                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs transition-colors shadow-xs flex items-center space-x-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Salvar & Confirmar</span>
@@ -2646,8 +2673,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
 
                   <button
                     type="button"
-                    disabled={quickModalStudents.length === 0 || quickRollCallAction.isPending}
+                    disabled={quickModalStudents.length === 0 || quickRollCallAction.isPending || (Boolean(holidayInfo) && !isSimulatingTime)}
                     onClick={async () => {
+                      if (Boolean(holidayInfo) && !isSimulatingTime) return;
                       const studentIds = quickModalStudents.map((s) => s.id);
                       setQuickModalSaveError(null);
                       await quickRollCallAction.execute(
@@ -2765,7 +2793,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                           {isReforcoStudent && (
                             <button
                               type="button"
+                              disabled={Boolean(holidayInfo) && !isSimulatingTime}
                               onClick={async () => {
+                                if (Boolean(holidayInfo) && !isSimulatingTime) return;
                                 setQuickModalSaveError(null);
                                 try {
                                   await onSaveRecord({
@@ -2785,7 +2815,7 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                                   });
                                 }
                               }}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-black border transition-all cursor-pointer flex items-center space-x-1 shadow-2xs mr-1 ${
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-black border transition-all cursor-pointer flex items-center space-x-1 shadow-2xs mr-1 disabled:opacity-50 disabled:cursor-not-allowed ${
                                 isEncaminhadoReforco
                                   ? 'bg-amber-600 text-white border-amber-700'
                                   : 'bg-amber-100 hover:bg-amber-200 text-amber-950 border-amber-300'
@@ -2826,7 +2856,9 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                               <button
                                 key={st.id}
                                 type="button"
+                                disabled={Boolean(holidayInfo) && !isSimulatingTime}
                                 onClick={async () => {
+                                  if (Boolean(holidayInfo) && !isSimulatingTime) return;
                                   setQuickModalSaveError(null);
                                   try {
                                     await onSaveRecord({
@@ -2854,7 +2886,7 @@ export const CurrentActivities: React.FC<CurrentActivitiesProps> = ({
                                     });
                                   }
                                 }}
-                                className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                                className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                                   isAct ? st.activeBg : st.inactiveBg
                                 }`}
                               >

@@ -1,4 +1,9 @@
-import { TransporteVeiculo, TransporteVeiculoTipo } from '../types';
+import {
+  isMicroOnibusTipo,
+  normalizeTransporteVeiculoTipo,
+  TransporteVeiculo,
+  TransporteVeiculoTipo,
+} from '../types';
 
 export interface OfficialFleetRawEntry {
   carro: string;
@@ -17,7 +22,7 @@ export const OFFICIAL_CRESCER_FLEET_RAW: readonly OfficialFleetRawEntry[] = [
   { carro: '2016', placa: 'EGI9280', motorista: 'ADILSOM', capacidade: 19, tipo: 'van', status: 'ativo' },
   { carro: '2012', placa: 'FGA1964', motorista: 'ADRIANA', capacidade: 39, tipo: 'van', status: 'ativo' },
   { carro: '1013', placa: 'DBB4458', motorista: 'AFONSO', capacidade: 15, tipo: 'van', status: 'ativo' },
-  { carro: '1016', placa: 'DBB5419', motorista: 'ARMENIA', capacidade: 30, tipo: 'ônibus', status: 'ativo' },
+  { carro: '1016', placa: 'DBB5419', motorista: 'ARMENIA', capacidade: 30, tipo: 'micro-ônibus', status: 'ativo' },
   { carro: '1026', placa: 'CUB3994', motorista: 'CRISTIANE', capacidade: 18, tipo: 'van', status: 'ativo' },
   { carro: '1032', placa: 'DRG4F81', motorista: 'CRISTINA', capacidade: 19, tipo: 'van', status: 'ativo' },
   { carro: '1024', placa: 'CUB3120', motorista: 'DEYSE', capacidade: 18, tipo: 'van', status: 'ativo' },
@@ -38,7 +43,7 @@ export const OFFICIAL_CRESCER_FLEET_RAW: readonly OfficialFleetRawEntry[] = [
   { carro: '2017', placa: 'EUN9D69', motorista: 'MARLENE', capacidade: 19, tipo: 'van', status: 'ativo' },
   { carro: '1017', placa: 'DBB5283', motorista: 'NEIA', capacidade: 23, tipo: 'van', status: 'ativo' },
   { carro: '2005', placa: 'BFZ8257', motorista: 'NEY', capacidade: 19, tipo: 'van', status: 'ativo' },
-  { carro: '1005', placa: 'DBB2616', motorista: 'NUNES', capacidade: 30, tipo: 'ônibus', status: 'ativo' },
+  { carro: '1005', placa: 'DBB2616', motorista: 'NUNES', capacidade: 30, tipo: 'micro-ônibus', status: 'ativo' },
   { carro: '1014', placa: 'DBB4959', motorista: 'ORLANDO', capacidade: 15, tipo: 'van', status: 'ativo' },
   { carro: '1018', placa: 'DBB5284', motorista: 'OSMAR', capacidade: 23, tipo: 'van', status: 'ativo' },
   { carro: '2006', placa: 'BFZ8258', motorista: 'RESERVA', capacidade: 19, tipo: 'van', status: 'reserva' },
@@ -114,7 +119,7 @@ export function isFictitiousTransporteVeiculo(
   const placa = String(veiculo.placa || '').trim().toUpperCase();
   if (placa.startsWith('SIM-')) return true;
   const ident = String(veiculo.identificacao || '').trim();
-  if (/^(van|ônibus|onibus)\s*\d+$/i.test(ident)) return true;
+  if (/^(van|ônibus|onibus|micro[- ]?ônibus|micro[- ]?onibus)\s*\d+$/i.test(ident)) return true;
   const condutor = String(veiculo.condutorNome || '').trim();
   if (/^motorista\s*\d+$/i.test(condutor)) return true;
   return false;
@@ -157,13 +162,19 @@ export function computeOfficialFleetReclassificationUpdates(
 
     const targetTipo: TransporteVeiculoTipo = official.tipo;
     const targetCapacidade =
-      official.tipo === 'ônibus'
+      isMicroOnibusTipo(official.tipo)
         ? official.capacidade
         : Number(v.capacidade) > 0
         ? Math.round(Number(v.capacidade))
         : official.capacidade;
 
-    if (v.tipo !== targetTipo || Math.round(Number(v.capacidade)) !== targetCapacidade) {
+    const currentNormalizedTipo = normalizeTransporteVeiculoTipo(v.tipo);
+    const hasLegacyOnibusValue = (v.tipo as string) !== currentNormalizedTipo;
+    if (
+      hasLegacyOnibusValue ||
+      currentNormalizedTipo !== targetTipo ||
+      Math.round(Number(v.capacidade)) !== targetCapacidade
+    ) {
       updates.push({
         before: v,
         after: {

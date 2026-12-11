@@ -1,5 +1,6 @@
 import type jsPDF from 'jspdf';
 import {
+  formatTransporteVeiculoTipoLabel,
   TransporteRota,
   TransporteRotaParada,
   TransporteVeiculo,
@@ -155,18 +156,17 @@ async function loadPdfLibraries(): Promise<{
     ]).then(([jspdfMod, autoTableMod]) => {
       const modAny = jspdfMod as unknown as {
         jsPDF?: typeof jsPDF;
-        default?:
-          | typeof jsPDF
-          | { jsPDF?: typeof jsPDF; default?: typeof jsPDF };
+        default?: unknown;
       };
-      const defaultVal = modAny.default as
-        | (typeof jsPDF & { jsPDF?: typeof jsPDF; default?: typeof jsPDF })
+      const defaultObj = modAny.default as
+        | { jsPDF?: typeof jsPDF; default?: typeof jsPDF }
         | undefined;
       const JsPdfCtor =
         (typeof modAny.jsPDF === 'function' && modAny.jsPDF) ||
-        (typeof defaultVal === 'function' && defaultVal) ||
-        (typeof defaultVal?.jsPDF === 'function' && defaultVal.jsPDF) ||
-        (typeof defaultVal?.default === 'function' && defaultVal.default) ||
+        (typeof modAny.default === 'function' &&
+          (modAny.default as typeof jsPDF)) ||
+        (typeof defaultObj?.jsPDF === 'function' && defaultObj.jsPDF) ||
+        (typeof defaultObj?.default === 'function' && defaultObj.default) ||
         (jspdfMod as unknown as typeof jsPDF);
 
       const autoTableAny = autoTableMod as unknown as {
@@ -445,7 +445,7 @@ function renderDriverManifestPageToPdf(
     : `${rota.viagemNome} (${
         rota.sentido === 'ida' ? 'Ida — Recolha' : 'Volta — Entrega'
       })`;
-  const vehicleKindLabel = `${rota.veiculoTipo === 'ônibus' ? 'Ônibus' : 'Van'}${
+  const vehicleKindLabel = `${formatTransporteVeiculoTipoLabel(rota.veiculoTipo)}${
     rota.usaVeiculoReserva ? ' [Reserva]' : ''
   }`;
   doc.text(

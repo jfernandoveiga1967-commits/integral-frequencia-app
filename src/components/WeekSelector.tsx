@@ -1,6 +1,7 @@
 import React from 'react';
 import { WeekInfo } from '../types';
 import { ChevronLeft, ChevronRight, Calendar, RotateCcw, Library } from 'lucide-react';
+import { getWeekInfo, getISOWeekNumber, getISOWeeksCountInYear } from '../utils/dateUtils';
 
 interface WeekSelectorProps {
   currentWeek: WeekInfo;
@@ -23,11 +24,9 @@ export const WeekSelector: React.FC<WeekSelectorProps> = ({
     let prevWeek = currentWeek.weekNumber - 1;
     let year = currentWeek.year;
     if (prevWeek < 1) {
-      prevWeek = 52;
       year -= 1;
+      prevWeek = getISOWeeksCountInYear(year);
     }
-    // calculate
-    const { getWeekInfo } = require('../utils/dateUtils');
     const newWeek = getWeekInfo(year, prevWeek);
     onWeekChange(newWeek);
     onDateChange(newWeek.startDate);
@@ -36,11 +35,11 @@ export const WeekSelector: React.FC<WeekSelectorProps> = ({
   const handleNextWeek = () => {
     let nextWeek = currentWeek.weekNumber + 1;
     let year = currentWeek.year;
-    if (nextWeek > 52) {
+    const maxWeeks = getISOWeeksCountInYear(year);
+    if (nextWeek > maxWeeks) {
       nextWeek = 1;
       year += 1;
     }
-    const { getWeekInfo } = require('../utils/dateUtils');
     const newWeek = getWeekInfo(year, nextWeek);
     onWeekChange(newWeek);
     onDateChange(newWeek.startDate);
@@ -108,7 +107,6 @@ export const WeekSelector: React.FC<WeekSelectorProps> = ({
               if (e.target.value) {
                 onDateChange(e.target.value);
                 const dateObj = new Date(e.target.value + 'T12:00:00');
-                const { getISOWeekNumber, getWeekInfo } = require('../utils/dateUtils');
                 const { year, weekNumber } = getISOWeekNumber(dateObj);
                 onWeekChange(getWeekInfo(year, weekNumber));
               }

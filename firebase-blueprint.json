@@ -144,6 +144,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
+        "ano": { "type": "number" },
         "date": { "type": "string", "maxLength": 10 },
         "endDate": { "type": "string", "maxLength": 10 },
         "name": { "type": "string", "minLength": 1, "maxLength": 128 },

@@ -195,7 +195,7 @@ export const WeeklyReport: React.FC<WeeklyReportProps> = ({
       setPeriodEndDate(end < REPORT_CUTOFF_DATE ? REPORT_CUTOFF_DATE : end);
       setFilterMode('period');
     } else if (preset === 'year') {
-      const year = now.getFullYear();
+      const year = currentWeek.year || now.getFullYear();
       const start = `${year}-01-01`;
       const end = `${year}-12-31`;
       setPeriodStartDate(start < REPORT_CUTOFF_DATE ? REPORT_CUTOFF_DATE : start);
@@ -216,7 +216,9 @@ export const WeeklyReport: React.FC<WeeklyReportProps> = ({
 
   const sortedStudentsForPdf = useMemo(() => {
     const targetAcademicYear = parseInt(effectiveStartDate.split('-')[0], 10) || 2026;
-    const rawStudents = (students || []).filter((s) => s.anoLetivo === targetAcademicYear);
+    const rawStudents = (students || []).filter(
+      (s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetAcademicYear
+    );
     const list =
       isCoordenador || !currentUser
         ? rawStudents

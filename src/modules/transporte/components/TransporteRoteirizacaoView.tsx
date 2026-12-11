@@ -17,7 +17,6 @@ import {
   MapPin,
   Printer,
   Route,
-  Trash2,
   Unlock,
   Users,
   X,
@@ -25,6 +24,9 @@ import {
 import { UserProfile } from '../../../types';
 import { ConfirmedActionOptions } from '../../../hooks/useConfirmedAction';
 import {
+  formatTransporteVeiculoTipoLabel,
+  isMicroOnibusTipo,
+  normalizeTransporteVeiculoTipo,
   TransporteAluno,
   TransporteConfig,
   TransporteEndereco,
@@ -37,6 +39,7 @@ import {
   TransporteViagem,
 } from '../types';
 import {
+  EligibleTripStudent,
   MAX_SCHOOL_RADIUS_KM,
   MergedSobeDesceStop,
   ROUTE_VEHICLE_COLORS,
@@ -45,6 +48,7 @@ import {
   extractEligibleStudentsForTrip,
   isValidCoordPair,
   mergeSobeDesceParadasForDisplay,
+  optimizeStopsSequenceForDriver,
   recalculateRouteMetrics,
   recalculateSobeDesceRoutePair,
   resolveDefaultTripAnchorTime,
@@ -67,7 +71,6 @@ import {
 } from '../services/transporteFirestoreService';
 import {
   classifyReturnTripKind,
-  deriveDefaultViagensIds,
   evaluateStudentTripEligibility,
   findSobeDescePartnerTrip,
   formatMainAddressText,
@@ -89,6 +92,7 @@ import {
   resolveRotaFleetDisplay as resolveFleetDisplayForRota,
 } from '../utils/manifestPdfGenerator';
 import { TransporteLoadingCollections, TransporteSubTab } from './TransporteDashboard';
+import { TransportePorCondutorPanel } from './TransportePorCondutorPanel';
 
 const TransporteRoteirizacaoMap = React.lazy(() =>
   import('./TransporteRoteirizacaoMap').then((m) => ({
@@ -119,6 +123,7 @@ function readInitialRoutingMode(): TransporteRoteirizacaoModo {
   try {
     const saved = window.localStorage.getItem(ROUTING_MODE_STORAGE_KEY);
     if (saved === 'regional_circular') return 'regional_circular';
+    if (saved === 'por_condutor') return 'por_condutor';
   } catch {
     // ignore storage failures
   }
@@ -299,6 +304,11 @@ const RotaCardItem = React.memo<RotaCardItemProps>(
               {rota.modoRoteirizacao === 'regional_circular' && (
                 <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-semibold">
                   Por Região · Circular
+                </span>
+              )}
+              {rota.modoRoteirizacao === 'por_condutor' && (
+                <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-semibold">
+                  Por Condutor
                 </span>
               )}
               {sobeDesceTimeline && (
@@ -707,6 +717,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   const [routingMode, setRoutingMode] = useState<TransporteRoteirizacaoModo>(
     () => readInitialRoutingMode()
   );
+  const [selectedDriverVeiculoId, setSelectedDriverVeiculoId] = useState<string | null>(
+    null
+  );
+  const [isSavingDriverRoute, setIsSavingDriverRoute] = useState<boolean>(false);
   const [editMetaRotaForm, setEditMetaRotaForm] = useState<{
     rota: TransporteRota;
     regiaoRota: string;
@@ -906,7 +920,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             v.ativo &&
             v.statusOperacional !== 'reserva' &&
             Number(v.capacidade) > 0 &&
-            (!isVolta1800 || v.tipo !== 'ônibus')
+            (!isVolta1800 || !isMicroOnibusTipo(v.tipo))
         )
         .sort(
           (a, b) =>
@@ -927,7 +941,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
             .filter(
               (v) =>
                 v.statusOperacional === 'reserva' &&
-                v.tipo !== 'ônibus' &&
+                !isMicroOnibusTipo(v.tipo) &&
                 Number(v.capacidade) > 0
             )
             .sort(
@@ -952,7 +966,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     () =>
       isVolta1800
         ? veiculos.filter(
-            (v) => v.ativo && v.tipo === 'ônibus' && Number(v.capacidade) > 0
+            (v) => v.ativo && isMicroOnibusTipo(v.tipo) && Number(v.capacidade) > 0
           )
         : [],
     [veiculos, isVolta1800]
@@ -1394,12 +1408,18 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       .join('|');
   }, [routesToFetchStreetGeometry]);
 
+  const routePathsByIdRef = useRef(routePathsById);
+  routePathsByIdRef.current = routePathsById;
+
+  const escolaLat = config?.lat;
+  const escolaLng = config?.lng;
+
   useEffect(() => {
     if (
       effectiveMapProvider !== 'osm' ||
       !escolaValida ||
-      !config?.lat ||
-      !config?.lng ||
+      !escolaLat ||
+      !escolaLng ||
       routesToFetchStreetGeometry.length === 0
     ) {
       return;
@@ -1414,16 +1434,19 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           const sig = `${rota.sentido}:${rota.sobeDesceAtivo ? 'sd' : 'st'}:${rota.paradas
             .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
             .join(';')}`;
-          if (routePathSigCacheRef.current[rota.id] === sig && routePathsById[rota.id]) {
+          if (
+            routePathSigCacheRef.current[rota.id] === sig &&
+            routePathsByIdRef.current[rota.id]
+          ) {
             return;
           }
           const points: Array<{ lat: number; lng: number }> = [];
           if (rota.sentido === 'volta' || rota.sobeDesceAtivo) {
-            points.push({ lat: config.lat!, lng: config.lng! });
+            points.push({ lat: escolaLat, lng: escolaLng });
           }
           rota.paradas.forEach((p) => points.push({ lat: p.lat, lng: p.lng }));
           if (rota.sentido === 'ida' || rota.sobeDesceAtivo) {
-            points.push({ lat: config.lat!, lng: config.lng! });
+            points.push({ lat: escolaLat, lng: escolaLng });
           }
           if (points.length >= 2) {
             const path = await fetchRouteGeometryViaServer({
@@ -1444,7 +1467,15 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     return () => {
       cancelled = true;
     };
-  }, [geometrySignature, effectiveMapProvider]);
+  }, [
+    geometrySignature,
+    effectiveMapProvider,
+    escolaValida,
+    escolaLat,
+    escolaLng,
+    routesToFetchStreetGeometry,
+    currentUser,
+  ]);
 
   const allocatedAlunoIds = useMemo(() => {
     const set = new Set<string>();
@@ -1486,7 +1517,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       usedVehicleIds.add(r.veiculoId);
       if (r.status === 'confirmada') return;
       const effectiveTipo = veiculoById.get(r.veiculoId)?.tipo || r.veiculoTipo;
-      if (isVolta1800 && effectiveTipo === 'ônibus') return;
+      if (isVolta1800 && isMicroOnibusTipo(effectiveTipo)) return;
       const freeSeats = r.veiculoCapacidade - r.paradas.length;
       if (freeSeats > 0) {
         const fleet = resolveRotaFleetDisplay(r);
@@ -1628,7 +1659,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       const feedbackParts: string[] = [];
       if (response.onibusExcluidos1800 && response.onibusExcluidos1800 > 0) {
         feedbackParts.push(
-          `Regra 18:00 aplicada: ${response.onibusExcluidos1800} ônibus não utilizado(s).`
+          `Regra 18:00 aplicada: ${response.onibusExcluidos1800} micro-ônibus não utilizado(s).`
         );
       }
       if (response.reservasAcionados && response.reservasAcionados.length > 0) {
@@ -1739,67 +1770,15 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           },
         }
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : '';
       setLocalError(
-        err?.message || 'Não foi possível gerar e salvar as rotas da viagem.'
+        errMsg || 'Não foi possível gerar e salvar as rotas da viagem.'
       );
     } finally {
       setSyncProgressNotice(null);
       onRouteSyncProgress?.(null);
       setIsOptimizing(false);
-    }
-  };
-
-  const handleClearDraftRoutes = async () => {
-    if (!selectedViagem) return;
-    const unlockedIds = rotasForTrip
-      .filter((r) => r.status !== 'confirmada')
-      .map((r) => r.id);
-    if (unlockedIds.length === 0) return;
-
-    setLocalError(null);
-    onClearConfirmedError?.();
-    const totalDeleteBatches = Math.max(
-      1,
-      Math.ceil(unlockedIds.length / TRANSPORTE_ROTAS_WRITE_BATCH_CHUNK_SIZE)
-    );
-    const initialDeleteLabel = `Removendo lote 1/${totalDeleteBatches}...`;
-    setSyncProgressNotice(initialDeleteLabel);
-    onRouteSyncProgress?.(initialDeleteLabel);
-
-    const actor = getActorLabel(currentUser);
-    try {
-      await runConfirmedAction(
-        () =>
-          deleteTransporteRotasByIds({
-            rotaIds: unlockedIds,
-            anoLetivo: anoLetivoAtivo,
-            viagemId: selectedViagem.id,
-            actor,
-            onProgress: (info) => {
-              setSyncProgressNotice(info.label);
-              onRouteSyncProgress?.(info.label);
-            },
-          }),
-        {
-          pendingMessage: initialDeleteLabel,
-          successMessage: `${unlockedIds.length} rascunho(s) removido(s). Rotas confirmadas foram preservadas.`,
-          onSuccess: async () => {
-            setSyncProgressNotice(null);
-            onRouteSyncProgress?.(null);
-            onClearConfirmedError?.();
-            setSelectedVeiculoId('todos');
-            await onDataUpdated();
-          },
-          onError: () => {
-            setSyncProgressNotice(null);
-            onRouteSyncProgress?.(null);
-          },
-        }
-      );
-    } finally {
-      setSyncProgressNotice(null);
-      onRouteSyncProgress?.(null);
     }
   };
 
@@ -1860,6 +1839,20 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       viagem: selectedViagem,
       tempoParadaPorAlunoMin: config?.tempoParadaPorAlunoMin,
     });
+
+    onOptimisticTripRotas?.({
+      anoLetivo: anoLetivoAtivo,
+      viagemId: selectedViagem.id,
+      rotasGeradas: [
+        ...rotasForTrip.filter(
+          (r) => r.id !== recalculated.id && r.status !== 'confirmada'
+        ),
+        recalculated,
+      ],
+    });
+    if (routingMode === 'por_condutor') {
+      setSelectedVeiculoId(recalculated.veiculoId);
+    }
 
     const actor = getActorLabel(currentUser);
     await runConfirmedAction(
@@ -1981,6 +1974,291 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     };
   };
 
+  const handleSelectDriverVeiculo = useCallback(
+    (veiculoId: string) => {
+      setSelectedDriverVeiculoId(veiculoId);
+      if (rotasForTrip.some((r) => r.veiculoId === veiculoId)) {
+        startFilterTransition(() => {
+          setSelectedVeiculoId(veiculoId);
+        });
+      }
+    },
+    [rotasForTrip]
+  );
+
+  const handleAddStudentToDriver = async (
+    veiculo: TransporteVeiculo,
+    studentItem: EligibleTripStudent
+  ) => {
+    if (!selectedViagem || !escolaValida || !config?.lat || !config?.lng) {
+      setLocalError('Configure as coordenadas da escola antes de montar a rota.');
+      return;
+    }
+    if (isVolta1800 && isMicroOnibusTipo(veiculo.tipo)) {
+      setLocalError('Micro-ônibus não podem ser utilizados na entrega das 18:00.');
+      return;
+    }
+    if (allocatedAlunoIds.has(studentItem.aluno.id)) {
+      setLocalError(`${studentItem.aluno.nome} já está alocado(a) em um veículo desta viagem.`);
+      return;
+    }
+
+    const existingRota =
+      rotasForTrip.find((r) => r.veiculoId === veiculo.id) || null;
+    if (existingRota?.status === 'confirmada') {
+      setLocalError('Destrave a rota do condutor antes de adicionar alunos.');
+      return;
+    }
+
+    const baseRota = existingRota || {
+      ...buildEmptyRouteForVehicle(veiculo),
+      modoRoteirizacao: 'por_condutor' as TransporteRoteirizacaoModo,
+    };
+
+    if (baseRota.paradas.length >= baseRota.veiculoCapacidade) {
+      setLocalError(
+        `Capacidade máxima atingida em ${baseRota.veiculoIdentificacao} (${baseRota.veiculoCapacidade} lugares).`
+      );
+      return;
+    }
+
+    setLocalError(null);
+    setSelectedDriverVeiculoId(veiculo.id);
+
+    const idaOrigin =
+      selectedViagem.sentido === 'volta'
+        ? idaOriginByAlunoId.get(studentItem.aluno.id)
+        : undefined;
+
+    const newStop: TransporteRotaParada = {
+      ordem: baseRota.paradas.length + 1,
+      alunoId: studentItem.aluno.id,
+      alunoNome: studentItem.aluno.nome,
+      turma: studentItem.aluno.turma,
+      segmento: studentItem.aluno.segmento,
+      responsavelNome: studentItem.aluno.responsavelNome || null,
+      responsavelTelefone: studentItem.aluno.responsavelTelefone || null,
+      enderecoTexto: studentItem.enderecoTexto,
+      bairro: studentItem.bairro,
+      cidade: studentItem.cidade,
+      lat: studentItem.lat,
+      lng: studentItem.lng,
+      origemCoordenada: studentItem.origemCoordenada,
+      distanciaAnteriorKm: 0,
+      tempoDeslocamentoMin: 0,
+      horarioPrevisto: '00:00',
+      ...(idaOrigin
+        ? {
+            idaVeiculoId: idaOrigin.veiculoId,
+            idaVeiculoIdentificacao: idaOrigin.veiculoIdentificacao,
+            idaCondutorNome: idaOrigin.condutorNome || null,
+            manteveVeiculoIda: idaOrigin.veiculoId === baseRota.veiculoId,
+            motivoRealocacaoVolta:
+              idaOrigin.veiculoId === baseRota.veiculoId
+                ? null
+                : 'Alocação por condutor',
+          }
+        : {}),
+    };
+
+    const optimized = optimizeStopsSequenceForDriver({
+      rota: {
+        ...baseRota,
+        modoRoteirizacao: 'por_condutor',
+        paradas: [...baseRota.paradas, newStop],
+      },
+      viagem: selectedViagem,
+      escola: { lat: config.lat, lng: config.lng },
+      tempoParadaPorAlunoMin: config.tempoParadaPorAlunoMin,
+      modoRoteirizacao: 'por_condutor',
+    });
+
+    onOptimisticTripRotas?.({
+      anoLetivo: anoLetivoAtivo,
+      viagemId: selectedViagem.id,
+      rotasGeradas: [
+        ...rotasForTrip.filter(
+          (r) => r.id !== optimized.id && r.status !== 'confirmada'
+        ),
+        optimized,
+      ],
+    });
+    setSelectedVeiculoId(veiculo.id);
+
+    setIsSavingDriverRoute(true);
+    try {
+      const actor = getActorLabel(currentUser);
+      await runConfirmedAction(
+        () =>
+          saveTransporteRotasManualPair({
+            rotasAtualizadas: [optimized],
+            anteriorResumo: {
+              modo: 'por_condutor',
+              veiculoId: veiculo.id,
+              adicionado: studentItem.aluno.nome,
+            },
+            actor,
+            acao: 'ADICIONAR_ALUNO_POR_CONDUTOR',
+            documentoId: optimized.id,
+          }),
+        {
+          pendingMessage: `Adicionando ${studentItem.aluno.nome} e otimizando rota de ${veiculo.identificacao}...`,
+          successMessage: `${studentItem.aluno.nome} adicionado(a) a ${veiculo.identificacao} (${optimized.paradas.length}/${optimized.veiculoCapacidade} · ${optimized.distanciaTotalKm.toFixed(1)} km).`,
+          onSuccess: onDataUpdated,
+        }
+      );
+    } finally {
+      setIsSavingDriverRoute(false);
+    }
+  };
+
+  const handleRemoveStudentFromDriver = async (
+    rota: TransporteRota,
+    alunoId: string
+  ) => {
+    if (!selectedViagem || rota.status === 'confirmada') return;
+    const removedStop = rota.paradas.find((p) => p.alunoId === alunoId);
+    if (!removedStop) return;
+
+    const remainingParadas = rota.paradas.filter((p) => p.alunoId !== alunoId);
+    setLocalError(null);
+    setIsSavingDriverRoute(true);
+
+    try {
+      const actor = getActorLabel(currentUser);
+      if (remainingParadas.length === 0) {
+        onOptimisticTripRotas?.({
+          anoLetivo: anoLetivoAtivo,
+          viagemId: selectedViagem.id,
+          rotasGeradas: rotasForTrip.filter(
+            (r) => r.id !== rota.id && r.status !== 'confirmada'
+          ),
+          obsoleteRouteIds: [rota.id],
+        });
+        setSelectedVeiculoId('todos');
+
+        await runConfirmedAction(
+          () =>
+            deleteTransporteRotasByIds({
+              rotaIds: [rota.id],
+              anoLetivo: anoLetivoAtivo,
+              viagemId: selectedViagem.id,
+              actor,
+            }),
+          {
+            pendingMessage: `Removendo ${removedStop.alunoNome} de ${rota.veiculoIdentificacao}...`,
+            successMessage: `${removedStop.alunoNome} removido(a). Rota de ${rota.veiculoIdentificacao} ficou vazia e foi limpa.`,
+            onSuccess: onDataUpdated,
+          }
+        );
+        return;
+      }
+
+      const optimized = optimizeStopsSequenceForDriver({
+        rota: {
+          ...rota,
+          modoRoteirizacao: 'por_condutor',
+          paradas: remainingParadas,
+        },
+        viagem: selectedViagem,
+        escola:
+          config && isValidCoordPair(config.lat, config.lng)
+            ? { lat: config.lat, lng: config.lng }
+            : null,
+        tempoParadaPorAlunoMin: config?.tempoParadaPorAlunoMin,
+        modoRoteirizacao: 'por_condutor',
+      });
+
+      onOptimisticTripRotas?.({
+        anoLetivo: anoLetivoAtivo,
+        viagemId: selectedViagem.id,
+        rotasGeradas: [
+          ...rotasForTrip.filter(
+            (r) => r.id !== optimized.id && r.status !== 'confirmada'
+          ),
+          optimized,
+        ],
+      });
+      setSelectedVeiculoId(optimized.veiculoId);
+
+      await runConfirmedAction(
+        () =>
+          saveTransporteRotasManualPair({
+            rotasAtualizadas: [optimized],
+            anteriorResumo: {
+              modo: 'por_condutor',
+              removido: removedStop.alunoNome,
+            },
+            actor,
+            acao: 'REMOVER_ALUNO_POR_CONDUTOR',
+            documentoId: optimized.id,
+          }),
+        {
+          pendingMessage: `Removendo ${removedStop.alunoNome} e reotimizando ${rota.veiculoIdentificacao}...`,
+          successMessage: `${removedStop.alunoNome} removido(a) e sequência de ${rota.veiculoIdentificacao} reotimizada (${optimized.distanciaTotalKm.toFixed(1)} km · ${optimized.tempoEstimadoMin} min).`,
+          onSuccess: onDataUpdated,
+        }
+      );
+    } finally {
+      setIsSavingDriverRoute(false);
+    }
+  };
+
+  const handleReoptimizeDriverRoute = async (rota: TransporteRota) => {
+    if (!selectedViagem || rota.status === 'confirmada' || rota.paradas.length < 2) {
+      return;
+    }
+    setLocalError(null);
+    setIsSavingDriverRoute(true);
+
+    try {
+      const optimized = optimizeStopsSequenceForDriver({
+        rota: { ...rota, modoRoteirizacao: 'por_condutor' },
+        viagem: selectedViagem,
+        escola:
+          config && isValidCoordPair(config.lat, config.lng)
+            ? { lat: config.lat, lng: config.lng }
+            : null,
+        tempoParadaPorAlunoMin: config?.tempoParadaPorAlunoMin,
+        modoRoteirizacao: 'por_condutor',
+      });
+
+      onOptimisticTripRotas?.({
+        anoLetivo: anoLetivoAtivo,
+        viagemId: selectedViagem.id,
+        rotasGeradas: [
+          ...rotasForTrip.filter(
+            (r) => r.id !== optimized.id && r.status !== 'confirmada'
+          ),
+          optimized,
+        ],
+      });
+      setSelectedVeiculoId(optimized.veiculoId);
+
+      const actor = getActorLabel(currentUser);
+      await runConfirmedAction(
+        () =>
+          saveTransporteRotasManualPair({
+            rotasAtualizadas: [optimized],
+            anteriorResumo: {
+              id: rota.id,
+              ordemAnterior: rota.paradas.map((p) => p.alunoNome),
+            },
+            actor,
+            acao: 'REOTIMIZAR_TSP_POR_CONDUTOR',
+            documentoId: optimized.id,
+          }),
+        {
+          pendingMessage: `Reotimizando sequência TSP de ${rota.veiculoIdentificacao}...`,
+          successMessage: `Sequência TSP de ${rota.veiculoIdentificacao} otimizada (${optimized.distanciaTotalKm.toFixed(1)} km · ${optimized.tempoEstimadoMin} min).`,
+          onSuccess: onDataUpdated,
+        }
+      );
+    } finally {
+      setIsSavingDriverRoute(false);
+    }
+  };
+
   const handleTransferStudent = async (
     sourceRota: TransporteRota,
     alunoId: string,
@@ -2006,8 +2284,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     }
     const targetEffectiveTipo =
       veiculoById.get(targetRota.veiculoId)?.tipo || targetRota.veiculoTipo;
-    if (isVolta1800 && targetEffectiveTipo === 'ônibus') {
-      setLocalError('Ônibus não podem ser utilizados na entrega das 18:00.');
+    if (isVolta1800 && isMicroOnibusTipo(targetEffectiveTipo)) {
+      setLocalError('Micro-ônibus não podem ser utilizados na entrega das 18:00.');
       return;
     }
     if (targetRota.paradas.length >= targetRota.veiculoCapacidade) {
@@ -2090,8 +2368,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     }
     const targetEffectiveTipo =
       veiculoById.get(targetRota.veiculoId)?.tipo || targetRota.veiculoTipo;
-    if (isVolta1800 && targetEffectiveTipo === 'ônibus') {
-      setLocalError('Ônibus não podem ser utilizados na entrega das 18:00.');
+    if (isVolta1800 && isMicroOnibusTipo(targetEffectiveTipo)) {
+      setLocalError('Micro-ônibus não podem ser utilizados na entrega das 18:00.');
       return;
     }
     if (targetRota.paradas.length >= targetRota.veiculoCapacidade) {
@@ -2201,9 +2479,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           text: `PDF "${fileName}" baixado com sucesso!`,
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg =
-        err?.message || 'Não foi possível gerar o arquivo PDF da Folha de Bordo.';
+        (err instanceof Error && err.message) ||
+        'Não foi possível gerar o arquivo PDF da Folha de Bordo.';
       setLocalError(msg);
       setManifestActionNotice({ type: 'error', text: msg });
     } finally {
@@ -2254,9 +2533,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           text: 'PDF gerado e baixado! Abra o arquivo para imprimir.',
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg =
-        err?.message ||
+        (err instanceof Error && err.message) ||
         'Não foi possível gerar o PDF para impressão da Folha de Bordo.';
       setManifestActionNotice({ type: 'error', text: msg });
     } finally {
@@ -2305,7 +2584,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           fleet.prefixo || fleet.identificacao,
           fleet.placa,
           fleet.motorista,
-          effectiveTipo === 'ônibus' ? 'Ônibus' : 'Van',
+          formatTransporteVeiculoTipoLabel(effectiveTipo),
           `${fleet.capacidade} lug.`,
           `${r.totalAlunos}/${fleet.capacidade}`,
           `${r.horarioSaidaPrevisto} - ${r.horarioChegadaPrevisto}`,
@@ -2344,9 +2623,10 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       const pdfBlob = doc.output('blob');
       blobUrl = URL.createObjectURL(pdfBlob);
       triggerBlobDownload(blobUrl, fileName);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLocalError(
-        err?.message || 'Não foi possível gerar o relatório consolidado da viagem.'
+        (err instanceof Error && err.message) ||
+          'Não foi possível gerar o relatório consolidado da viagem.'
       );
     } finally {
       if (blobUrl) {
@@ -2363,31 +2643,27 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   ): 'opened' | 'downloaded' => {
     const pdfBlob = doc.output('blob');
     const blobUrl = URL.createObjectURL(pdfBlob);
-    let openedNewTab = false;
 
-    let popup: Window | null = null;
     try {
-      popup = window.open(blobUrl, '_blank');
+      const popup = window.open(blobUrl, '_blank');
       if (popup) {
         try {
           popup.opener = null;
         } catch {
           // ignore cross-origin/sandbox restriction
         }
+        if (!popup.closed) {
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+          return 'opened';
+        }
       }
     } catch {
-      popup = null;
-    }
-
-    if (popup && !popup.closed) {
-      openedNewTab = true;
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-      return 'opened';
+      // fallback to direct download below
     }
 
     triggerBlobDownload(blobUrl, fileName);
     setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-    return openedNewTab ? 'opened' : 'downloaded';
+    return 'downloaded';
   };
 
   const handleExportTripCompleteBookletPdf = async () => {
@@ -2416,9 +2692,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           ? `Caderno completo de "${selectedViagem.nome}" (${vehicleCount} motorista(s) + Folha de Rosto) aberto em nova aba.`
           : `PDF gerado e baixado (${fileName}) com Folha de Rosto e ${vehicleCount} Folha(s) de Bordo!`
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLocalError(
-        err?.message ||
+        (err instanceof Error && err.message) ||
           'Não foi possível gerar o caderno completo das Folhas de Bordo da viagem.'
       );
     } finally {
@@ -2451,9 +2727,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           ? `Pacote completo do dia (${tripCount} viagem(ns), ${totalDriverSheets} Folha(s) de Bordo) aberto em nova aba.`
           : `Pacote completo do dia baixado (${fileName}): ${tripCount} viagem(ns) e ${totalDriverSheets} Folha(s) de Bordo!`
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       setLocalError(
-        err?.message ||
+        (err instanceof Error && err.message) ||
           'Não foi possível gerar o Pacote Completo do Dia.'
       );
     } finally {
@@ -2643,7 +2919,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   <span>
                     {isExportingTripPdf
                       ? 'Gerando PDF...'
-                      : 'Relatório Frota / Rotas (PDF)'}
+                      : 'Relatório da Frota'}
                   </span>
                 </button>
 
@@ -2657,7 +2933,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   <span>
                     {isExportingTripBookletPdf
                       ? 'Gerando PDF...'
-                      : 'Todas as Folhas de Bordo (PDF da Viagem)'}
+                      : 'Folha de Bordo (PDF)'}
                   </span>
                 </button>
               </>
@@ -2674,20 +2950,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                 <span>
                   {isExportingDayPackagePdf
                     ? 'Gerando PDF...'
-                    : 'Pacote Completo do Dia (Todas as Viagens)'}
+                    : 'Todas Rotas (PDF)'}
                 </span>
-              </button>
-            )}
-
-            {rotasForTrip.some((r) => r.status !== 'confirmada') && (
-              <button
-                type="button"
-                onClick={() => void handleClearDraftRoutes()}
-                disabled={isOptimizing}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Trash2 className="w-3.5 h-3.5 text-slate-500" />
-                <span>Limpar Rascunhos</span>
               </button>
             )}
 
@@ -2707,7 +2971,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               <span>
                 {isOptimizing
                   ? 'Calculando Rotas...'
-                  : 'Gerar / Otimizar Rotas Automáticas'}
+                  : 'Gerar Rotas'}
               </span>
             </button>
           </div>
@@ -2745,11 +3009,24 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                 >
                   Por Região + Circular (Sem Invasão)
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectRoutingMode('por_condutor')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    routingMode === 'por_condutor'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Por Condutor
+                </button>
               </div>
             </div>
             <p className="text-[11px] text-slate-500 leading-snug">
               {routingMode === 'regional_circular'
                 ? 'Agrupa por regiões/zonas exclusivas sem sobreposição entre carros e sequencia em circuito circular; edite região, condutor e veículo em qualquer rota.'
+                : routingMode === 'por_condutor'
+                ? 'Selecione um condutor/veículo da frota ativa, escolha os alunos elegíveis e o sistema ordena automaticamente a rota por TSP (Vizinho Mais Próximo + 2-opt).'
                 : 'Divide por fatias angulares ao redor do colégio, convergindo do ponto mais distante até a escola (Ida) ou partindo dela (Volta).'}
             </p>
           </div>
@@ -2763,7 +3040,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
               </span>
               {isVolta1800 ? (
                 <span>
-                  <strong>Entrega das 18:00:</strong> ônibus não são utilizados ({excludedBuses1800.length} ônibus desconsiderado(s)). Apenas vans ativas operam; vans reserva ({reserveVeiculosForTrip.length}) entram automaticamente só se houver excedente.
+                  <strong>Entrega das 18:00:</strong> micro-ônibus não são utilizados ({excludedBuses1800.length} micro-ônibus desconsiderado(s)). Apenas vans ativas operam; vans reserva ({reserveVeiculosForTrip.length}) entram automaticamente só se houver excedente.
                 </span>
               ) : (
                 <span>
@@ -2924,8 +3201,8 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                   : 'Nenhum veículo ativo na frota:'}
               </strong>{' '}
               {isVolta1800
-                ? 'Ônibus estão restritos na entrega das 18:00. Cadastre ou ative Vans / Vans Reservas para distribuir os alunos.'
-                : 'Cadastre ao menos uma Van ou Ônibus ativo para distribuir os alunos.'}
+                ? 'Micro-ônibus estão restritos na entrega das 18:00. Cadastre ou ative Vans / Vans Reservas para distribuir os alunos.'
+                : 'Cadastre ao menos uma Van ou Micro-ônibus ativo para distribuir os alunos.'}
             </div>
           </div>
           <button
@@ -3210,6 +3487,31 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
         </div>
       )}
 
+      {/* Painel Interativo Por Condutor */}
+      {routingMode === 'por_condutor' && selectedViagem && (
+        <TransportePorCondutorPanel
+          selectedViagem={selectedViagem}
+          isVolta1800={isVolta1800}
+          escolaValida={escolaValida}
+          activeVeiculos={activeVeiculos}
+          excludedBusesCount1800={excludedBuses1800.length}
+          rotasForTrip={rotasForTrip}
+          eligibleStudents={tripEligibility.eligible}
+          allocatedAlunoIds={allocatedAlunoIds}
+          selectedDriverVeiculoId={selectedDriverVeiculoId}
+          onSelectDriverVeiculo={handleSelectDriverVeiculo}
+          onAddStudentToDriver={handleAddStudentToDriver}
+          onRemoveStudentFromDriver={handleRemoveStudentFromDriver}
+          onReoptimizeDriverRoute={handleReoptimizeDriverRoute}
+          onMoveStopManual={handleReorderStop}
+          onToggleLockRoute={handleToggleLockRoute}
+          onOpenManifestModal={handleOpenManifestModal}
+          onExportManifestPdf={handleExportManifestPdf}
+          exportingPdfRotaId={exportingPdfRotaId}
+          isBusy={isSavingDriverRoute || isOptimizing}
+        />
+      )}
+
       {/* Mapa Interativo e Filtro por Veículo */}
       {rotasForTrip.length > 0 && (
         <div className="space-y-3">
@@ -3472,18 +3774,18 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           <div className="h-16 w-full bg-slate-100 rounded-lg" />
           <div className="h-16 w-full bg-slate-100 rounded-lg" />
         </div>
-      ) : rotasForTrip.length === 0 ? (
+      ) : rotasForTrip.length === 0 && routingMode !== 'por_condutor' ? (
         <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
           <Route className="w-8 h-8 text-slate-400 mx-auto" />
           <div className="text-sm font-bold text-slate-800">
             Nenhuma rota gerada para {selectedViagem?.nome || 'esta viagem'} ({anoLetivoAtivo})
           </div>
           <p className="text-xs text-slate-500 max-w-lg mx-auto">
-            Clique em <strong>Gerar / Otimizar Rotas Automáticas</strong> acima para distribuir os{' '}
+            Clique em <strong>Gerar Rotas</strong> acima para distribuir os{' '}
             <strong className="font-mono">{tripEligibility.eligible.length}</strong> alunos elegíveis entre os veículos ativos da frota.
           </p>
         </div>
-      ) : (
+      ) : rotasForTrip.length === 0 ? null : (
         /* Cartões por Veículo com Paradas Sequenciadas (com memoização e carga incremental) */
         <div className={`space-y-4 transition-opacity ${isFilterUpdating ? 'opacity-70' : ''}`}>
           {visibleRotasForCards.map((rota) => (
@@ -4046,17 +4348,17 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
                     Tipo
                   </label>
                   <select
-                    value={editMetaRotaForm.veiculoTipo}
+                    value={normalizeTransporteVeiculoTipo(editMetaRotaForm.veiculoTipo)}
                     onChange={(e) =>
                       setEditMetaRotaForm({
                         ...editMetaRotaForm,
-                        veiculoTipo: e.target.value as TransporteVeiculoTipo,
+                        veiculoTipo: normalizeTransporteVeiculoTipo(e.target.value),
                       })
                     }
                     className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="van">Van</option>
-                    <option value="ônibus">Ônibus</option>
+                    <option value="micro-ônibus">Micro-ônibus</option>
                   </select>
                 </div>
 

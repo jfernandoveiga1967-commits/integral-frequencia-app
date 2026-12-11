@@ -483,6 +483,7 @@ export type HolidayType = 'feriado' | 'recesso';
 
 export interface HolidayItem {
   id: string; // e.g. "hol_2026-09-07" or timestamp
+  ano?: number; // Explicit academic/calendar year (e.g. 2026 or 2027)
   date: string; // ISO date string "YYYY-MM-DD" (start date)
   endDate?: string; // Optional ISO date string "YYYY-MM-DD" (for ranges/vacations)
   name: string; // e.g. "Independência do Brasil", "Férias Escolares de Julho"

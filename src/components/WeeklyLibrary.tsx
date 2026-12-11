@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Student, AttendanceRecord, WeekInfo, TurmaType } from '../types';
-import { getWeekInfo, getISOWeekNumber, toISODateString } from '../utils/dateUtils';
+import { getWeekInfo, getISOWeekNumber, getISOWeeksCountInYear, toISODateString } from '../utils/dateUtils';
 import { TURMAS_LIST } from '../data/initialData';
 import { generateTurmaPDFReport } from '../utils/pdfGenerator';
 import {
@@ -64,8 +64,9 @@ export const WeeklyLibrary: React.FC<WeeklyLibraryProps> = ({
     return w.startDate > todayStr;
   };
 
-  // Generate list of 52 weeks for the selected year
-  const allWeeks: WeekInfo[] = Array.from({ length: 52 }, (_, i) => getWeekInfo(selectedYear, i + 1));
+  // Generate list of ISO weeks (52 or 53 depending on year, e.g. 2026 has 53)
+  const totalWeeksInYear = getISOWeeksCountInYear(selectedYear);
+  const allWeeks: WeekInfo[] = Array.from({ length: totalWeeksInYear }, (_, i) => getWeekInfo(selectedYear, i + 1));
 
   // Pre-calculate statistics per week strictly based on "Rotina" launches
   const weekStatsMap = new Map<
@@ -209,8 +210,8 @@ export const WeeklyLibrary: React.FC<WeeklyLibraryProps> = ({
                 onChange={(e) => setSelectedYear(Number(e.target.value))}
                 className="bg-transparent text-white font-bold text-sm focus:outline-none cursor-pointer"
               >
-                <option value={2026} className="bg-slate-900 text-white">2026</option>
                 <option value={2025} className="bg-slate-900 text-white">2025</option>
+                <option value={2026} className="bg-slate-900 text-white">2026</option>
                 <option value={2027} className="bg-slate-900 text-white">2027</option>
               </select>
             </div>
@@ -227,7 +228,7 @@ export const WeeklyLibrary: React.FC<WeeklyLibraryProps> = ({
                 Semanas Arquivadas
               </span>
               <span className="text-lg md:text-xl font-bold text-indigo-300">
-                {weeksWithDataCount} <span className="text-xs text-slate-400 font-normal">de 52</span>
+                {weeksWithDataCount} <span className="text-xs text-slate-400 font-normal">de {totalWeeksInYear}</span>
               </span>
             </div>
 
@@ -286,7 +287,7 @@ export const WeeklyLibrary: React.FC<WeeklyLibraryProps> = ({
                   : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
               }`}
             >
-              Todas (52 Semanas)
+              Todas ({totalWeeksInYear} Semanas)
             </button>
 
             <button

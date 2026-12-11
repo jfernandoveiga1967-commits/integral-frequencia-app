@@ -19,10 +19,12 @@ import { UserProfile } from '../../../types';
 import { SaveStatusBanner } from '../../../components/SaveStatusBanner';
 import { ConfirmedActionError } from '../../../hooks/useConfirmedAction';
 import {
+  formatTransporteVeiculoTipoLabel,
+  isMicroOnibusTipo,
+  normalizeTransporteVeiculoTipo,
   TransporteAuditoria,
   TransporteConfig,
   TransporteVeiculo,
-  TransporteVeiculoTipo,
   TransporteViagem,
   TransporteViagemSentido,
 } from '../types';
@@ -121,7 +123,8 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
     const q = deferredVeiculoSearch.trim().toLowerCase();
     if (!q) return veiculos;
     return veiculos.filter((v) => {
-      const hay = `${v.carro || ''} ${v.identificacao} ${v.placa || ''} ${v.condutorNome || ''} ${v.regiaoRota || ''} ${v.tipo}`.toLowerCase();
+      const tipoLabel = formatTransporteVeiculoTipoLabel(v.tipo);
+      const hay = `${v.carro || ''} ${v.identificacao} ${v.placa || ''} ${v.condutorNome || ''} ${v.regiaoRota || ''} ${tipoLabel} ${v.tipo}`.toLowerCase();
       return hay.includes(q);
     });
   }, [veiculos, deferredVeiculoSearch]);
@@ -232,11 +235,11 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
       isSimulatedTransporteVeiculo(v)
     ).length;
     const activeFleetCount = veiculos.filter((v) => v.ativo).length;
-    const activeBusesCount = veiculos.filter(
-      (v) => v.ativo && v.tipo === 'ônibus'
+    const activeMicroBusesCount = veiculos.filter(
+      (v) => v.ativo && isMicroOnibusTipo(v.tipo)
     ).length;
     const activeVansCount = veiculos.filter(
-      (v) => v.ativo && v.tipo === 'van'
+      (v) => v.ativo && !isMicroOnibusTipo(v.tipo)
     ).length;
     const reserveCount = veiculos.filter(
       (v) =>
@@ -258,7 +261,7 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
             </h3>
             <p className="text-xs text-slate-500">
               <strong className="text-slate-700">{activeFleetCount} ativo(s)</strong> (
-              <span className="font-mono font-semibold text-indigo-700">{activeBusesCount} ônibus</span>
+              <span className="font-mono font-semibold text-indigo-700">{activeMicroBusesCount} micro-ônibus</span>
               {' · '}
               <span className="font-mono font-semibold text-slate-700">{activeVansCount} vans</span>
               {' · '}
@@ -293,9 +296,9 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     },
                     {
                       pendingMessage:
-                        'Carregando Frota Oficial Real (2 ônibus de 30 lugares, 43 vans ativas e 3 reservas) no Firestore...',
+                        'Carregando Frota Oficial Real (micro-ônibus e vans ativas + reservas) no Firestore...',
                       successMessage:
-                        'Frota Oficial Real do Colégio Crescer carregada (48 veículos: 2 ônibus de 30 lugares, 43 vans ativas e 3 vans reserva).',
+                        'Frota Oficial Real do Colégio Crescer carregada com micro-ônibus, vans ativas e reservas.',
                     }
                   );
                 } finally {
@@ -359,9 +362,9 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     },
                     {
                       pendingMessage:
-                        'Gerando frota de teste (50 Vans + 2 Ônibus) no Firestore...',
+                        'Gerando frota de teste (50 Vans + 2 Micro-ônibus) no Firestore...',
                       successMessage:
-                        'Frota de teste criada no Firestore: 50 Vans (Van 01 a 50) + 2 Ônibus (Ônibus 01 e 02).',
+                        'Frota de teste criada no Firestore: 50 Vans (Van 01 a 50) + 2 Micro-ônibus (Micro-ônibus 01 e 02).',
                     }
                   );
                 } finally {
@@ -524,12 +527,11 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                         <td className="py-2.5 px-4">
                           <select
                             aria-label={`Tipo do veículo ${prefixo}`}
-                            value={v.tipo}
+                            value={normalizeTransporteVeiculoTipo(v.tipo)}
                             disabled={isBusy}
                             onChange={async (e) => {
-                              const nextTipo =
-                                e.target.value === 'ônibus' ? 'ônibus' : 'van';
-                              if (nextTipo === v.tipo || isBusy) return;
+                              const nextTipo = normalizeTransporteVeiculoTipo(e.target.value);
+                              if (nextTipo === normalizeTransporteVeiculoTipo(v.tipo) || isBusy) return;
                               setIsSaving(true);
                               try {
                                 await runConfirmedAction(
@@ -545,12 +547,8 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                                     await onDataUpdated();
                                   },
                                   {
-                                    pendingMessage: `Atualizando tipo do ${v.identificacao} para ${
-                                      nextTipo === 'ônibus' ? 'Ônibus' : 'Van'
-                                    }...`,
-                                    successMessage: `${v.identificacao} atualizado para ${
-                                      nextTipo === 'ônibus' ? 'Ônibus' : 'Van'
-                                    }.`,
+                                    pendingMessage: `Atualizando tipo do ${v.identificacao} para ${formatTransporteVeiculoTipoLabel(nextTipo)}...`,
+                                    successMessage: `${v.identificacao} atualizado para ${formatTransporteVeiculoTipoLabel(nextTipo)}.`,
                                   }
                                 );
                               } finally {
@@ -558,13 +556,13 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                               }
                             }}
                             className={`px-2 py-1 rounded-lg border text-xs font-semibold cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-500/20 ${
-                              v.tipo === 'ônibus'
+                              isMicroOnibusTipo(v.tipo)
                                 ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
                                 : 'bg-white text-slate-700 border-slate-300'
                             }`}
                           >
                             <option value="van">Van</option>
-                            <option value="ônibus">Ônibus</option>
+                            <option value="micro-ônibus">Micro-ônibus</option>
                           </select>
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
@@ -869,20 +867,20 @@ export const TransporteCadastrosView: React.FC<TransporteCadastrosViewProps> = (
                     Tipo *
                   </label>
                   <select
-                    value={veiculoForm.data.tipo}
+                    value={normalizeTransporteVeiculoTipo(veiculoForm.data.tipo)}
                     onChange={(e) =>
                       setVeiculoForm({
                         ...veiculoForm,
                         data: {
                           ...veiculoForm.data,
-                          tipo: e.target.value as TransporteVeiculoTipo,
+                          tipo: normalizeTransporteVeiculoTipo(e.target.value),
                         },
                       })
                     }
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="van">Van</option>
-                    <option value="ônibus">Ônibus</option>
+                    <option value="micro-ônibus">Micro-ônibus</option>
                   </select>
                 </div>
 

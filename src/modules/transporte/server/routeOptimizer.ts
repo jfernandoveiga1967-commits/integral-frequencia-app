@@ -1,4 +1,6 @@
 import {
+  isMicroOnibusTipo,
+  normalizeTransporteVeiculoTipo,
   RoteirizacaoOptimizeRequest,
   RoteirizacaoOptimizeResponse,
   TransporteAluno,
@@ -276,52 +278,62 @@ export function extractEligibleStudentsForTrip(params: {
     } | null = null;
 
     if (params.viagem.sentido === 'ida') {
-      if (isValidCoordPair(aluno.latIda, aluno.lngIda)) {
+      const latIda = aluno.latIda;
+      const lngIda = aluno.lngIda;
+      if (typeof lngIda === 'number' && isValidCoordPair(latIda, lngIda)) {
         const texto =
           String(aluno.enderecoIda || '').trim() || mainAddressText || 'Endereço de Ida';
         resolved = {
-          lat: Number(aluno.latIda.toFixed(6)),
-          lng: Number(aluno.lngIda.toFixed(6)),
+          lat: Number(latIda.toFixed(6)),
+          lng: Number(lngIda.toFixed(6)),
           texto,
           origemCoordenada: 'ida',
-          clusterKey: `coord:${aluno.latIda.toFixed(4)},${aluno.lngIda.toFixed(4)}|${normalizeTextKey(texto)}`,
+          clusterKey: `coord:${latIda.toFixed(4)},${lngIda.toFixed(4)}|${normalizeTextKey(texto)}`,
         };
       }
-    } else if (isValidCoordPair(aluno.latVolta, aluno.lngVolta)) {
-      const texto =
-        String(aluno.enderecoVolta || '').trim() || mainAddressText || 'Endereço de Volta';
-      resolved = {
-        lat: Number(aluno.latVolta.toFixed(6)),
-        lng: Number(aluno.lngVolta.toFixed(6)),
-        texto,
-        origemCoordenada: 'volta',
-        clusterKey: `coord:${aluno.latVolta.toFixed(4)},${aluno.lngVolta.toFixed(4)}|${normalizeTextKey(texto)}`,
-      };
+    } else {
+      const latVolta = aluno.latVolta;
+      const lngVolta = aluno.lngVolta;
+      if (typeof lngVolta === 'number' && isValidCoordPair(latVolta, lngVolta)) {
+        const texto =
+          String(aluno.enderecoVolta || '').trim() || mainAddressText || 'Endereço de Volta';
+        resolved = {
+          lat: Number(latVolta.toFixed(6)),
+          lng: Number(lngVolta.toFixed(6)),
+          texto,
+          origemCoordenada: 'volta',
+          clusterKey: `coord:${latVolta.toFixed(4)},${lngVolta.toFixed(4)}|${normalizeTextKey(texto)}`,
+        };
+      }
     }
 
-    if (!resolved && end && isValidCoordPair(end.lat, end.lng)) {
-      const texto =
-        (params.viagem.sentido === 'ida'
-          ? aluno.enderecoIda?.trim()
-          : aluno.enderecoVolta?.trim()) ||
-        mainAddressText ||
-        `${end.logradouro || ''} ${end.numero || ''}`.trim() ||
-        'Endereço Principal';
-      const streetKey = [
-        normalizeTextKey(end.logradouro || ''),
-        normalizeNumeroResidencia(end.numero || ''),
-        normalizeTextKey(end.cidade || ''),
-      ]
-        .filter(Boolean)
-        .join('|');
-      resolved = {
-        lat: Number(end.lat.toFixed(6)),
-        lng: Number(end.lng.toFixed(6)),
-        texto,
-        origemCoordenada: 'principal',
-        clusterKey:
-          streetKey || `coord:${end.lat.toFixed(4)},${end.lng.toFixed(4)}`,
-      };
+    if (!resolved && end) {
+      const endLat = end.lat;
+      const endLng = end.lng;
+      if (typeof endLng === 'number' && isValidCoordPair(endLat, endLng)) {
+        const texto =
+          (params.viagem.sentido === 'ida'
+            ? aluno.enderecoIda?.trim()
+            : aluno.enderecoVolta?.trim()) ||
+          mainAddressText ||
+          `${end.logradouro || ''} ${end.numero || ''}`.trim() ||
+          'Endereço Principal';
+        const streetKey = [
+          normalizeTextKey(end.logradouro || ''),
+          normalizeNumeroResidencia(end.numero || ''),
+          normalizeTextKey(end.cidade || ''),
+        ]
+          .filter(Boolean)
+          .join('|');
+        resolved = {
+          lat: Number(endLat.toFixed(6)),
+          lng: Number(endLng.toFixed(6)),
+          texto,
+          origemCoordenada: 'principal',
+          clusterKey:
+            streetKey || `coord:${endLat.toFixed(4)},${endLng.toFixed(4)}`,
+        };
+      }
     }
 
     if (!resolved) {
@@ -1175,6 +1187,213 @@ export function recalculateRouteMetrics(params: {
     horarioChegadaPrevisto: anchorTime,
     paradas: updated,
   };
+}
+
+/**
+ * Otimiza a sequência de paradas de um único veículo/condutor via TSP (Vizinho Mais Próximo + 2-opt):
+ * - Recolha (Ida): inicia no aluno mais distante do Colégio, encadeia pelo vizinho mais próximo com 2-opt
+ *   e converge até o Colégio no horário alvo (07:00 ou 13:00).
+ * - Entrega (Volta): parte do Colégio no horário de saída (12:00, 13:30 ou 18:00) e encadeia entregas
+ *   na sequência geográfica mais curta.
+ * Irmãos / paradas no mesmo local (<= 35m) permanecem agrupados na mesma parada.
+ */
+export function optimizeStopsSequenceForDriver(params: {
+  rota: TransporteRota;
+  viagem?: TransporteViagem;
+  escola?: { lat: number; lng: number } | null;
+  tempoParadaPorAlunoMin?: number | null;
+  modoRoteirizacao?: TransporteRoteirizacaoModo;
+}): TransporteRota {
+  const { rota, viagem } = params;
+  const targetModo: TransporteRoteirizacaoModo =
+    params.modoRoteirizacao || rota.modoRoteirizacao || 'por_condutor';
+
+  const escolaCoord =
+    params.escola && isValidCoordPair(params.escola.lat, params.escola.lng)
+      ? { lat: params.escola.lat, lng: params.escola.lng }
+      : { lat: rota.escolaLat, lng: rota.escolaLng };
+
+  const sentido: 'ida' | 'volta' = viagem?.sentido || rota.sentido;
+
+  if (rota.paradas.length <= 1 || !isValidCoordPair(escolaCoord.lat, escolaCoord.lng)) {
+    return recalculateRouteMetrics({
+      rota: {
+        ...rota,
+        modoRoteirizacao: targetModo,
+        escolaLat: Number(escolaCoord.lat.toFixed(6)),
+        escolaLng: Number(escolaCoord.lng.toFixed(6)),
+      },
+      viagem,
+      tempoParadaPorAlunoMin: params.tempoParadaPorAlunoMin,
+    });
+  }
+
+  interface DriverStopGroup {
+    stops: TransporteRotaParada[];
+    lat: number;
+    lng: number;
+    distSchoolKm: number;
+  }
+
+  const groups: DriverStopGroup[] = [];
+  for (const stop of rota.paradas) {
+    const existing = groups.find(
+      (g) => haversineDistanceKm(g, stop) <= SAME_LOCATION_THRESHOLD_KM
+    );
+    if (existing) {
+      existing.stops.push(stop);
+    } else {
+      groups.push({
+        stops: [stop],
+        lat: stop.lat,
+        lng: stop.lng,
+        distSchoolKm: estimateRoadDistanceKm(stop, escolaCoord),
+      });
+    }
+  }
+
+  groups.forEach((g) => {
+    g.stops.sort((a, b) => a.alunoNome.localeCompare(b.alunoNome, 'pt-BR'));
+  });
+
+  if (groups.length <= 1) {
+    const flattened = groups.flatMap((g) => g.stops);
+    return recalculateRouteMetrics({
+      rota: {
+        ...rota,
+        modoRoteirizacao: targetModo,
+        escolaLat: Number(escolaCoord.lat.toFixed(6)),
+        escolaLng: Number(escolaCoord.lng.toFixed(6)),
+        paradas: flattened,
+      },
+      viagem,
+      tempoParadaPorAlunoMin: params.tempoParadaPorAlunoMin,
+    });
+  }
+
+  const distGroups = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) =>
+    estimateRoadDistanceKm(a, b);
+
+  // 1) Construção inicial via Vizinho Mais Próximo (Nearest Neighbor)
+  const remaining = [...groups];
+  const nnRoute: DriverStopGroup[] = [];
+
+  if (sentido === 'ida') {
+    // Recolha: inicia no grupo mais distante do Colégio
+    let farthestIdx = 0;
+    for (let i = 1; i < remaining.length; i++) {
+      if (
+        remaining[i].distSchoolKm > remaining[farthestIdx].distSchoolKm + 1e-6 ||
+        (Math.abs(remaining[i].distSchoolKm - remaining[farthestIdx].distSchoolKm) <= 1e-6 &&
+          remaining[i].stops[0].alunoNome.localeCompare(
+            remaining[farthestIdx].stops[0].alunoNome,
+            'pt-BR'
+          ) < 0)
+      ) {
+        farthestIdx = i;
+      }
+    }
+    let current = remaining.splice(farthestIdx, 1)[0];
+    nnRoute.push(current);
+
+    while (remaining.length > 0) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < remaining.length; i++) {
+        const d = distGroups(current, remaining[i]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      current = remaining.splice(bestIdx, 1)[0];
+      nnRoute.push(current);
+    }
+  } else {
+    // Entrega: parte do Colégio em direção ao vizinho mais próximo em sequência
+    let currentPos: { lat: number; lng: number } = escolaCoord;
+    while (remaining.length > 0) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < remaining.length; i++) {
+        const d = distGroups(currentPos, remaining[i]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      const next = remaining.splice(bestIdx, 1)[0];
+      nnRoute.push(next);
+      currentPos = next;
+    }
+  }
+
+  // 2) Refinamento 2-opt sobre a cadeia TSP aberta
+  const route = [...nnRoute];
+  const m = route.length;
+  if (m >= 3) {
+    // Na Ida preservamos o ponto de partida mais distante (i >= 1) e otimizamos os trechos até o Colégio;
+    // na Volta otimizamos todos os trechos a partir do Colégio (i >= 0).
+    const minStartIdx = sentido === 'ida' ? 1 : 0;
+    let improved = true;
+    let guard = 0;
+    while (improved && guard < 160) {
+      improved = false;
+      guard += 1;
+      for (let i = minStartIdx; i < m - 1; i++) {
+        for (let j = i + 1; j < m; j++) {
+          if (i === 0 && j === m - 1) continue;
+
+          const beforePrev =
+            i === 0
+              ? distGroups(escolaCoord, route[0])
+              : distGroups(route[i - 1], route[i]);
+
+          const beforeNext =
+            j === m - 1
+              ? sentido === 'ida'
+                ? distGroups(route[m - 1], escolaCoord)
+                : 0
+              : distGroups(route[j], route[j + 1]);
+
+          const afterPrev =
+            i === 0
+              ? distGroups(escolaCoord, route[j])
+              : distGroups(route[i - 1], route[j]);
+
+          const afterNext =
+            j === m - 1
+              ? sentido === 'ida'
+                ? distGroups(route[i], escolaCoord)
+                : 0
+              : distGroups(route[i], route[j + 1]);
+
+          if (afterPrev + afterNext < beforePrev + beforeNext - 1e-6) {
+            const candidate = [
+              ...route.slice(0, i),
+              ...route.slice(i, j + 1).reverse(),
+              ...route.slice(j + 1),
+            ];
+            route.splice(0, m, ...candidate);
+            improved = true;
+          }
+        }
+      }
+    }
+  }
+
+  const orderedParadas = route.flatMap((g) => g.stops);
+  return recalculateRouteMetrics({
+    rota: {
+      ...rota,
+      modoRoteirizacao: targetModo,
+      escolaLat: Number(escolaCoord.lat.toFixed(6)),
+      escolaLng: Number(escolaCoord.lng.toFixed(6)),
+      paradas: orderedParadas,
+    },
+    viagem,
+    tempoParadaPorAlunoMin: params.tempoParadaPorAlunoMin,
+  });
 }
 
 export interface IdaOriginInfo {
@@ -2638,7 +2857,7 @@ function optimizeSobeDesce1200Trips(params: {
           null,
         veiculoIdentificacao: bucket.veiculo.identificacao,
         veiculoPlaca: bucket.veiculo.placa || null,
-        veiculoTipo: bucket.veiculo.tipo,
+        veiculoTipo: normalizeTransporteVeiculoTipo(bucket.veiculo.tipo),
         veiculoCapacidade: bucket.capacidade,
         condutorNome: bucket.veiculo.condutorNome || '',
         condutorTelefone: bucket.veiculo.condutorTelefone || '',
@@ -2820,7 +3039,7 @@ function optimizeSobeDesce1200Trips(params: {
         null,
       veiculoIdentificacao: bucket.veiculo.identificacao,
       veiculoPlaca: bucket.veiculo.placa || null,
-      veiculoTipo: bucket.veiculo.tipo,
+      veiculoTipo: normalizeTransporteVeiculoTipo(bucket.veiculo.tipo),
       veiculoCapacidade: bucket.capacidade,
       condutorNome: bucket.veiculo.condutorNome || '',
       condutorTelefone: bucket.veiculo.condutorTelefone || '',
@@ -2941,7 +3160,7 @@ function optimizeSobeDesce1200Trips(params: {
  *          Em viagens de Volta, utiliza o veículo da Ida como âncora prioritária de alocação,
  *          mantendo alunos centrais juntos e realocando apenas o excedente geográfico (borda).
  *          Regras operacionais integradas:
- *           - Na Volta das 18:00: proíbe uso de ônibus e aciona veículos reserva se necessário;
+ *           - Na Volta das 18:00: proíbe uso de micro-ônibus e aciona veículos reserva se necessário;
  *           - Na entrega das 12:00 + recolha das 13:00: executa Sobe-Desce respeitando capacidade instantânea.
  *  Fase 2: Sequenciamento porta a porta (NN + 2-opt) com guarda anti-contrafluxo (<= 2,5 km).
  */
@@ -2972,6 +3191,8 @@ export function optimizeTripRoutes(
   const modoRoteirizacao: TransporteRoteirizacaoModo =
     request.modoRoteirizacao === 'regional_circular'
       ? 'regional_circular'
+      : request.modoRoteirizacao === 'por_condutor'
+      ? 'por_condutor'
       : 'radial';
   const dwellMin =
     typeof config?.tempoParadaPorAlunoMin === 'number' &&
@@ -3091,10 +3312,10 @@ export function optimizeTripRoutes(
 
   const isVolta1800 = classifyReturnTripKind(viagem) === 'volta_1800';
   const allBusVehicleIds = new Set(
-    veiculos.filter((v) => v.tipo === 'ônibus').map((v) => v.id)
+    veiculos.filter((v) => isMicroOnibusTipo(v.tipo)).map((v) => v.id)
   );
   const onibusExcluidos1800 = isVolta1800
-    ? veiculos.filter((v) => v.ativo && v.tipo === 'ônibus').length
+    ? veiculos.filter((v) => v.ativo && isMicroOnibusTipo(v.tipo)).length
     : 0;
 
   const compareVehiclePriority = (a: TransporteVeiculo, b: TransporteVeiculo) =>
@@ -3112,7 +3333,7 @@ export function optimizeTripRoutes(
         v.statusOperacional !== 'reserva' &&
         Number(v.capacidade) > 0 &&
         !lockedVehicleIds.has(v.id) &&
-        (!isVolta1800 || v.tipo !== 'ônibus')
+        (!isVolta1800 || !isMicroOnibusTipo(v.tipo))
     )
     .sort(compareVehiclePriority);
 
@@ -3121,7 +3342,7 @@ export function optimizeTripRoutes(
         .filter(
           (v) =>
             v.statusOperacional === 'reserva' &&
-            v.tipo !== 'ônibus' &&
+            !isMicroOnibusTipo(v.tipo) &&
             Number(v.capacidade) > 0 &&
             !lockedVehicleIds.has(v.id)
         )
@@ -3134,7 +3355,7 @@ export function optimizeTripRoutes(
         v.ativo &&
         v.statusOperacional !== 'reserva' &&
         Number(v.capacidade) > 0 &&
-        (!isVolta1800 || v.tipo !== 'ônibus')
+        (!isVolta1800 || !isMicroOnibusTipo(v.tipo))
     )
     .reduce((sum, v) => sum + Math.round(Number(v.capacidade)), 0);
 
@@ -3148,7 +3369,7 @@ export function optimizeTripRoutes(
         lockedForTrip.length > 0
           ? 'Todas as rotas disponíveis nesta viagem estão confirmadas/travadas.'
           : isVolta1800 && onibusExcluidos1800 > 0
-          ? 'Ônibus estão restritos na entrega das 18:00 e não há vans ativas ou reservas disponíveis.'
+          ? 'Micro-ônibus estão restritos na entrega das 18:00 e não há vans ativas ou reservas disponíveis.'
           : 'Nenhum veículo ativo cadastrado para atender a viagem.',
     }));
 
@@ -3985,7 +4206,7 @@ export function optimizeTripRoutes(
         const motivoRealocacaoVolta =
           idaOrigin && !manteveVeiculoIda
             ? (isVolta1800 && allBusVehicleIds.has(idaOrigin.veiculoId)
-                ? 'Ônibus restrito às 18:00 (realocado p/ Van)'
+                ? 'Micro-ônibus restrito às 18:00 (realocado p/ Van)'
                 : reallocationReasonByClusterId.get(cl.id) ||
                   (st.origemCoordenada === 'volta'
                     ? 'Endereço de Volta distinto'
@@ -4036,7 +4257,7 @@ export function optimizeTripRoutes(
         null,
       veiculoIdentificacao: bucket.veiculo.identificacao,
       veiculoPlaca: bucket.veiculo.placa || null,
-      veiculoTipo: bucket.veiculo.tipo,
+      veiculoTipo: normalizeTransporteVeiculoTipo(bucket.veiculo.tipo),
       veiculoCapacidade: bucket.capacidade,
       condutorNome: bucket.veiculo.condutorNome || '',
       condutorTelefone: bucket.veiculo.condutorTelefone || '',

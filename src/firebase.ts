@@ -2810,9 +2810,11 @@ export function subscribeHolidays(callback: (holidays: HolidayItem[]) => void) {
       const holidayList: HolidayItem[] = [];
       snapshot.forEach((docSnap) => {
         const data = docSnap.data();
-        if (data && data.id && data.date && data.name) {
+        if (data && (docSnap.id || data.id) && data.date && data.name) {
+          const parsedYear = parseInt(String(data.date).slice(0, 4), 10);
           holidayList.push({
-            id: data.id,
+            id: docSnap.id || data.id,
+            ano: typeof data.ano === 'number' && !isNaN(data.ano) ? data.ano : (!isNaN(parsedYear) ? parsedYear : undefined),
             date: data.date,
             endDate: data.endDate || data.date,
             name: data.name,
@@ -2836,8 +2838,13 @@ export function subscribeHolidays(callback: (holidays: HolidayItem[]) => void) {
 export async function saveHolidayToFirestore(holiday: HolidayItem) {
   try {
     const docRef = doc(db, 'holidays', holiday.id);
+    const derivedYear =
+      typeof holiday.ano === 'number' && !isNaN(holiday.ano)
+        ? holiday.ano
+        : parseInt(String(holiday.date || '').slice(0, 4), 10);
     await setDoc(docRef, {
       id: holiday.id,
+      ...( !isNaN(derivedYear) ? { ano: derivedYear } : {} ),
       date: holiday.date,
       endDate: holiday.endDate || holiday.date,
       name: holiday.name,
@@ -2862,6 +2869,27 @@ export async function deleteHolidayFromFirestore(holidayId: string) {
   }
 }
 
+export async function batchDeleteHolidaysFromFirestore(holidayIds: string[]) {
+  if (!holidayIds || holidayIds.length === 0) return;
+  try {
+    const uniqueIds = Array.from(new Set(holidayIds.filter(Boolean)));
+    const CHUNK_SIZE = 250;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const holidayId of chunk) {
+        const docRef = doc(db, 'holidays', holidayId);
+        batch.delete(docRef);
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    console.error('Error batch deleting holidays from Firestore:', error);
+    handleFirestoreError(error, OperationType.DELETE, 'holidays/batch');
+    throw error;
+  }
+}
+
 export async function batchSaveHolidaysToFirestore(holidays: HolidayItem[]) {
   if (!holidays || holidays.length === 0) return;
   try {
@@ -2871,8 +2899,13 @@ export async function batchSaveHolidaysToFirestore(holidays: HolidayItem[]) {
       const batch = writeBatch(db);
       for (const h of chunk) {
         const docRef = doc(db, 'holidays', h.id);
+        const derivedYear =
+          typeof h.ano === 'number' && !isNaN(h.ano)
+            ? h.ano
+            : parseInt(String(h.date || '').slice(0, 4), 10);
         batch.set(docRef, {
           id: h.id,
+          ...( !isNaN(derivedYear) ? { ano: derivedYear } : {} ),
           date: h.date,
           endDate: h.endDate || h.date,
           name: h.name,

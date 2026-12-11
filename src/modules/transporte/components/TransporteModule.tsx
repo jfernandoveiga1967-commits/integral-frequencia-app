@@ -672,23 +672,16 @@ export const TransporteModule: React.FC<TransporteModuleProps> = ({
     <div className="space-y-5">
       {/* Cabeçalho do Módulo — renderizado imediatamente sem bloqueio */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
+        <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-slate-900 text-white shrink-0">
             <Bus className="w-5 h-5 text-amber-400" />
           </div>
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
-                Transporte Escolar — Cadastros, Mapas e Roteirização
+                Transporte Escolar
               </h2>
             </div>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Ano Letivo Ativo:{' '}
-              <strong className="font-mono text-slate-800">
-                {anoLetivoAtivo}
-              </strong>{' '}
-              • Cadastro isolado • Geocodificação Google Maps / fallback Nominatim • Rotas CVRP e Folha de Bordo em Leaflet/OSM
-            </p>
           </div>
         </div>
 

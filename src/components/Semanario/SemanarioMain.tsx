@@ -70,7 +70,7 @@ import {
   inferTurnoFromTimeSlot,
 } from '../../utils/semanarioUtils';
 import { sortTurmasPedagogical, getTurmaPedagogicalWeight } from '../../utils/turmaUtils';
-import { getISOWeekNumber, getWeekInfo, getWeekDays, normalizeDayOfWeek, getDayOfWeekFromDate } from '../../utils/dateUtils';
+import { getISOWeekNumber, getWeekInfo, getWeekDays, getISOWeeksCountInYear, normalizeDayOfWeek, getDayOfWeekFromDate } from '../../utils/dateUtils';
 import { generateSemanarioPDFReport } from '../../utils/pdfGenerator';
 import { triggerPrint, safeWindowPrint } from '../../utils/printUtils';
 import { PdfViewerModal } from '../PdfViewerModal';
@@ -331,8 +331,8 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
     let prevWeekNo = currentWeek.weekNumber - 1;
     let year = currentWeek.year;
     if (prevWeekNo < 1) {
-      prevWeekNo = 52;
       year -= 1;
+      prevWeekNo = getISOWeeksCountInYear(year);
     }
     const newWeek = getWeekInfo(year, prevWeekNo);
     if (onSelectWeek) onSelectWeek(newWeek);
@@ -341,7 +341,8 @@ export const SemanarioMain: React.FC<SemanarioMainProps> = ({
   const handleNextWeek = () => {
     let nextWeekNo = currentWeek.weekNumber + 1;
     let year = currentWeek.year;
-    if (nextWeekNo > 52) {
+    const maxWeeks = getISOWeeksCountInYear(year);
+    if (nextWeekNo > maxWeeks) {
       nextWeekNo = 1;
       year += 1;
     }

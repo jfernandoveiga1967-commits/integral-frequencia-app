@@ -87,7 +87,7 @@ async function runManifestPdfGeneratorTests() {
         carro: '1005',
         identificacao: 'Carro 1005',
         placa: 'DBB2616',
-        tipo: 'ônibus',
+        tipo: 'micro-ônibus',
         capacidade: 30,
         condutorNome: 'NUNES',
         condutorTelefone: '',
@@ -154,7 +154,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
-    veiculoTipo: 'ônibus',
+    veiculoTipo: 'micro-ônibus',
   });
 
   const sorted = sortRoutesByCarroPrefix([r2012, r1013, r1005], veiculos);
@@ -219,7 +219,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
-    veiculoTipo: 'ônibus',
+    veiculoTipo: 'micro-ônibus',
   });
   const rVolta12 = makeRoute({
     id: 'r_v12_1013',
@@ -241,7 +241,7 @@ async function runManifestPdfGeneratorTests() {
     placa: 'DBB2616',
     motorista: 'NUNES',
     capacidade: 30,
-    veiculoTipo: 'ônibus',
+    veiculoTipo: 'micro-ônibus',
     anoLetivo: 2026,
   });
 

@@ -21,6 +21,7 @@ import {
   Shirt,
   XCircle,
   FileText,
+  Lock,
 } from 'lucide-react';
 
 function getCurrentHHMM(): string {
@@ -36,6 +37,7 @@ interface ActivityControlProps {
   selectedDate: string;
   rec?: AttendanceRecord;
   actMeta?: ActivityItem;
+  isBlockedByHoliday?: boolean;
   onStatusChange: (
     student: Student,
     activity: ActivityType,
@@ -48,7 +50,7 @@ interface ActivityControlProps {
 }
 
 const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
-  ({ act, student, selectedDate, rec, actMeta, onStatusChange }) => {
+  ({ act, student, selectedDate, rec, actMeta, isBlockedByHoliday, onStatusChange }) => {
     const currentStatus = rec?.status;
     const [localObs, setLocalObs] = useState<string>(rec?.observation || '');
 
@@ -96,8 +98,11 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
             {/* 1. PRESENTE */}
             <button
               type="button"
+              disabled={Boolean(isBlockedByHoliday)}
               onClick={() => onStatusChange(student, act, selectedDate, 'presente')}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 border flex-1 sm:flex-none ${
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 border flex-1 sm:flex-none disabled:opacity-50 disabled:cursor-not-allowed ${
+                isBlockedByHoliday ? 'cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 currentStatus === 'presente'
                   ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
                   : 'bg-white hover:bg-emerald-50 text-emerald-800 border-slate-200 hover:border-emerald-300'
@@ -110,8 +115,11 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
             {/* 2. SAÍDA ANTECIPADA */}
             <button
               type="button"
+              disabled={Boolean(isBlockedByHoliday)}
               onClick={() => onStatusChange(student, act, selectedDate, 'saida_antecipada')}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 border flex-1 sm:flex-none ${
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 border flex-1 sm:flex-none disabled:opacity-50 disabled:cursor-not-allowed ${
+                isBlockedByHoliday ? 'cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 currentStatus === 'saida_antecipada'
                   ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
                   : 'bg-white hover:bg-amber-50 text-amber-900 border-slate-200 hover:border-amber-300'
@@ -125,8 +133,11 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
             {/* 3. SEM EQUIPAMENTO */}
             <button
               type="button"
+              disabled={Boolean(isBlockedByHoliday)}
               onClick={() => onStatusChange(student, act, selectedDate, 'sem_equipamento')}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 border flex-1 sm:flex-none ${
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 border flex-1 sm:flex-none disabled:opacity-50 disabled:cursor-not-allowed ${
+                isBlockedByHoliday ? 'cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 currentStatus === 'sem_equipamento'
                   ? 'bg-orange-600 text-white border-orange-700 shadow-xs'
                   : 'bg-white hover:bg-orange-50 text-orange-900 border-slate-200 hover:border-orange-300'
@@ -140,8 +151,11 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
             {/* 4. FALTA */}
             <button
               type="button"
+              disabled={Boolean(isBlockedByHoliday)}
               onClick={() => onStatusChange(student, act, selectedDate, 'falta')}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1 border flex-1 sm:flex-none ${
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 border flex-1 sm:flex-none disabled:opacity-50 disabled:cursor-not-allowed ${
+                isBlockedByHoliday ? 'cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 currentStatus === 'falta'
                   ? 'bg-rose-600 text-white border-rose-700 shadow-xs'
                   : 'bg-white hover:bg-rose-50 text-rose-800 border-slate-200 hover:border-rose-300'
@@ -161,6 +175,7 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
             <span className="text-xs font-bold text-amber-900">Horário da Saída:</span>
             <input
               type="time"
+              disabled={Boolean(isBlockedByHoliday)}
               value={rec?.exitTime || getCurrentHHMM()}
               onChange={(e) => {
                 onStatusChange(
@@ -173,7 +188,7 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
                   e.target.value
                 );
               }}
-              className="text-xs font-bold px-2 py-0.5 border border-amber-300 rounded bg-white text-amber-950 focus:ring-2 focus:ring-amber-500 outline-none"
+              className="text-xs font-bold px-2 py-0.5 border border-amber-300 rounded bg-white text-amber-950 focus:ring-2 focus:ring-amber-500 outline-none disabled:opacity-60 disabled:cursor-not-allowed"
             />
             <span className="text-[11px] text-amber-800 font-medium hidden sm:inline">
               (Alteração de horário em tempo real)
@@ -186,11 +201,12 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
           <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           <input
             type="text"
-            placeholder="Observação opcional (ex: Atestado médico entregue, aviso dos pais)..."
+            disabled={Boolean(isBlockedByHoliday)}
+            placeholder={isBlockedByHoliday ? 'Chamada bloqueada em feriado/recesso escolar...' : 'Observação opcional (ex: Atestado médico entregue, aviso dos pais)...'}
             value={localObs}
             onChange={(e) => setLocalObs(e.target.value)}
             onBlur={(e) => {
-              if (currentStatus && e.target.value !== (rec?.observation || '')) {
+              if (!isBlockedByHoliday && currentStatus && e.target.value !== (rec?.observation || '')) {
                 onStatusChange(
                   student,
                   act,
@@ -201,7 +217,7 @@ const StudentActivityControl: React.FC<ActivityControlProps> = React.memo(
                 );
               }
             }}
-            className="w-full text-xs px-2.5 py-1 border border-slate-200 rounded-md bg-white text-slate-800 focus:ring-1 focus:ring-indigo-500"
+            className="w-full text-xs px-2.5 py-1 border border-slate-200 rounded-md bg-white text-slate-800 focus:ring-1 focus:ring-indigo-500 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
           />
         </div>
       </div>
@@ -236,6 +252,9 @@ export interface StudentAttendanceItemProps {
     exitTimeParam?: string
   ) => void | Promise<void>;
   onSaveRecord: (record: Omit<AttendanceRecord, 'id' | 'createdAt'>) => Promise<void> | void;
+  isBlockedByHoliday?: boolean;
+  holidayBlockName?: string;
+  holidayBlockType?: 'feriado' | 'recesso';
 }
 
 export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React.memo(
@@ -256,6 +275,9 @@ export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React
     reforcoRecord,
     onStatusChange,
     onSaveRecord,
+    isBlockedByHoliday,
+    holidayBlockName,
+    holidayBlockType,
   }) {
     const isEncaminhado = Boolean(
       reforcoRecord?.observation?.includes('Reforço') ||
@@ -292,10 +314,21 @@ export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React
                 <span className="font-medium px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700">
                   {student.turma}
                 </span>
+                {isBlockedByHoliday && (
+                  <span
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-300 flex items-center space-x-1"
+                    title={`Chamada bloqueada automaticamente (${holidayBlockType === 'recesso' ? 'Recesso Escolar' : 'Feriado Oficial'}: ${holidayBlockName || ''})`}
+                  >
+                    <Lock className="w-3 h-3 text-slate-500" />
+                    <span>Bloqueado ({holidayBlockName || (holidayBlockType === 'recesso' ? 'Recesso' : 'Feriado')})</span>
+                  </span>
+                )}
                 {isReforcoStudent && (
                   <button
                     type="button"
+                    disabled={Boolean(isBlockedByHoliday)}
                     onClick={() => {
+                      if (isBlockedByHoliday) return;
                       onSaveRecord({
                         studentId: student.id,
                         activity: targetReforcoAct,
@@ -307,7 +340,9 @@ export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React
                         observation: 'Encaminhado para a sala de Reforço',
                       });
                     }}
-                    className={`text-[10px] font-black px-2.5 py-0.5 rounded-lg border transition-all cursor-pointer shadow-2xs flex items-center space-x-1 ${
+                    className={`text-[10px] font-black px-2.5 py-0.5 rounded-lg border transition-all shadow-2xs flex items-center space-x-1 disabled:opacity-50 disabled:cursor-not-allowed ${
+                      isBlockedByHoliday ? 'cursor-not-allowed' : 'cursor-pointer'
+                    } ${
                       isEncaminhado
                         ? 'bg-amber-600 text-white border-amber-700'
                         : 'bg-amber-100 hover:bg-amber-200 text-amber-950 border-amber-300'
@@ -410,6 +445,7 @@ export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React
                 selectedDate={selectedDate}
                 rec={rec}
                 actMeta={actMeta}
+                isBlockedByHoliday={isBlockedByHoliday}
                 onStatusChange={onStatusChange}
               />
             );
@@ -432,6 +468,9 @@ export const StudentAttendanceItem: React.FC<StudentAttendanceItemProps> = React
     if (prev.onStatusChange !== next.onStatusChange) return false;
     if (prev.onSaveRecord !== next.onSaveRecord) return false;
     if (prev.recordSignature !== next.recordSignature) return false;
+    if (prev.isBlockedByHoliday !== next.isBlockedByHoliday) return false;
+    if (prev.holidayBlockName !== next.holidayBlockName) return false;
+    if (prev.holidayBlockType !== next.holidayBlockType) return false;
     return true;
   }
 );

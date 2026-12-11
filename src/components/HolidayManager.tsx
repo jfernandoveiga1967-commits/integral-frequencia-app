@@ -18,13 +18,21 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { HolidayItem, HolidayType } from '../types';
-import { INITIAL_HOLIDAYS } from '../data/initialData';
+import {
+  OFFICIAL_HOLIDAYS_2026,
+  OFFICIAL_HOLIDAYS_2027,
+  getOfficialHolidaysForYear,
+} from '../data/initialData';
 import {
   getDayNameFull,
   formatDateBR,
+  toISODateString,
   calculateHolidayDuration,
+  calculateHolidayDurationForYear,
+  computeHolidaySummaryStats,
+  doesHolidayIntersectYear,
+  mergeHolidaysIdempotent,
   formatHolidayRange,
-  formatHolidayRangeShort,
 } from '../utils/dateUtils';
 
 interface HolidayManagerProps {
@@ -41,6 +49,7 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
   onBatchSaveHolidays,
 }) => {
   const currentYear = new Date().getFullYear();
+  const todayLocalStr = toISODateString(new Date());
 
   // Filter and search state
   const [selectedYear, setSelectedYear] = useState<string>(String(currentYear));
@@ -50,15 +59,16 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingHoliday, setEditingHoliday] = useState<HolidayItem | null>(null);
-  const [formDate, setFormDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [formDate, setFormDate] = useState<string>(() => toISODateString(new Date()));
   const [formEndDate, setFormEndDate] = useState<string>('');
   const [isRangeMode, setIsRangeMode] = useState<boolean>(false);
   const [formName, setFormName] = useState<string>('');
   const [formType, setFormType] = useState<HolidayType>('recesso');
   const [formDescription, setFormDescription] = useState<string>('');
 
-  // Delete Confirm State
+  // Delete & Official Preset Confirm State (in-app modal instead of window.confirm)
   const [holidayToDelete, setHolidayToDelete] = useState<HolidayItem | null>(null);
+  const [presetConfirmTarget, setPresetConfirmTarget] = useState<'2026' | '2027' | 'TODOS' | null>(null);
 
   // Feedback Toast
   const [toastMsg, setToastMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
@@ -68,9 +78,9 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
     setTimeout(() => setToastMsg(null), 3500);
   };
 
-  // Available Years from data
+  // Available Years from data (always includes 2026 and 2027)
   const availableYears = useMemo(() => {
-    const years = new Set<string>();
+    const years = new Set<string>(['2026', '2027']);
     years.add(String(currentYear));
     years.add(String(currentYear + 1));
     holidays.forEach((h) => {
@@ -90,12 +100,8 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
       .filter((h) => {
         if (!h || !h.date) return false;
 
-        // Year filter (matches start date or end date)
-        if (
-          selectedYear !== 'TODOS' &&
-          !h.date.startsWith(selectedYear) &&
-          (!h.endDate || !h.endDate.startsWith(selectedYear))
-        ) {
+        // Year filter (supports cross-year intervals cleanly)
+        if (!doesHolidayIntersectYear(h, selectedYear)) {
           return false;
         }
 
@@ -124,61 +130,9 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
       .sort((a, b) => a.date.localeCompare(b.date));
   }, [holidays, selectedYear, selectedType, searchTerm]);
 
-  // Summary counts and total DAYS calculation
+  // Summary counts and exact non-overlapping total DAYS calculation
   const stats = useMemo(() => {
-    const inYear = holidays.filter(
-      (h) =>
-        selectedYear === 'TODOS' ||
-        h.date.startsWith(selectedYear) ||
-        (h.endDate && h.endDate.startsWith(selectedYear))
-    );
-
-    let totalRecessoDays = 0;
-    let totalRecessoSchoolDays = 0;
-    let totalRecessoWeekendDays = 0;
-    let totalFeriadoDays = 0;
-    let totalFeriadoSchoolDays = 0;
-    let totalFeriadoWeekendDays = 0;
-    let recessoPeriodsCount = 0;
-    let feriadoDatesCount = 0;
-
-    inYear.forEach((h) => {
-      const dur = calculateHolidayDuration(h.date, h.endDate);
-      const normalizedType: HolidayType =
-        h.type === 'feriado' ? 'feriado' : 'recesso';
-
-      if (normalizedType === 'recesso') {
-        recessoPeriodsCount++;
-        totalRecessoDays += dur.totalCalendarDays;
-        totalRecessoSchoolDays += dur.schoolDaysCount;
-        totalRecessoWeekendDays += dur.weekendDaysCount;
-      } else {
-        feriadoDatesCount++;
-        totalFeriadoDays += dur.totalCalendarDays;
-        totalFeriadoSchoolDays += dur.schoolDaysCount;
-        totalFeriadoWeekendDays += dur.weekendDaysCount;
-      }
-    });
-
-    const totalDays = totalRecessoDays + totalFeriadoDays;
-    const totalSchoolDays = totalRecessoSchoolDays + totalFeriadoSchoolDays;
-    const totalWeekendDays = totalRecessoWeekendDays + totalFeriadoWeekendDays;
-    const totalEvents = inYear.length;
-
-    return {
-      totalEvents,
-      totalDays,
-      totalSchoolDays,
-      totalWeekendDays,
-      totalRecessoDays,
-      totalRecessoSchoolDays,
-      totalRecessoWeekendDays,
-      recessoPeriodsCount,
-      totalFeriadoDays,
-      totalFeriadoSchoolDays,
-      totalFeriadoWeekendDays,
-      feriadoDatesCount,
-    };
+    return computeHolidaySummaryStats(holidays, selectedYear);
   }, [holidays, selectedYear]);
 
   // Form duration calculation in real-time
@@ -215,9 +169,9 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
     if (type === 'recesso' && !isRangeMode) {
       setIsRangeMode(true);
       if (formDate && !formEndDate) {
-        const d = new Date(formDate);
+        const d = new Date(`${formDate}T12:00:00`);
         d.setDate(d.getDate() + 5);
-        setFormEndDate(d.toISOString().split('T')[0]);
+        setFormEndDate(toISODateString(d));
       }
     }
   };
@@ -237,8 +191,10 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
     const effectiveEndDate = isRangeMode && formEndDate && formEndDate !== formDate ? formEndDate : undefined;
     const newId = editingHoliday ? editingHoliday.id : `hol_${formDate.replace(/-/g, '_')}_${Date.now()}`;
 
+    const derivedYear = parseInt(formDate.slice(0, 4), 10);
     const holidayObj: HolidayItem = {
       id: newId,
+      ano: !isNaN(derivedYear) ? derivedYear : currentYear,
       date: formDate,
       endDate: effectiveEndDate,
       name: formName.trim(),
@@ -266,19 +222,69 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
     setHolidayToDelete(null);
   };
 
-  const handleLoadOfficialPreset = () => {
-    if (
-      window.confirm(
-        'Deseja carregar o Calendário Padrão Oficial de Feriados e Recessos Escolares? Isso atualizará a lista com os feriados e recessos recomendados.'
-      )
-    ) {
-      if (onBatchSaveHolidays) {
-        onBatchSaveHolidays(INITIAL_HOLIDAYS);
-      } else {
-        INITIAL_HOLIDAYS.forEach((h) => onSaveHoliday(h));
-      }
-      showToast(`${INITIAL_HOLIDAYS.length} feriados e recessos escolares carregados com sucesso!`);
+  const getPresetItemsForTarget = (target: '2026' | '2027' | 'TODOS'): HolidayItem[] => {
+    if (target === '2027') return OFFICIAL_HOLIDAYS_2027;
+    if (target === '2026') return OFFICIAL_HOLIDAYS_2026;
+    return getOfficialHolidaysForYear('TODOS');
+  };
+
+  const presetTargetForSelectedYear: '2026' | '2027' | 'TODOS' =
+    selectedYear === '2027' ? '2027' : selectedYear === '2026' ? '2026' : 'TODOS';
+
+  const presetButtonLabel =
+    presetTargetForSelectedYear === '2027'
+      ? 'Carregar Padrão Oficial 2027'
+      : presetTargetForSelectedYear === '2026'
+      ? 'Carregar Padrão Oficial 2026'
+      : 'Carregar Padrão Oficial';
+
+  const presetPreview = useMemo(() => {
+    if (!presetConfirmTarget) return null;
+    const targetItems = getPresetItemsForTarget(presetConfirmTarget);
+    return mergeHolidaysIdempotent(holidays, targetItems);
+  }, [presetConfirmTarget, holidays]);
+
+  const handleOpenPresetConfirm = (target: '2026' | '2027' | 'TODOS' = presetTargetForSelectedYear) => {
+    if (target === '2027') {
+      setSelectedYear('2027');
+      setSelectedType('TODOS');
+      setSearchTerm('');
+    } else if (target === '2026') {
+      setSelectedYear('2026');
+      setSelectedType('TODOS');
+      setSearchTerm('');
     }
+    setPresetConfirmTarget(target);
+  };
+
+  const handleConfirmLoadOfficialPreset = () => {
+    if (!presetConfirmTarget) return;
+    const targetItems = getPresetItemsForTarget(presetConfirmTarget);
+    const mergeResult = mergeHolidaysIdempotent(holidays, targetItems);
+
+    if (onBatchSaveHolidays) {
+      onBatchSaveHolidays(targetItems);
+    } else {
+      mergeResult.changedItems.forEach((h) => onSaveHoliday(h));
+    }
+
+    if (presetConfirmTarget === '2027' || presetConfirmTarget === '2026') {
+      setSelectedYear(presetConfirmTarget);
+      setSelectedType('TODOS');
+      setSearchTerm('');
+    }
+
+    const label = presetConfirmTarget === 'TODOS' ? '2026 e 2027' : presetConfirmTarget;
+    if (mergeResult.changedItems.length === 0) {
+      showToast(
+        `Padrão Oficial ${label} já está completo (${mergeResult.unchangedCount} registros preservados sem duplicidade).`
+      );
+    } else {
+      showToast(
+        `Padrão Oficial ${label} aplicado: ${mergeResult.addedCount} adicionado(s), ${mergeResult.updatedCount} atualizado(s) e históricos preservados!`
+      );
+    }
+    setPresetConfirmTarget(null);
   };
 
   const getTypeBadge = (type: HolidayType) => {
@@ -339,13 +345,26 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={handleLoadOfficialPreset}
+              type="button"
+              onClick={() => handleOpenPresetConfirm(presetTargetForSelectedYear)}
               className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-2xl border border-slate-200 transition-all cursor-pointer flex items-center space-x-2"
-              title="Carregar calendário brasileiro padrão de feriados e recessos escolares"
+              title={`Carregar calendário oficial de feriados e recessos (${presetTargetForSelectedYear === 'TODOS' ? '2026 e 2027' : presetTargetForSelectedYear}) sem duplicar nem apagar registros existentes`}
             >
               <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
-              <span>Carregar Padrão Oficial</span>
+              <span>{presetButtonLabel}</span>
             </button>
+
+            {presetTargetForSelectedYear !== '2027' && (
+              <button
+                type="button"
+                onClick={() => handleOpenPresetConfirm('2027')}
+                className="px-4 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-bold text-xs rounded-2xl border border-indigo-200 transition-all cursor-pointer flex items-center space-x-2"
+                title="Carregar feriados oficiais e recessos de 2027 preservando 2026 intacto"
+              >
+                <CalendarDays className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Carregar Padrão Oficial 2027</span>
+              </button>
+            )}
 
             <button
               onClick={() => handleOpenNewModal('recesso')}
@@ -503,18 +522,19 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
               Recesso Escolar&quot; ou &quot;Novo Feriado&quot; para adicionar.
             </p>
             <button
-              onClick={handleLoadOfficialPreset}
+              type="button"
+              onClick={() => handleOpenPresetConfirm(presetTargetForSelectedYear)}
               className="px-4 py-2 bg-indigo-50 text-indigo-700 font-bold text-xs rounded-xl hover:bg-indigo-100 transition-all cursor-pointer inline-flex items-center space-x-1.5"
             >
               <RefreshCw className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Carregar Calendário Padrão Oficial</span>
+              <span>{presetButtonLabel}</span>
             </button>
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             {filteredHolidays.map((h) => {
-              const duration = calculateHolidayDuration(h.date, h.endDate);
-              const todayStr = new Date().toISOString().split('T')[0];
+              const duration = calculateHolidayDurationForYear(h, selectedYear);
+              const todayStr = todayLocalStr;
               const effectiveEnd = h.endDate || h.date;
               const isPast = effectiveEnd < todayStr;
               const isCurrent = todayStr >= h.date && todayStr <= effectiveEnd;
@@ -897,6 +917,58 @@ export const HolidayManager: React.FC<HolidayManagerProps> = ({
                 className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-md shadow-rose-600/20 transition-all cursor-pointer"
               >
                 Sim, Remover
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Official Preset Idempotent Load Confirmation Modal */}
+      {presetConfirmTarget && presetPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4 animate-fade-in">
+            <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center mx-auto text-indigo-600">
+              <RefreshCw className="w-6 h-6" />
+            </div>
+            <div className="text-center space-y-1.5">
+              <h3 className="text-base font-extrabold text-slate-900">
+                Carregar Padrão Oficial{' '}
+                {presetConfirmTarget === 'TODOS' ? '2026 e 2027' : presetConfirmTarget}
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                A importação é <strong>idempotente</strong>: todos os registros existentes (incluindo o histórico de 2026 e feriados personalizados) serão preservados intactos, sem duplicidades.
+              </p>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-600 font-medium">Novos registros a adicionar:</span>
+                <span className="font-black text-emerald-700">{presetPreview.addedCount}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-600 font-medium">Registros a atualizar:</span>
+                <span className="font-black text-indigo-700">{presetPreview.updatedCount}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-600 font-medium">Já cadastrados (preservados):</span>
+                <span className="font-black text-slate-700">{presetPreview.unchangedCount}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPresetConfirmTarget(null)}
+                className="flex-1 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-all cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmLoadOfficialPreset}
+                className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-md shadow-indigo-600/20 transition-all cursor-pointer"
+              >
+                Confirmar Carga Oficial
               </button>
             </div>
           </div>
