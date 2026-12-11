@@ -314,31 +314,48 @@ export function createTransporteRouter(
         );
       }
 
-      const resp = await fetch(url.toString(), { method: 'GET' });
-      if (!resp.ok) {
-        return res.json({
-          success: true,
-          provider: 'straight',
-          path: fallbackPath,
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(url.toString(), {
+          method: 'GET',
+          signal: controller.signal,
         });
-      }
-
-      const data = await resp.json().catch(() => null);
-      const encoded = data?.routes?.[0]?.overview_polyline?.points;
-      if (data?.status === 'OK' && typeof encoded === 'string' && encoded.length > 0) {
-        const decoded = decodeGooglePolyline(encoded);
-        if (decoded.length >= 2) {
-          if (geometryMemoryCache.size >= 200) {
-            const oldestKey = geometryMemoryCache.keys().next().value;
-            if (oldestKey) geometryMemoryCache.delete(oldestKey);
-          }
-          geometryMemoryCache.set(cacheKey, decoded);
+        if (!resp.ok) {
+          console.warn(
+            `[Transporte/Geometria] Directions HTTP ${resp.status}; fallback para traçado direto.`
+          );
           return res.json({
             success: true,
-            provider: 'google_directions',
-            path: decoded,
+            provider: 'straight',
+            path: fallbackPath,
           });
         }
+
+        const data = await resp.json().catch(() => null);
+        const encoded = data?.routes?.[0]?.overview_polyline?.points;
+        if (data?.status === 'OK' && typeof encoded === 'string' && encoded.length > 0) {
+          const decoded = decodeGooglePolyline(encoded);
+          if (decoded.length >= 2) {
+            if (geometryMemoryCache.size >= 200) {
+              const oldestKey = geometryMemoryCache.keys().next().value;
+              if (oldestKey) geometryMemoryCache.delete(oldestKey);
+            }
+            geometryMemoryCache.set(cacheKey, decoded);
+            return res.json({
+              success: true,
+              provider: 'google_directions',
+              path: decoded,
+            });
+          }
+        }
+      } catch (fetchErr: unknown) {
+        const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr ?? '');
+        console.warn(
+          `[Transporte/Geometria] Falha/timeout na consulta externa de traçado (${msg}); fallback para traçado direto.`
+        );
+      } finally {
+        clearTimeout(timeoutId);
       }
 
       return res.json({
@@ -346,7 +363,11 @@ export function createTransporteRouter(
         provider: 'straight',
         path: fallbackPath,
       });
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      console.warn(
+        `[Transporte/Geometria] Erro interno ao montar traçado (${msg}); retornando fallback vazio.`
+      );
       return res.json({
         success: true,
         provider: 'straight',

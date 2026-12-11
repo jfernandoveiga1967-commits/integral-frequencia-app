@@ -738,7 +738,30 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = React.memo(({
             fields: ['path'],
           };
 
-          const { routes } = await routesLib.Route.computeRoutes(request);
+          let routes: google.maps.routes.Route[] | undefined;
+          let chunkTimeoutId: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const result = await Promise.race([
+              routesLib.Route.computeRoutes(request),
+              new Promise<never>((_, reject) => {
+                chunkTimeoutId = setTimeout(() => {
+                  reject(new Error('TIMEOUT_ROUTE_GEOMETRY'));
+                }, 5000);
+              }),
+            ]);
+            routes = result?.routes;
+          } catch (chunkErr: unknown) {
+            if (isQuotaError(chunkErr) || isAuthError(chunkErr)) {
+              throw chunkErr;
+            }
+            console.warn(
+              '[Transporte/GoogleMap] Falha/timeout ao calcular trecho viário; usando linha direta neste trecho.',
+              chunkErr instanceof Error ? chunkErr.message : String(chunkErr ?? '')
+            );
+          } finally {
+            if (chunkTimeoutId) clearTimeout(chunkTimeoutId);
+          }
+
           const primaryRoute = routes?.[0];
           if (primaryRoute?.path && primaryRoute.path.length > 0) {
             primaryRoute.path.forEach((pt, idx) => {
@@ -803,6 +826,11 @@ const GoogleMapInner: React.FC<GoogleMapInnerProps> = React.memo(({
         } else if (isAuthError(err)) {
           onAuthFailureRef.current?.(
             'A API de Rotas do Google Maps rejeitou a autorização da chave.'
+          );
+        } else {
+          console.warn(
+            '[Transporte/GoogleMap] Fallback silencioso para traçado geodésico:',
+            err instanceof Error ? err.message : String(err ?? '')
           );
         }
       });

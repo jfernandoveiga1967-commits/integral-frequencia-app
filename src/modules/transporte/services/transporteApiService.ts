@@ -198,28 +198,129 @@ export async function optimizeRoutesViaServer(params: {
   };
 }
 
+const GEOMETRY_REQUEST_TIMEOUT_MS = 5000;
+const GEOMETRY_CACHE_MAX_ENTRIES = 250;
+const routeGeometryClientCache = new Map<string, Array<[number, number]>>();
+const inFlightGeometryRequests = new Map<string, Promise<Array<[number, number]>>>();
+
+function buildGeometryPointsSignature(
+  points: Array<{ lat: number; lng: number }>
+): string {
+  return points
+    .map((p) => `${Number(p.lat).toFixed(5)},${Number(p.lng).toFixed(5)}`)
+    .join(';');
+}
+
+function cacheRouteGeometry(
+  signature: string,
+  path: Array<[number, number]>
+): void {
+  if (routeGeometryClientCache.size >= GEOMETRY_CACHE_MAX_ENTRIES) {
+    const oldestKey = routeGeometryClientCache.keys().next().value;
+    if (oldestKey) routeGeometryClientCache.delete(oldestKey);
+  }
+  routeGeometryClientCache.set(signature, path);
+}
+
+export function getCachedRouteGeometry(
+  points: Array<{ lat: number; lng: number }>
+): Array<[number, number]> | null {
+  if (points.length < 2) return null;
+  return routeGeometryClientCache.get(buildGeometryPointsSignature(points)) || null;
+}
+
 export async function fetchRouteGeometryViaServer(params: {
   points: Array<{ lat: number; lng: number }>;
   currentUser?: UserProfile | null;
+  signal?: AbortSignal;
 }): Promise<Array<[number, number]>> {
   const fallback: Array<[number, number]> = params.points.map((p) => [p.lat, p.lng]);
-  if (params.points.length < 2) return fallback;
+  if (params.points.length < 2 || params.signal?.aborted) return fallback;
 
-  try {
-    const headers = await ensureAdminServerHeaders(params.currentUser);
-    const response = await fetch('/api/transporte/roteirizar/geometria', {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({ points: params.points }),
-    });
-    if (!response.ok) return fallback;
-    const data = await response.json().catch(() => null);
-    if (data && data.success && Array.isArray(data.path) && data.path.length >= 2) {
-      return data.path as Array<[number, number]>;
+  const signature = buildGeometryPointsSignature(params.points);
+  const cached = routeGeometryClientCache.get(signature);
+  if (cached && cached.length >= 2) {
+    return cached;
+  }
+
+  const existingPromise = inFlightGeometryRequests.get(signature);
+  if (existingPromise) {
+    try {
+      return await existingPromise;
+    } catch {
+      return fallback;
     }
-    return fallback;
-  } catch {
-    return fallback;
+  }
+
+  const requestPromise = (async (): Promise<Array<[number, number]>> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, GEOMETRY_REQUEST_TIMEOUT_MS);
+
+    const onExternalAbort = () => {
+      controller.abort();
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(timeoutId);
+        return fallback;
+      }
+      params.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const headers = await ensureAdminServerHeaders(params.currentUser);
+      const response = await fetch('/api/transporte/roteirizar/geometria', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ points: params.points }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        console.warn(
+          `[Transporte/Geometria] HTTP ${response.status} ao consultar traçado viário; mantendo traçado geodésico.`
+        );
+        return fallback;
+      }
+
+      const data = await response.json().catch(() => null);
+      if (data && data.success && Array.isArray(data.path) && data.path.length >= 2) {
+        const resolvedPath = data.path as Array<[number, number]>;
+        cacheRouteGeometry(signature, resolvedPath);
+        return resolvedPath;
+      }
+      return fallback;
+    } catch (err: unknown) {
+      if (timedOut) {
+        console.warn(
+          '[Transporte/Geometria] Timeout (5s) ao consultar traçado viário; usando traçado geodésico.'
+        );
+      } else if (!params.signal?.aborted) {
+        const detail = err instanceof Error ? err.message : String(err ?? '');
+        console.warn(
+          `[Transporte/Geometria] Falha de rede ao consultar traçado viário (${detail}); usando traçado geodésico.`
+        );
+      }
+      return fallback;
+    } finally {
+      clearTimeout(timeoutId);
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  })();
+
+  inFlightGeometryRequests.set(signature, requestPromise);
+  try {
+    return await requestPromise;
+  } finally {
+    if (inFlightGeometryRequests.get(signature) === requestPromise) {
+      inFlightGeometryRequests.delete(signature);
+    }
   }
 }

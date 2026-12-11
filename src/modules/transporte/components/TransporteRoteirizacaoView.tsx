@@ -763,10 +763,9 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     type: 'info' | 'error';
     text: string;
   } | null>(null);
-  const [routePathsById, setRoutePathsById] = useState<
+  const [routePathsBySig, setRoutePathsBySig] = useState<
     Record<string, Array<[number, number]>>
   >({});
-  const routePathSigCacheRef = useRef<Record<string, string>>({});
   const [outlierMapTarget, setOutlierMapTarget] =
     useState<TransporteRotaOutlier | null>(null);
   const [isSavingOutlierPin, setIsSavingOutlierPin] = useState<boolean>(false);
@@ -871,15 +870,21 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
   // Carregamento sob demanda apenas das rotas da viagem selecionada (Ida e parceira Sobe-Desce quando aplicável)
   useEffect(() => {
     if (!selectedViagem?.id) return;
-    void onEnsureTripRotasLoaded?.(selectedViagem.id);
+    Promise.resolve(onEnsureTripRotasLoaded?.(selectedViagem.id)).catch((err: unknown) => {
+      console.warn('[Transporte/Roteirizacao] Falha discreta ao carregar rotas da viagem:', err);
+    });
     if (selectedViagem.sentido === 'volta') {
-      void onEnsureIdaRotasLoaded?.();
+      Promise.resolve(onEnsureIdaRotasLoaded?.()).catch((err: unknown) => {
+        console.warn('[Transporte/Roteirizacao] Falha discreta ao carregar rotas de Ida:', err);
+      });
     }
     if (
       sobeDescePartnerViagem?.id &&
       sobeDescePartnerViagem.id !== selectedViagem.id
     ) {
-      void onEnsureTripRotasLoaded?.(sobeDescePartnerViagem.id);
+      Promise.resolve(onEnsureTripRotasLoaded?.(sobeDescePartnerViagem.id)).catch((err: unknown) => {
+        console.warn('[Transporte/Roteirizacao] Falha discreta ao carregar viagem parceira:', err);
+      });
     }
   }, [
     selectedViagem?.id,
@@ -1375,44 +1380,70 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     }
   }, [rotasForTrip, selectedVeiculoId]);
 
-  // Limita chamadas de geometria viária OSM: apenas quando 1 veículo selecionado ou <= 15 rotas
+  const escolaLat = config?.lat;
+  const escolaLng = config?.lng;
+
+  const buildRoutePolylineSignature = useCallback(
+    (rota: TransporteRota): string => {
+      const escolaPart =
+        typeof escolaLat === 'number' && typeof escolaLng === 'number'
+          ? `${escolaLat.toFixed(5)},${escolaLng.toFixed(5)}`
+          : 'no-school';
+      return `${rota.id}:${rota.sentido}:${rota.sobeDesceAtivo ? 'sd' : 'st'}:${escolaPart}:${rota.paradas
+        .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
+        .join(';')}`;
+    },
+    [escolaLat, escolaLng]
+  );
+
+  // Busca traçado viário apenas sob demanda para o veículo selecionado no filtro ou no painel Por Condutor
+  // (nunca dispara rajada de 33+ requisições ao exibir "Todos os veículos")
   const routesToFetchStreetGeometry = useMemo(() => {
-    if (effectiveMapProvider !== 'osm' || !escolaValida || !config?.lat || !config?.lng) {
+    if (effectiveMapProvider !== 'osm' || !escolaValida || !escolaLat || !escolaLng) {
       return [];
     }
-    if (deferredVeiculoId !== 'todos') {
-      return mapRotasForDisplay.filter((r) => r.veiculoId === deferredVeiculoId);
+    const targetVeiculoId =
+      deferredVeiculoId !== 'todos'
+        ? deferredVeiculoId
+        : routingMode === 'por_condutor' && selectedDriverVeiculoId
+        ? selectedDriverVeiculoId
+        : null;
+    if (!targetVeiculoId) {
+      return [];
     }
-    if (mapRotasForDisplay.length <= 15) {
-      return mapRotasForDisplay;
-    }
-    return [];
+    return mapRotasForDisplay.filter((r) => r.veiculoId === targetVeiculoId);
   }, [
     effectiveMapProvider,
     escolaValida,
-    config?.lat,
-    config?.lng,
+    escolaLat,
+    escolaLng,
     deferredVeiculoId,
+    routingMode,
+    selectedDriverVeiculoId,
     mapRotasForDisplay,
   ]);
 
   const geometrySignature = useMemo(() => {
     if (routesToFetchStreetGeometry.length === 0) return '';
     return routesToFetchStreetGeometry
-      .map(
-        (r) =>
-          `${r.id}:${r.sentido}:${r.sobeDesceAtivo ? 'sd' : 'st'}:${r.paradas
-            .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
-            .join(';')}`
-      )
+      .map((r) => buildRoutePolylineSignature(r))
       .join('|');
-  }, [routesToFetchStreetGeometry]);
+  }, [routesToFetchStreetGeometry, buildRoutePolylineSignature]);
 
-  const routePathsByIdRef = useRef(routePathsById);
-  routePathsByIdRef.current = routePathsById;
+  const routePathsBySigRef = useRef(routePathsBySig);
+  routePathsBySigRef.current = routePathsBySig;
 
-  const escolaLat = config?.lat;
-  const escolaLng = config?.lng;
+  const routePathsById = useMemo(() => {
+    const resolved: Record<string, Array<[number, number]>> = {};
+    mapRotasForDisplay.forEach((rota) => {
+      const sig = buildRoutePolylineSignature(rota);
+      const cached = routePathsBySig[sig];
+      if (cached && cached.length >= 2) {
+        resolved[rota.id] = cached;
+      }
+    });
+    return resolved;
+  }, [mapRotasForDisplay, routePathsBySig, buildRoutePolylineSignature]);
 
   useEffect(() => {
     if (
@@ -1425,21 +1456,31 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const queue = routesToFetchStreetGeometry.filter((rota) => {
+      if (rota.paradas.length === 0) return false;
+      const sig = buildRoutePolylineSignature(rota);
+      return !routePathsBySigRef.current[sig];
+    });
+
+    if (queue.length === 0) {
+      return () => {
+        controller.abort();
+      };
+    }
+
+    const MAX_CONCURRENT_GEOMETRY_REQUESTS = 2;
     const loadPaths = async () => {
       const updates: Record<string, Array<[number, number]>> = {};
-      await Promise.all(
-        routesToFetchStreetGeometry.map(async (rota) => {
-          if (rota.paradas.length === 0) return;
-          const sig = `${rota.sentido}:${rota.sobeDesceAtivo ? 'sd' : 'st'}:${rota.paradas
-            .map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`)
-            .join(';')}`;
-          if (
-            routePathSigCacheRef.current[rota.id] === sig &&
-            routePathsByIdRef.current[rota.id]
-          ) {
-            return;
-          }
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!controller.signal.aborted && cursor < queue.length) {
+          const rota = queue[cursor++];
+          if (!rota || rota.paradas.length === 0) continue;
+          const sig = buildRoutePolylineSignature(rota);
+          if (routePathsBySigRef.current[sig]) continue;
+
           const points: Array<{ lat: number; lng: number }> = [];
           if (rota.sentido === 'volta' || rota.sobeDesceAtivo) {
             points.push({ lat: escolaLat, lng: escolaLng });
@@ -1448,24 +1489,40 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
           if (rota.sentido === 'ida' || rota.sobeDesceAtivo) {
             points.push({ lat: escolaLat, lng: escolaLng });
           }
+
           if (points.length >= 2) {
-            const path = await fetchRouteGeometryViaServer({
-              points,
-              currentUser,
-            });
-            routePathSigCacheRef.current[rota.id] = sig;
-            updates[rota.id] = path;
+            try {
+              const path = await fetchRouteGeometryViaServer({
+                points,
+                currentUser,
+                signal: controller.signal,
+              });
+              if (!controller.signal.aborted && Array.isArray(path) && path.length >= 2) {
+                updates[sig] = path;
+              }
+            } catch (err: unknown) {
+              if (!controller.signal.aborted) {
+                console.warn(
+                  '[Transporte/Geometria] Fallback silencioso ao carregar polilinha:',
+                  err
+                );
+              }
+            }
           }
-        })
-      );
-      if (!cancelled && Object.keys(updates).length > 0) {
-        setRoutePathsById((prev) => ({ ...prev, ...updates }));
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENT_GEOMETRY_REQUESTS, queue.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      if (!controller.signal.aborted && Object.keys(updates).length > 0) {
+        setRoutePathsBySig((prev) => ({ ...prev, ...updates }));
       }
     };
 
     void loadPaths();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     geometrySignature,
@@ -1474,6 +1531,7 @@ export const TransporteRoteirizacaoView: React.FC<TransporteRoteirizacaoViewProp
     escolaLat,
     escolaLng,
     routesToFetchStreetGeometry,
+    buildRoutePolylineSignature,
     currentUser,
   ]);
 
