@@ -6,11 +6,12 @@ import { generateStudentPDFReport, generateTurmaPDFReport, generateFichaMatricul
 import { PdfViewerModal } from './PdfViewerModal';
 import { RosterReportModal } from './RosterReportModal';
 import { SaidaAvulsaModal } from './SaidaAvulsaModal';
+import { StudentRosterSection } from './StudentRosterSection';
 import { canManageStudents, canManageTurmas } from '../utils/authUtils';
 import { sortTurmasPedagogical, getNextAcademicTurma } from '../utils/turmaUtils';
 import { formatDiasFrequencia, ALL_DAYS_OF_WEEK, toISODateString, formatDateBR, formatHorarioSaida, isStudentScheduledForDay, getDayOfWeekFromDate } from '../utils/dateUtils';
 import { formatCurrencyBR } from '../utils/pontoUtils';
-import { Users, UserPlus, FileText, Trash2, Edit3, Check, X, Search, Sparkles, Download, Layers, Plus, Info, ArrowRightLeft, CheckCircle2, ShieldAlert, Loader2, Calendar, CalendarDays, CheckSquare, UserX, UserCheck, Power, AlertCircle, RotateCcw, Clock, BookMarked, Printer, Upload, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, School, FileCheck, Car, BadgeDollarSign, Eraser, TrendingUp, Filter, GraduationCap, Zap, RefreshCw } from 'lucide-react';
+import { Users, UserPlus, FileText, Trash2, Edit3, Check, X, Search, Sparkles, Layers, Plus, Info, ArrowRightLeft, CheckCircle2, ShieldAlert, Loader2, Calendar, CalendarDays, CheckSquare, UserX, UserCheck, Power, AlertCircle, RotateCcw, Clock, BookMarked, Printer, Upload, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, School, FileCheck, Car, BadgeDollarSign, Eraser, TrendingUp, Filter, GraduationCap, Zap, RefreshCw } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { writeBatch, doc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db, batchDeleteStudentsFromFirestore, unmarkCloudDeletedStudentIds, registerRecentLocalStudentEdit } from '../firebase';
@@ -178,9 +179,15 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   const turmasList = allowedTurmas;
 
+  const STUDENTS_PAGE_SIZE = 30;
   const [selectedTurma, setSelectedTurma] = useState<TurmaType | 'TODAS'>('TODAS');
   const [selectedActivity, setSelectedActivity] = useState<ActivityType | 'TODAS'>('TODAS');
   const [searchTerm, setSearchTerm] = useState('');
+  const [visibleCount, setVisibleCount] = useState<number>(STUDENTS_PAGE_SIZE);
+  const [isFilterPending, startFilterTransition] = React.useTransition();
+  const deferredSearchTerm = React.useDeferredValue(searchTerm);
+  const deferredSelectedTurma = React.useDeferredValue(selectedTurma);
+  const deferredSelectedActivity = React.useDeferredValue(selectedActivity);
 
   // Referência e scroll suave para a barra horizontal de turmas
   const turmasScrollRef = React.useRef<HTMLDivElement>(null);
@@ -1233,21 +1240,85 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
   // Status Filter for Students ('ativos' | 'inativos' | 'todos')
   const [statusFilter, setStatusFilter] = useState<'ativos' | 'inativos' | 'todos'>('ativos');
+  const deferredStatusFilter = React.useDeferredValue(statusFilter);
 
   // Filtro Rápido de Origem no Exercício 2027 ('todos' | 'rematriculados' | 'novos' | 'novos_mini' | 'novos_outros')
   const [originFilter, setOriginFilter] = useState<'todos' | 'rematriculados' | 'novos' | 'novos_mini' | 'novos_outros'>('todos');
+  const deferredOriginFilter = React.useDeferredValue(originFilter);
+
+  const handleSelectTurmaFilter = React.useCallback((nextTurma: TurmaType | 'TODAS') => {
+    React.startTransition(() => {
+      startFilterTransition(() => {
+        setSelectedTurma(nextTurma);
+        setVisibleCount(STUDENTS_PAGE_SIZE);
+      });
+    });
+  }, []);
+
+  const handleSelectActivityFilter = React.useCallback((nextActivity: ActivityType | 'TODAS') => {
+    React.startTransition(() => {
+      startFilterTransition(() => {
+        setSelectedActivity(nextActivity);
+        setVisibleCount(STUDENTS_PAGE_SIZE);
+      });
+    });
+  }, []);
+
+  const handleSelectStatusFilter = React.useCallback((nextStatus: 'ativos' | 'inativos' | 'todos') => {
+    React.startTransition(() => {
+      startFilterTransition(() => {
+        setStatusFilter(nextStatus);
+        setVisibleCount(STUDENTS_PAGE_SIZE);
+      });
+    });
+  }, []);
+
+  const handleSelectOriginFilter = React.useCallback(
+    (nextOrigin: 'todos' | 'rematriculados' | 'novos' | 'novos_mini' | 'novos_outros') => {
+      React.startTransition(() => {
+        startFilterTransition(() => {
+          setOriginFilter(nextOrigin);
+          setVisibleCount(STUDENTS_PAGE_SIZE);
+        });
+      });
+    },
+    []
+  );
+
+  const handleSelectAnoLetivoFilter = React.useCallback(
+    (ano: number) => {
+      React.startTransition(() => {
+        startFilterTransition(() => {
+          setSelectedAnoLetivo(ano);
+          setOriginFilter('todos');
+          setVisibleCount(STUDENTS_PAGE_SIZE);
+        });
+      });
+    },
+    [setSelectedAnoLetivo]
+  );
+
+  const handleSearchTermChange = React.useCallback((value: string) => {
+    setSearchTerm(value);
+    React.startTransition(() => {
+      setVisibleCount(STUDENTS_PAGE_SIZE);
+    });
+  }, []);
 
   useEffect(() => {
     const applySofiaFilters = (filtros?: SofiaScreenFilterPayload['filtros'] | null) => {
       if (!filtros) return;
-      if (typeof filtros.nome === 'string') setSearchTerm(filtros.nome);
-      if (typeof filtros.turma === 'string' && filtros.turma) setSelectedTurma(filtros.turma as TurmaType);
-      if (typeof filtros.situacao === 'string' && filtros.situacao) {
-        const sit = filtros.situacao.toLowerCase();
-        if (sit.includes('inativ') || sit.includes('cancelad')) setStatusFilter('inativos');
-        else if (sit.includes('tod')) setStatusFilter('todos');
-        else if (sit.includes('ativ')) setStatusFilter('ativos');
-      }
+      React.startTransition(() => {
+        if (typeof filtros.nome === 'string') setSearchTerm(filtros.nome);
+        if (typeof filtros.turma === 'string' && filtros.turma) setSelectedTurma(filtros.turma as TurmaType);
+        if (typeof filtros.situacao === 'string' && filtros.situacao) {
+          const sit = filtros.situacao.toLowerCase();
+          if (sit.includes('inativ') || sit.includes('cancelad')) setStatusFilter('inativos');
+          else if (sit.includes('tod')) setStatusFilter('todos');
+          else if (sit.includes('ativ')) setStatusFilter('ativos');
+        }
+        setVisibleCount(STUDENTS_PAGE_SIZE);
+      });
     };
 
     applySofiaFilters(consumePendingSofiaScreenFilter('alunos'));
@@ -1406,6 +1477,53 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     [studentsForSelectedYear, getEffectiveStudentStatus]
   );
 
+  // Pré-computa contagens por Turma e por Atividade em passagem única O(N) via useMemo
+  const { turmaActiveCounts, allowedTurmasActiveCount, activityActiveCounts } = React.useMemo(() => {
+    const tCounts = new Map<string, number>();
+    const aCounts = new Map<string, number>();
+    let allowedCount = 0;
+    const allowedSet = new Set(allowedTurmas);
+
+    studentsForSelectedYear.forEach((s) => {
+      if (getEffectiveStudentStatus(s) !== 'ativo') return;
+      if (s.turma) {
+        tCounts.set(s.turma, (tCounts.get(s.turma) || 0) + 1);
+        if (allowedSet.has(s.turma)) {
+          allowedCount += 1;
+        }
+      }
+      const acts = Array.isArray(s.activities) ? s.activities : [];
+      const seen = new Set<string>();
+      acts.forEach((actId) => {
+        if (!seen.has(actId)) {
+          seen.add(actId);
+          aCounts.set(actId, (aCounts.get(actId) || 0) + 1);
+        }
+      });
+      if ((s.modalidadesEspeciais || []).includes('Reforço') && !seen.has('Reforço')) {
+        aCounts.set('Reforço', (aCounts.get('Reforço') || 0) + 1);
+      }
+    });
+
+    return {
+      turmaActiveCounts: tCounts,
+      allowedTurmasActiveCount: allowedCount,
+      activityActiveCounts: aCounts,
+    };
+  }, [studentsForSelectedYear, allowedTurmas, getEffectiveStudentStatus]);
+
+  // Conjunto O(1) de IDs rematriculados em 2027 com histórico de 2026
+  const rematriculated2026Ids = React.useMemo(() => {
+    const set = new Set<string>();
+    if (selectedAnoLetivo !== 2027) return set;
+    students2027List.forEach((s) => {
+      if (s?.id && isStudentRematriculadoFrom2026(s)) {
+        set.add(s.id);
+      }
+    });
+    return set;
+  }, [selectedAnoLetivo, students2027List, isStudentRematriculadoFrom2026]);
+
   // Detecção e Sanitização de Cadastros Duplicados por Ano Letivo
   const duplicateInfoCurrentYear = React.useMemo(() => {
     return findDuplicateStudentGroups(students || [], selectedAnoLetivo);
@@ -1513,36 +1631,39 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   };
 
   const filteredStudents = React.useMemo(() => {
+    const normalizedSearch = deferredSearchTerm.trim().toLowerCase();
+    const allowedSet = !isCoordenador && currentUser ? new Set(allowedTurmas) : null;
+
     return studentsForSelectedYear
       .filter((student) => {
         if (!student) return false;
-        if (!isCoordenador && currentUser && !allowedTurmas.includes(student.turma)) {
+        if (allowedSet && !allowedSet.has(student.turma)) {
           return false;
         }
 
         const studentStatus = getEffectiveStudentStatus(student);
-        if (statusFilter === 'ativos' && studentStatus !== 'ativo') {
+        if (deferredStatusFilter === 'ativos' && studentStatus !== 'ativo') {
           return false;
         }
-        if (statusFilter === 'inativos' && studentStatus === 'ativo') {
+        if (deferredStatusFilter === 'inativos' && studentStatus === 'ativo') {
           return false;
         }
 
         // Filtro Rápido de Origem (Rematriculado vs. Novo) aplicável no Exercício 2027
-        if (selectedAnoLetivo === 2027 && originFilter !== 'todos') {
+        if (selectedAnoLetivo === 2027 && deferredOriginFilter !== 'todos') {
           const isRematriculado = isStudentRematriculadoFrom2026(student);
-          if (originFilter === 'rematriculados' && !isRematriculado) {
+          if (deferredOriginFilter === 'rematriculados' && !isRematriculado) {
             return false;
           }
-          if (originFilter === 'novos' && isRematriculado) {
+          if (deferredOriginFilter === 'novos' && isRematriculado) {
             return false;
           }
-          if (originFilter === 'novos_mini') {
+          if (deferredOriginFilter === 'novos_mini') {
             if (isRematriculado || !isTurmaMiniMaternal(student.turma)) {
               return false;
             }
           }
-          if (originFilter === 'novos_outros') {
+          if (deferredOriginFilter === 'novos_outros') {
             if (isRematriculado || isTurmaMiniMaternal(student.turma)) {
               return false;
             }
@@ -1550,17 +1671,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         }
 
         const studentActs = Array.isArray(student.activities) ? student.activities : [];
-        const matchesTurma = selectedTurma === 'TODAS' || student.turma === selectedTurma;
-        const isReforco = selectedActivity === 'Reforço';
+        const matchesTurma =
+          deferredSelectedTurma === 'TODAS' || student.turma === deferredSelectedTurma;
+        const isReforco = deferredSelectedActivity === 'Reforço';
         const matchesActivity =
-          selectedActivity === 'TODAS' || (selectedActivity as string) === 'TODOS'
+          deferredSelectedActivity === 'TODAS' || (deferredSelectedActivity as string) === 'TODOS'
             ? true
             : isReforco
             ? ((student.modalidadesEspeciais || []).includes('Reforço') || studentActs.includes('Reforço'))
-            : studentActs.includes(selectedActivity);
+            : studentActs.includes(deferredSelectedActivity);
         const matchesSearch =
-          searchTerm.trim() === '' ||
-          (student.name || '').toLowerCase().includes(searchTerm.toLowerCase());
+          normalizedSearch === '' ||
+          (student.name || '').toLowerCase().includes(normalizedSearch);
         return matchesTurma && matchesActivity && matchesSearch;
       })
       .sort((a, b) => {
@@ -1570,18 +1692,43 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       });
   }, [
     studentsForSelectedYear,
-    selectedTurma,
-    selectedActivity,
-    searchTerm,
-    statusFilter,
+    deferredSelectedTurma,
+    deferredSelectedActivity,
+    deferredSearchTerm,
+    deferredStatusFilter,
     selectedAnoLetivo,
-    originFilter,
+    deferredOriginFilter,
     isStudentRematriculadoFrom2026,
     isTurmaMiniMaternal,
     isCoordenador,
     currentUser,
     allowedTurmas,
+    getEffectiveStudentStatus,
   ]);
+
+  const visibleStudents = React.useMemo(
+    () => filteredStudents.slice(0, visibleCount),
+    [filteredStudents, visibleCount]
+  );
+
+  const handleLoadMoreStudents = React.useCallback(() => {
+    React.startTransition(() => {
+      setVisibleCount((prev) => prev + STUDENTS_PAGE_SIZE);
+    });
+  }, []);
+
+  const handleOpenStudentReportPDF = (student: Student) => {
+    const result = generateStudentPDFReport(student, currentWeek, records);
+    setPdfPreviewState({
+      isOpen: true,
+      doc: result.doc,
+      dataUrl: result.dataUrl || result.dataUri,
+      blobUrl: result.blobUrl,
+      filename: result.filename,
+      title: `Ficha Individual - ${student.name}`,
+      onDownload: result.download,
+    });
+  };
 
   const appliedFilterLabel = React.useMemo(() => {
     const parts: string[] = [];
@@ -2377,6 +2524,61 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     }
   };
 
+  const rosterHandlersRef = React.useRef({
+    handleExportFilteredStudentsPDF,
+    handleExportFilteredStudentsExcel,
+    handleQuickReactivate,
+    handleOpenStudentReportPDF,
+    handleOpenFichaMatriculaPDF,
+    handleOpenTermoSaidaAvulsa,
+    handleOpenExtraDayModal,
+    handleOpenSwapModal,
+    handleQuickCancelExtraDay,
+    handleQuickCancelDaySwap,
+    handleOpenTransfer,
+    handleOpenEdit,
+    handleOpenDelete,
+  });
+
+  React.useLayoutEffect(() => {
+    rosterHandlersRef.current = {
+      handleExportFilteredStudentsPDF,
+      handleExportFilteredStudentsExcel,
+      handleQuickReactivate,
+      handleOpenStudentReportPDF,
+      handleOpenFichaMatriculaPDF,
+      handleOpenTermoSaidaAvulsa,
+      handleOpenExtraDayModal,
+      handleOpenSwapModal,
+      handleQuickCancelExtraDay,
+      handleQuickCancelDaySwap,
+      handleOpenTransfer,
+      handleOpenEdit,
+      handleOpenDelete,
+    };
+  });
+
+  const stableOnExportPDF = React.useCallback(() => rosterHandlersRef.current.handleExportFilteredStudentsPDF(), []);
+  const stableOnExportExcel = React.useCallback(() => rosterHandlersRef.current.handleExportFilteredStudentsExcel(), []);
+  const stableOnQuickReactivate = React.useCallback((s: Student) => rosterHandlersRef.current.handleQuickReactivate(s), []);
+  const stableOnOpenStudentReportPDF = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenStudentReportPDF(s), []);
+  const stableOnOpenFichaMatriculaPDF = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenFichaMatriculaPDF(s), []);
+  const stableOnOpenTermoSaidaAvulsa = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenTermoSaidaAvulsa(s), []);
+  const stableOnOpenExtraDayModal = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenExtraDayModal(s), []);
+  const stableOnOpenSwapModal = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenSwapModal(s), []);
+  const stableOnQuickCancelExtraDay = React.useCallback(
+    (s: Student, ex: NonNullable<Student['diasExtrasAvulsos']>[number]) =>
+      rosterHandlersRef.current.handleQuickCancelExtraDay(s, ex),
+    []
+  );
+  const stableOnQuickCancelDaySwap = React.useCallback(
+    (s: Student, sw: DaySwapRecord) => rosterHandlersRef.current.handleQuickCancelDaySwap(s, sw),
+    []
+  );
+  const stableOnOpenTransfer = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenTransfer(s), []);
+  const stableOnOpenEdit = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenEdit(s), []);
+  const stableOnOpenDelete = React.useCallback((s: Student) => rosterHandlersRef.current.handleOpenDelete(s), []);
+
   return (
     <div className="space-y-6 relative">
       {/* Toast de Notificação do Gerenciador de Alunos */}
@@ -2492,7 +2694,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         <form
           onSubmit={handleSingleAdd}
           noValidate
-          className="bg-indigo-50/60 border border-indigo-200 rounded-2xl p-5 space-y-4 animate-in fade-in duration-150"
+          className="relative z-20 bg-indigo-50/60 border border-indigo-200 rounded-2xl p-4 sm:p-5 space-y-4"
         >
           <div className="flex items-center justify-between border-b border-indigo-100 pb-2">
             <h3 className="font-bold text-indigo-900 text-sm flex items-center space-x-2">
@@ -2502,7 +2704,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              className="text-slate-400 hover:text-slate-600 cursor-pointer touch-manipulation p-1"
             >
               <X className="w-4 h-4" />
             </button>
@@ -2525,7 +2727,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="Ex: Gabriel Fernandes"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-indigo-500"
+                className="w-full px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-xl bg-white focus:ring-2 focus:ring-indigo-500 touch-manipulation"
                 required
               />
             </div>
@@ -2538,10 +2740,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 value={newTurma}
                 onChange={(e) => handleNewTurmaChange(e.target.value as TurmaType)}
                 disabled={!isCoordenador && allowedTurmas.length === 1}
-                className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-xl font-medium focus:ring-2 focus:ring-indigo-500 ${
+                className={`relative z-10 w-full px-3 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-xl font-medium focus:ring-2 focus:ring-indigo-500 touch-manipulation ${
                   !isCoordenador && allowedTurmas.length === 1
                     ? 'bg-slate-100 cursor-not-allowed text-slate-600'
-                    : 'bg-white text-slate-800'
+                    : 'bg-white text-slate-800 cursor-pointer'
                 }`}
               >
                 {turmasList.map((t, tIdx) => (
@@ -2915,7 +3117,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <select
                   value={newPlanoContratual}
                   onChange={(e) => handleSelectNewPlano(e.target.value as PlanoContratualType)}
-                  className="w-full px-3 py-2 text-xs font-bold text-slate-800 bg-white border border-emerald-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer"
+                  className="relative z-10 w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs font-bold text-slate-800 bg-white border border-emerald-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer touch-manipulation"
                 >
                   {(() => {
                     const currentYearTabela = getTabelaPlanosPorAno(newAnoLetivo);
@@ -3708,11 +3910,11 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
       {/* Edit Student Modal */}
       {editingStudent && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-4">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/65 p-3 sm:p-4 touch-manipulation">
           <form
             onSubmit={handleEditSave}
             noValidate
-            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[90vh] flex flex-col animate-in fade-in duration-150 overflow-hidden"
+            className="relative z-10 pointer-events-auto bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[90dvh] flex flex-col overflow-hidden"
           >
             {/* Modal Header (Fixed at top) */}
             <div className="flex items-center justify-between border-b border-slate-100 p-4 sm:p-5 shrink-0 bg-white">
@@ -3724,7 +3926,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => handleOpenFichaMatriculaPDF(editingStudent)}
-                  className="px-2.5 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg cursor-pointer flex items-center space-x-1.5 transition-colors shadow-2xs"
+                  className="px-2.5 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-lg cursor-pointer touch-manipulation flex items-center space-x-1.5 transition-colors shadow-2xs"
                   title="Emitir Ficha Cadastral de Matrícula e Termo de Autorização de Saída (PDF)"
                 >
                   <FileText className="w-3.5 h-3.5 text-emerald-600" />
@@ -3738,7 +3940,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     setOriginalStudentForEdit(null);
                     setEditFormError(null);
                   }}
-                  className="text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-50 p-1 rounded-lg hover:bg-slate-100 transition-colors"
+                  className="text-slate-400 hover:text-slate-600 cursor-pointer touch-manipulation disabled:opacity-50 p-1 rounded-lg hover:bg-slate-100 transition-colors"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -3746,7 +3948,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </div>
 
             {/* Modal Scrollable Body */}
-            <div className="flex-1 overflow-y-auto max-h-[75vh] p-4 sm:p-6 space-y-4">
+            <div className="flex-1 overflow-y-auto overscroll-contain [webkit-overflow-scrolling:touch] max-h-[75dvh] p-4 sm:p-6 space-y-4">
               {editFormError && (
                 <div className="p-3 text-xs bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-semibold">
                   ⚠️ {editFormError}
@@ -3764,7 +3966,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                   onChange={(e) =>
                     setEditingStudent({ ...editingStudent, name: e.target.value })
                   }
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl font-bold text-slate-900 focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100"
+                  className="w-full px-3 py-2 text-base sm:text-sm border border-slate-300 rounded-xl font-bold text-slate-900 focus:ring-2 focus:ring-indigo-500 disabled:bg-slate-100 touch-manipulation"
                   required
                 />
               </div>
@@ -3783,10 +3985,10 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                     }));
                   }}
                   disabled={isSavingEdit || (!isCoordenador && allowedTurmas.length === 1 && editingStudent.anoLetivo !== 2027)}
-                  className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-xl font-medium ${
+                  className={`relative z-10 w-full px-3 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-base sm:text-sm border border-slate-300 rounded-xl font-medium touch-manipulation ${
                     !isCoordenador && allowedTurmas.length === 1 && editingStudent.anoLetivo !== 2027
                       ? 'bg-slate-100 cursor-not-allowed text-slate-600'
-                      : 'text-slate-800 bg-white focus:ring-2 focus:ring-indigo-500'
+                      : 'text-slate-800 bg-white focus:ring-2 focus:ring-indigo-500 cursor-pointer'
                   }`}
                 >
                   {editTurmasList.map((t, tIdx) => (
@@ -4359,7 +4561,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                       value={editingStudent.planoContratual || 'Integral Semana (18:30h)'}
                       onChange={(e) => handleSelectEditPlano(e.target.value as PlanoContratualType)}
                       disabled={isSavingEdit}
-                      className="w-full px-3 py-2 text-xs font-bold text-slate-800 bg-white border border-emerald-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer"
+                      className="relative z-10 w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs font-bold text-slate-800 bg-white border border-emerald-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none cursor-pointer touch-manipulation"
                     >
                       {(() => {
                         const editTabela = getTabelaPlanosPorAno(editingStudent.anoLetivo);
@@ -4856,11 +5058,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedAnoLetivo(2026);
-                  setOriginFilter('todos');
-                }}
-                className={`px-3.5 py-1 text-xs font-extrabold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                onClick={() => handleSelectAnoLetivoFilter(2026)}
+                className={`px-3.5 py-1 text-xs font-extrabold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                   selectedAnoLetivo === 2026
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -4877,11 +5076,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedAnoLetivo(2027);
-                  setOriginFilter('todos');
-                }}
-                className={`px-3.5 py-1 text-xs font-extrabold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                onClick={() => handleSelectAnoLetivoFilter(2027)}
+                className={`px-3.5 py-1 text-xs font-extrabold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                   selectedAnoLetivo === 2027
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -4904,8 +5100,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             <div className="inline-flex flex-wrap p-1 bg-slate-100 rounded-xl border border-slate-200">
               <button
                 type="button"
-                onClick={() => setStatusFilter('ativos')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                onClick={() => handleSelectStatusFilter('ativos')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                   statusFilter === 'ativos'
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -4916,8 +5112,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setStatusFilter('inativos')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                onClick={() => handleSelectStatusFilter('inativos')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                   statusFilter === 'inativos'
                     ? 'bg-slate-800 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -4928,8 +5124,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setStatusFilter('todos')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                onClick={() => handleSelectStatusFilter('todos')}
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                   statusFilter === 'todos'
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -5091,8 +5287,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               <div className="inline-flex flex-wrap p-1 bg-slate-100 rounded-xl border border-slate-200 gap-1">
                 <button
                   type="button"
-                  onClick={() => setOriginFilter('todos')}
-                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                  onClick={() => handleSelectOriginFilter('todos')}
+                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                     originFilter === 'todos'
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -5103,8 +5299,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setOriginFilter('rematriculados')}
-                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                  onClick={() => handleSelectOriginFilter('rematriculados')}
+                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                     originFilter === 'rematriculados'
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -5117,8 +5313,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setOriginFilter('novos')}
-                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center space-x-1.5 ${
+                  onClick={() => handleSelectOriginFilter('novos')}
+                  className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1.5 ${
                     originFilter === 'novos'
                       ? 'bg-purple-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -5133,8 +5329,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <div className="flex items-center gap-1 pl-1 border-l border-slate-300/80">
                   <button
                     type="button"
-                    onClick={() => setOriginFilter('novos_mini')}
-                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md transition-all cursor-pointer flex items-center space-x-1 ${
+                    onClick={() => handleSelectOriginFilter('novos_mini')}
+                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1 ${
                       originFilter === 'novos_mini'
                         ? 'bg-sky-600 text-white shadow-xs'
                         : 'text-sky-700 bg-sky-50 hover:bg-sky-100 border border-sky-200'
@@ -5147,8 +5343,8 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => setOriginFilter('novos_outros')}
-                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md transition-all cursor-pointer flex items-center space-x-1 ${
+                    onClick={() => handleSelectOriginFilter('novos_outros')}
+                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded-md transition-colors cursor-pointer touch-manipulation select-none flex items-center space-x-1 ${
                       originFilter === 'novos_outros'
                         ? 'bg-violet-600 text-white shadow-xs'
                         : 'text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200'
@@ -5225,7 +5421,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               <button
                 type="button"
                 onClick={() => scrollTurmasBar('left')}
-                className="p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-200/80 rounded-lg border border-slate-200 transition-all cursor-pointer shadow-2xs"
+                className="p-1.5 sm:p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-200/80 rounded-lg border border-slate-200 transition-colors cursor-pointer touch-manipulation shadow-2xs"
                 title="Rolar turmas para a esquerda"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -5233,7 +5429,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               <button
                 type="button"
                 onClick={() => scrollTurmasBar('right')}
-                className="p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-200/80 rounded-lg border border-slate-200 transition-all cursor-pointer shadow-2xs"
+                className="p-1.5 sm:p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-200/80 rounded-lg border border-slate-200 transition-colors cursor-pointer touch-manipulation shadow-2xs"
                 title="Rolar turmas para a direita"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -5243,13 +5439,13 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
           <div
             ref={turmasScrollRef}
-            className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1 pt-0.5 no-scrollbar overscroll-x-contain scroll-smooth w-full"
+            className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1 pt-0.5 no-scrollbar overscroll-x-contain touch-pan-x [webkit-overflow-scrolling:touch] select-none w-full"
           >
             {(isCoordenador || turmasList.length > 1) && (
               <button
                 type="button"
-                onClick={() => setSelectedTurma('TODAS')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center space-x-2 border ${
+                onClick={() => handleSelectTurmaFilter('TODAS')}
+                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer touch-manipulation select-none whitespace-nowrap shrink-0 flex items-center space-x-2 border ${
                   selectedTurma === 'TODAS'
                     ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm ring-2 ring-indigo-500/20'
                     : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:border-slate-300'
@@ -5268,15 +5464,13 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
 
             {turmasList.map((t, tIdx) => {
               const isSelected = selectedTurma === t;
-              const count = studentsForSelectedYear.filter(
-                (s) => getEffectiveStudentStatus(s) === 'ativo' && s.turma === t
-              ).length;
+              const count = turmaActiveCounts.get(t) || 0;
               return (
                 <button
                   key={`${t}-${tIdx}`}
                   type="button"
-                  onClick={() => setSelectedTurma(t)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center space-x-2 border ${
+                  onClick={() => handleSelectTurmaFilter(t as TurmaType)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-colors cursor-pointer touch-manipulation select-none whitespace-nowrap shrink-0 flex items-center space-x-2 border ${
                     isSelected
                       ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm ring-2 ring-indigo-500/20'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:border-slate-300'
@@ -5303,20 +5497,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </label>
             <select
               value={selectedTurma}
-              onChange={(e) => setSelectedTurma(e.target.value as TurmaType | 'TODAS')}
-              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white text-slate-800 font-medium"
+              onChange={(e) => handleSelectTurmaFilter(e.target.value as TurmaType | 'TODAS')}
+              className="relative z-10 w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs border border-slate-300 rounded-xl bg-white text-slate-800 font-medium touch-manipulation cursor-pointer"
             >
               {(isCoordenador || turmasList.length > 1) && (
                 <option value="TODAS">
                   {isCoordenador
                     ? `Todas as Turmas (${totalAtivosCount} Alunos Ativos)`
-                    : `Todas Minhas Turmas (${studentsForSelectedYear.filter((s) => (s.status || s.statusMatricula || 'ativo') === 'ativo' && allowedTurmas.includes(s.turma)).length} Alunos Ativos)`}
+                    : `Todas Minhas Turmas (${allowedTurmasActiveCount} Alunos Ativos)`}
                 </option>
               )}
               {turmasList.map((t, tIdx) => {
-                const count = studentsForSelectedYear.filter(
-                  (s) => (s.status || s.statusMatricula || 'ativo') === 'ativo' && s.turma === t
-                ).length;
+                const count = turmaActiveCounts.get(t) || 0;
                 return (
                   <option key={`${t}-${tIdx}`} value={t}>
                     {t} ({count} {count === 1 ? 'aluno' : 'alunos'})
@@ -5326,12 +5518,13 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </select>
             {selectedTurma !== 'TODAS' && (
               <button
+                type="button"
                 onClick={() => {
                   setTurmaToDelete(selectedTurma);
                   const remaining = turmasList.filter((t) => t !== selectedTurma);
                   if (remaining.length > 0) setReassignTargetTurma(remaining[0]);
                 }}
-                className="mt-1.5 text-[11px] font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-lg border border-rose-200 transition-all cursor-pointer inline-flex items-center space-x-1"
+                className="mt-1.5 text-[11px] font-bold text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-lg border border-rose-200 transition-colors cursor-pointer touch-manipulation inline-flex items-center space-x-1"
                 title={`Excluir a turma ${selectedTurma}`}
               >
                 <Trash2 className="w-3.5 h-3.5 text-rose-500" />
@@ -5346,17 +5539,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
             </label>
             <select
               value={selectedActivity}
-              onChange={(e) => setSelectedActivity(e.target.value as ActivityType | 'TODAS')}
-              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white text-slate-800 font-medium"
+              onChange={(e) => handleSelectActivityFilter(e.target.value as ActivityType | 'TODAS')}
+              className="relative z-10 w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs border border-slate-300 rounded-xl bg-white text-slate-800 font-medium touch-manipulation cursor-pointer"
             >
               <option value="TODAS">Todas as Atividades ({totalAtivosCount} alunos)</option>
               {extracurricularRollCallActivities.map((a) => {
-                const count = studentsForSelectedYear.filter(
-                  (s) =>
-                    (s.status || s.statusMatricula || 'ativo') === 'ativo' &&
-                    ((s.activities || []).includes(a.id) ||
-                      (a.id === 'Reforço' && (s.modalidadesEspeciais || []).includes('Reforço')))
-                ).length;
+                const count = activityActiveCounts.get(a.id) || 0;
                 return (
                   <option key={a.id} value={a.id}>
                     {a.name || a.id} ({count} {count === 1 ? 'aluno' : 'alunos'})
@@ -5371,14 +5559,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
               Buscar Aluno:
             </label>
             <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3 sm:top-2.5 pointer-events-none" />
               <input
                 id="input-search-students"
                 type="text"
                 placeholder="Digite o nome..."
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-slate-800"
+                onChange={(e) => handleSearchTermChange(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 min-h-[42px] sm:min-h-0 text-base sm:text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 text-slate-800 touch-manipulation"
               />
             </div>
           </div>
@@ -5418,438 +5606,33 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
-        <div className="px-5 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center space-x-2">
-            <Users className="w-5 h-5 text-indigo-400" />
-            <h3 className="font-bold text-sm md:text-base">
-              Relação de Alunos Cadastrados
-            </h3>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold bg-indigo-950 text-indigo-300 border border-indigo-800 px-3 py-1 rounded-full">
-              {filteredStudents.length} de {studentsForSelectedYear.length} alunos (Exercício {selectedAnoLetivo})
-            </span>
-            <button
-              type="button"
-              onClick={handleExportFilteredStudentsPDF}
-              disabled={filteredStudents.length === 0}
-              className="px-2.5 py-1 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/40 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs"
-              title="Exportar a lista filtrada atual em PDF consolidado"
-            >
-              📄 Exportar Lista PDF
-            </button>
-            <button
-              type="button"
-              onClick={handleExportFilteredStudentsExcel}
-              disabled={filteredStudents.length === 0}
-              className="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/40 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-2xs"
-              title="Exportar a lista filtrada atual em planilha Excel (.xlsx)"
-            >
-              📊 Exportar Excel
-            </button>
-          </div>
-        </div>
-
-        {filteredStudents.length === 0 ? (
-          <div className="p-12 text-center text-slate-500 space-y-2">
-            <Users className="w-10 h-10 text-slate-300 mx-auto" />
-            <p className="font-semibold text-slate-700">Nenhum aluno encontrado para estes filtros.</p>
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-100">
-            {filteredStudents.map((student) => {
-              const stStatus = getEffectiveStudentStatus(student);
-              const isInactive = stStatus === 'inativo';
-              const isCancelled = stStatus === 'cancelado';
-
-              return (
-                <div
-                  key={student.id}
-                  className={`p-4 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-                    isCancelled
-                      ? 'bg-rose-50/40 hover:bg-rose-50/70'
-                      : isInactive
-                      ? 'bg-slate-50/60 hover:bg-slate-100/70'
-                      : 'hover:bg-slate-50/80'
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`font-bold text-sm md:text-base ${isCancelled ? 'text-slate-600 line-through' : 'text-slate-900'}`}>
-                        {student.name}
-                      </span>
-                      <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-md">
-                        {student.turma}
-                      </span>
-                      {student.matricula && !student.matricula.startsWith('st-') && (
-                        <span
-                          className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
-                          title={`Código de Matrícula / RA: ${student.matricula}`}
-                        >
-                          RA: {student.matricula}
-                        </span>
-                      )}
-
-                      {/* Badge de Origem 2027: Rematriculado vs Novo Aluno */}
-                      {selectedAnoLetivo === 2027 && (
-                        isStudentRematriculadoFrom2026(student) ? (
-                          <span
-                            className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                            title="Rematriculado: aluno com histórico cadastral confirmado em 2026"
-                          >
-                            <RotateCcw className="w-3 h-3 text-emerald-600 shrink-0" />
-                            <span>Rematriculado</span>
-                          </span>
-                        ) : isTurmaMiniMaternal(student.turma) ? (
-                          <span
-                            className="text-[10px] font-bold text-sky-800 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                            title="Novo Aluno: ingresso na turma de entrada (Mini Maternal 100% nova)"
-                          >
-                            <Sparkles className="w-3 h-3 text-sky-600 shrink-0" />
-                            <span>Novo • Mini Maternal</span>
-                          </span>
-                        ) : (
-                          <span
-                            className="text-[10px] font-bold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                            title="Novo Aluno: captação de vaga para turmas do Maternal ao 6º Ano"
-                          >
-                            <UserPlus className="w-3 h-3 text-purple-600 shrink-0" />
-                            <span>Novo Aluno</span>
-                          </span>
-                        )
-                      )}
-
-                      {/* Contract Type Badge */}
-                      {student.tipoContrato === 'avulso' ? (
-                        <span
-                          className="text-[10.5px] font-bold text-amber-900 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                          title={`Contrato Avulso / Temporário: ${student.dataInicioContrato ? formatDateBR(student.dataInicioContrato) : ''} até ${student.dataTerminoContrato ? formatDateBR(student.dataTerminoContrato) : ''}`}
-                        >
-                          <Calendar className="w-3 h-3 text-amber-600 shrink-0" />
-                          <span>
-                            Avulso ({student.dataInicioContrato ? formatDateBR(student.dataInicioContrato) : ''} a {student.dataTerminoContrato ? formatDateBR(student.dataTerminoContrato) : ''})
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-[10px] font-medium text-slate-500 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
-                          Regular
-                        </span>
-                      )}
-
-                      {/* Modalidade Paralela Reforço Badge */}
-                      {(student.modalidadesEspeciais || student.specialties || []).includes('Reforço') && (
-                        <span
-                          className="text-[10.5px] font-black text-amber-950 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                          title="Aluno matriculado na modalidade paralela de Reforço Escolar"
-                        >
-                          <BookMarked className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                          <span>Reforço Escolar</span>
-                          {(student.reforcoStartDate || student.reforcoEndDate) && (
-                            <span className="text-[9.5px] font-semibold text-amber-800 ml-1">
-                              ({student.reforcoStartDate ? formatDateBR(student.reforcoStartDate) : '...'} a {student.reforcoEndDate ? formatDateBR(student.reforcoEndDate) : '...'})
-                            </span>
-                          )}
-                        </span>
-                      )}
-                      
-                      {/* Status Badges */}
-                      {stStatus === 'ativo' && (
-                        <span className="text-[10.5px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md flex items-center space-x-1">
-                          <UserCheck className="w-3 h-3 text-emerald-600 shrink-0" />
-                          <span>Ativo</span>
-                        </span>
-                      )}
-                      {isInactive && (
-                        <span className="text-[10.5px] font-bold text-slate-700 bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-md flex items-center space-x-1" title={student.inactivationReason ? `Motivo: ${student.inactivationReason}` : undefined}>
-                          <UserX className="w-3 h-3 text-slate-500 shrink-0" />
-                          <span>Inativo {student.inactivationDate ? `(desde ${formatDateBR(student.inactivationDate)})` : ''}</span>
-                        </span>
-                      )}
-                      {isCancelled && (
-                        <span className="text-[10.5px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md flex items-center space-x-1" title={student.inactivationReason ? `Motivo: ${student.inactivationReason}` : undefined}>
-                          <UserX className="w-3 h-3 text-rose-600 shrink-0" />
-                          <span>Cancelado {student.inactivationDate ? `(desde ${formatDateBR(student.inactivationDate)})` : ''}</span>
-                        </span>
-                      )}
-
-                      <span
-                        className={`text-[10.5px] font-bold px-2 py-0.5 rounded-md border flex items-center space-x-1 ${
-                          student.diasFrequencia && student.diasFrequencia.length < 5
-                            ? 'bg-amber-50 text-amber-800 border-amber-200'
-                            : 'bg-slate-100 text-slate-600 border-slate-200'
-                        }`}
-                        title={`Dias de Frequência: ${formatDiasFrequencia(student.diasFrequencia)}`}
-                      >
-                        <CalendarDays className="w-3 h-3 shrink-0" />
-                        <span>{formatDiasFrequencia(student.diasFrequencia)}</span>
-                      </span>
-
-                      {/* Badges de Dias Extras Avulsos ativos */}
-                      {(student.diasExtrasAvulsos || [])
-                        .filter((ex) => ex && ex.status !== 'cancelado')
-                        .map((ex) => (
-                          <span
-                            key={ex.id}
-                            className="text-[10.5px] font-bold px-2 py-0.5 rounded-md border bg-orange-50 text-orange-900 border-orange-300 flex items-center space-x-1 shadow-2xs"
-                            title={`Dia Extra Avulso • Saída ${ex.horarioSaida} • ${formatCurrencyBR(ex.valorDiaria)}${ex.observacao ? ` • ${ex.observacao}` : ''}`}
-                          >
-                            <Sparkles className="w-3 h-3 text-orange-600 shrink-0" />
-                            <span>
-                              Dia Extra: {formatDateBR(ex.date)} ({formatHorarioSaida(ex.horarioSaida)})
-                            </span>
-                            {userCanManageStudents && (
-                              <button
-                                type="button"
-                                onClick={() => handleQuickCancelExtraDay(student, ex)}
-                                className="ml-1 text-orange-700 hover:text-rose-700 cursor-pointer"
-                                title="Cancelar este Dia Extra Avulso"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            )}
-                          </span>
-                        ))}
-
-                      {/* Badges de Trocas / Permutas Pontuais de Dia ativas */}
-                      {(student.trocasDias || [])
-                        .filter((sw) => sw && sw.status !== 'cancelado')
-                        .map((sw) => (
-                          <span
-                            key={sw.id}
-                            className="text-[10.5px] font-bold px-2 py-0.5 rounded-md border bg-sky-50 text-sky-900 border-sky-300 flex items-center space-x-1 shadow-2xs"
-                            title={`Troca de Dia (sem custo extra) • Substitui ${formatDateBR(sw.dataOrigem)} por ${formatDateBR(sw.dataDestino)} • Saída ${sw.horarioSaida}${sw.observacao ? ` • ${sw.observacao}` : ''}`}
-                          >
-                            <RefreshCw className="w-3 h-3 text-sky-600 shrink-0" />
-                            <span>
-                              🔄 {formatDateBR(sw.dataOrigem).slice(0, 5)} → {formatDateBR(sw.dataDestino).slice(0, 5)} ({formatHorarioSaida(sw.horarioSaida)})
-                            </span>
-                            {userCanManageStudents && (
-                              <button
-                                type="button"
-                                onClick={() => handleQuickCancelDaySwap(student, sw)}
-                                className="ml-1 text-sky-700 hover:text-rose-700 cursor-pointer"
-                                title="Cancelar esta Troca de Dia"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            )}
-                          </span>
-                        ))}
-
-                      {/* Departure Times Badges */}
-                      {student.horariosSaida && Object.keys(student.horariosSaida).length > 0 && (() => {
-                        const entries = (['segunda', 'terca', 'quarta', 'quinta', 'sexta'] as DayOfWeek[])
-                          .filter((d) => student.horariosSaida?.[d])
-                          .map((d) => ({ day: d, time: student.horariosSaida![d]! }));
-                        if (entries.length === 0) return null;
-                        const uniqueTimes = Array.from(new Set(entries.map((e) => e.time)));
-                        return (
-                          <span
-                            className="text-[10.5px] font-bold px-2 py-0.5 rounded-md border flex items-center space-x-1 bg-indigo-50 text-indigo-800 border-indigo-200 shadow-2xs"
-                            title={entries.map((e) => `${e.day}: ${formatHorarioSaida(e.time)}`).join(' | ')}
-                          >
-                            <Clock className="w-3 h-3 text-indigo-600 shrink-0" />
-                            <span>
-                              {uniqueTimes.length === 1
-                                ? `Saída às ${formatHorarioSaida(uniqueTimes[0])}`
-                                : `Saídas: ${entries.map((e) => `${e.day.slice(0, 3)} ${formatHorarioSaida(e.time)}`).join(', ')}`}
-                            </span>
-                          </span>
-                        );
-                      })()}
-
-                      {/* Selo/Chip de Logística de Deslocamento / Saída */}
-                      {student.tipoSaida === 'TRANSPORTE_ESCOLAR' ? (
-                        <span
-                          className="text-[10.5px] font-black text-amber-950 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                          title={`Transporte Escolar: Condutor(a) ${student.nomeCondutor || 'Van'}`}
-                        >
-                          <span>🚌 Transp: {student.nomeCondutor || 'Escolar'}</span>
-                        </span>
-                      ) : (
-                        <span
-                          className="text-[10.5px] font-medium text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md flex items-center space-x-1"
-                          title="Saída acompanhada pelos pais ou responsáveis"
-                        >
-                          <span>🚗 Pais</span>
-                        </span>
-                      )}
-
-                      {/* Selo/Chip do Plano Contratual e Mensalidade Final */}
-                      {(() => {
-                        const studentYear = student.anoLetivo || selectedAnoLetivo;
-                        const tabela = getTabelaPlanosPorAno(studentYear);
-                        const plano = student.planoContratual || 'Integral Semana (18:30h)';
-                        const defaultBase = tabela[plano]?.valorBase || (studentYear === 2027 ? 1250 : 1120);
-                        const horario = student.horarioPermanenciaLimite || tabela[plano]?.horarioPadrao || '18:30h';
-                        const valorFinal =
-                          student.valorMensalidadeFinal !== undefined
-                            ? student.valorMensalidadeFinal
-                            : student.valorPlanoBase !== undefined
-                            ? Math.max(0, student.valorPlanoBase - (student.descontoBolsa || 0))
-                            : defaultBase;
-                        return (
-                          <span
-                            className="text-[10.5px] font-bold text-emerald-900 bg-emerald-50 border border-emerald-300 px-2 py-0.5 rounded-md flex items-center space-x-1 shadow-2xs"
-                            title={`Plano: ${plano} (${studentYear}) | Horário: ${horario} | Mensalidade: ${formatCurrencyBR(valorFinal)}`}
-                          >
-                            <BadgeDollarSign className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>{plano}: <strong>{formatCurrencyBR(valorFinal)}</strong></span>
-                          </span>
-                        );
-                      })()}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      {(() => {
-                        const cleanedStudentActs = (
-                          Array.isArray(student.activities) ? student.activities : []
-                        ).filter((act) => !REMOVED_CATEGORY_NAMES.has(act));
-                        const baseActs =
-                          cleanedStudentActs.length > 0
-                            ? cleanedStudentActs
-                            : ['Rotina'];
-                        const hasReforcoSpecial =
-                          (student.modalidadesEspeciais || student.specialties || []).includes('Reforço') &&
-                          !baseActs.includes('Reforço');
-                        const displayActs = hasReforcoSpecial ? [...baseActs, 'Reforço'] : baseActs;
-                        return displayActs.map((act) => {
-                          const actMeta = activityMap.get(act);
-                          return (
-                            <ActivityBadge
-                              key={act}
-                              activity={act}
-                              iconName={actMeta?.icon}
-                              customIconUrl={actMeta?.customIconUrl}
-                              customEquipment={actMeta?.defaultEquipment}
-                              size="sm"
-                            />
-                          );
-                        });
-                      })()}
-                      {student.inactivationReason && (
-                        <span className="text-[11px] text-slate-500 italic bg-white px-2 py-0.5 rounded border border-slate-200">
-                          Motivo: {student.inactivationReason}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 self-end md:self-center">
-                    {(isInactive || isCancelled) && userCanManageStudents && (
-                      <button
-                        onClick={() => handleQuickReactivate(student)}
-                        className="p-2 rounded-lg text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-all cursor-pointer flex items-center space-x-1 text-xs font-bold"
-                        title="Reativar matrícula do aluno no sistema"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Reativar Aluno</span>
-                      </button>
-                    )}
-
-                    <button
-                      onClick={() => {
-                        const result = generateStudentPDFReport(student, currentWeek, records);
-                        setPdfPreviewState({
-                          isOpen: true,
-                          doc: result.doc,
-                          dataUrl: result.dataUrl || result.dataUri,
-                          blobUrl: result.blobUrl,
-                          filename: result.filename,
-                          title: `Ficha Individual - ${student.name}`,
-                          onDownload: result.download,
-                        });
-                      }}
-                      className="p-2 rounded-lg text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-all cursor-pointer flex items-center space-x-1 text-xs font-semibold"
-                      title="Visualizar e baixar relatório de frequência em PDF deste aluno"
-                    >
-                      <Download className="w-3.5 h-3.5 text-blue-600" />
-                      <span className="hidden sm:inline">Relatório PDF</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleOpenFichaMatriculaPDF(student)}
-                      className="p-2 rounded-lg text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition-all cursor-pointer flex items-center space-x-1 text-xs font-semibold"
-                      title="Emitir Ficha Cadastral de Matrícula (PDF)"
-                    >
-                      <FileText className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>📄 Ficha de Matrícula (PDF)</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleOpenTermoSaidaAvulsa(student)}
-                      className="p-2 rounded-lg text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 transition-all cursor-pointer flex items-center space-x-1 text-xs font-bold shadow-2xs"
-                      title="Emitir Termo de Liberação Excepcional / Ficha de Saída de Balcão (PDF)"
-                    >
-                      <Car className="w-3.5 h-3.5 text-amber-600" />
-                      <span>🚗 Termo de Saída Avulsa</span>
-                    </button>
-
-                    {stStatus === 'ativo' &&
-                      (student.tipoContrato || 'regular') !== 'avulso' &&
-                      Array.isArray(student.diasFrequencia) &&
-                      student.diasFrequencia.length > 0 &&
-                      student.diasFrequencia.length < 5 && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenExtraDayModal(student)}
-                            className="p-2 rounded-lg text-orange-950 bg-orange-50 hover:bg-orange-100 border border-orange-300 transition-all cursor-pointer flex items-center space-x-1 text-xs font-bold shadow-2xs"
-                            title="Registrar Dia Extra Avulso pontual sem alterar o plano mensal ou grade fixa"
-                          >
-                            <CalendarDays className="w-3.5 h-3.5 text-orange-600" />
-                            <span>+ Dia Extra Avulso</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleOpenSwapModal(student)}
-                            className="p-2 rounded-lg text-sky-950 bg-sky-50 hover:bg-sky-100 border border-sky-300 transition-all cursor-pointer flex items-center space-x-1 text-xs font-bold shadow-2xs"
-                            title="Permutar pontualmente um dia da grade contratada por outro dia útil sem cobrança adicional"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5 text-sky-600" />
-                            <span>🔄 Trocar Dia</span>
-                          </button>
-                        </>
-                      )}
-
-                    {userCanManageStudents && (
-                      <>
-                        <button
-                          onClick={() => handleOpenTransfer(student)}
-                          className="p-2 rounded-lg text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-all cursor-pointer flex items-center space-x-1 text-xs font-semibold"
-                          title="Mudar aluno para outra turma (preserva todo o histórico)"
-                        >
-                          <ArrowRightLeft className="w-3.5 h-3.5 text-amber-600" />
-                          <span>Mudar Turma</span>
-                        </button>
-
-                        <button
-                          onClick={() => handleOpenEdit(student)}
-                          className="p-2 rounded-lg text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 border border-slate-200 transition-all cursor-pointer flex items-center space-x-1 text-xs font-semibold"
-                          title="Editar aluno e atividades"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Editar</span>
-                        </button>
-
-                        <button
-                          onClick={() => handleOpenDelete(student)}
-                          className="p-2 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 transition-all cursor-pointer"
-                          title="Excluir aluno"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      <StudentRosterSection
+        visibleStudents={visibleStudents}
+        totalFilteredCount={filteredStudents.length}
+        totalYearCount={studentsForSelectedYear.length}
+        selectedAnoLetivo={selectedAnoLetivo}
+        isFilterPending={isFilterPending}
+        pageSize={STUDENTS_PAGE_SIZE}
+        userCanManageStudents={userCanManageStudents}
+        activityMap={activityMap}
+        rematriculated2026Ids={rematriculated2026Ids}
+        getEffectiveStudentStatus={getEffectiveStudentStatus}
+        isTurmaMiniMaternal={isTurmaMiniMaternal}
+        onLoadMore={handleLoadMoreStudents}
+        onExportPDF={stableOnExportPDF}
+        onExportExcel={stableOnExportExcel}
+        onQuickReactivate={stableOnQuickReactivate}
+        onOpenStudentReportPDF={stableOnOpenStudentReportPDF}
+        onOpenFichaMatriculaPDF={stableOnOpenFichaMatriculaPDF}
+        onOpenTermoSaidaAvulsa={stableOnOpenTermoSaidaAvulsa}
+        onOpenExtraDayModal={stableOnOpenExtraDayModal}
+        onOpenSwapModal={stableOnOpenSwapModal}
+        onQuickCancelExtraDay={stableOnQuickCancelExtraDay}
+        onQuickCancelDaySwap={stableOnQuickCancelDaySwap}
+        onOpenTransfer={stableOnOpenTransfer}
+        onOpenEdit={stableOnOpenEdit}
+        onOpenDelete={stableOnOpenDelete}
+      />
 
       {/* Delete Confirmation Modal */}
       {/* Transfer Student Modal */}
