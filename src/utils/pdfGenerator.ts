@@ -1782,22 +1782,22 @@ export function drawSingleTimecardPage(
   const userCargo = user?.cargoLabel || closingRecord?.userCargo || 'Estagiária / Monitora';
   const companyName = user?.company || closingRecord?.companyName || companyNameProp || 'GADAL - Gestão e Apoio';
 
-  // 1. Compact Header (8mm margin) - Height: 21mm
+  // 1. Compact Header (8mm margin) - Height: 21mm (sem duplicar Colaborador(a) / Competência)
   drawCompactOfficialHeader(
     doc,
     'ESPELHO DE PONTO',
-    '',
-    [`Colaborador(a): ${userName}`, `Competência: ${monthName}/${year}`],
+    'Folha de Frequência e Fechamento Mensal',
+    [],
     'portrait',
     8
   );
 
-  let startY = 22.5;
+  let startY = 22.0;
 
-  // 2. Collaborator & Contract Details Card (Height: 11.8mm, Width: 194mm with 8mm margins)
+  // 2. Collaborator & Contract Details Card (Height: 10.6mm, Width: 194mm with 8mm margins)
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
-  doc.roundedRect(8, startY, 194, 11.8, 1.5, 1.5, 'FD');
+  doc.roundedRect(8, startY, 194, 10.6, 1.5, 1.5, 'FD');
 
   const statusSuffix = user?.status === 'DESLIGADO'
     ? ` [DESLIGADO(A)${user?.dataDesligamento ? ` EM ${formatDateBR(user.dataDesligamento)}` : ''}]`
@@ -1806,11 +1806,11 @@ export function drawSingleTimecardPage(
     : '';
 
   doc.setTextColor(15, 23, 42);
-  doc.setFontSize(9.2);
+  doc.setFontSize(8.8);
   doc.setFont('helvetica', 'bold');
-  doc.text(`Colaborador(a): ${userName.toUpperCase()} (${userCargo})${statusSuffix}   |   Competência: ${monthName}/${year}`, 11, startY + 4.6);
+  doc.text(`Colaborador(a): ${userName.toUpperCase()} (${userCargo})${statusSuffix}   |   Competência: ${monthName}/${year}`, 11, startY + 4.1);
 
-  doc.setFontSize(7.6);
+  doc.setFontSize(7.3);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(71, 85, 105);
   const effectiveStartDate = (user?.startDate || user?.dataAdmissao || '').trim();
@@ -1821,42 +1821,80 @@ export function drawSingleTimecardPage(
       closingRecord?.isClosed ? 'FECHADO / PAGO' : 'ABERTO'
     }`,
     11,
-    startY + 9.2
+    startY + 8.3
   );
 
-  startY += 13.2;
+  startY += 12.1;
 
   if (financials.isFullMonthBeforeStartDate && effectiveStartDateBR) {
     doc.setFillColor(241, 245, 249);
     doc.setDrawColor(203, 213, 225);
-    doc.roundedRect(8, startY - 1.0, 194, 6.0, 1, 1, 'FD');
-    doc.setFontSize(7.4);
+    doc.roundedRect(8, startY - 0.5, 194, 5.2, 1, 1, 'FD');
+    doc.setFontSize(7.0);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(71, 85, 105);
     doc.text(
       `Colaborador iniciou em ${effectiveStartDateBR} — sem registros exigidos neste mês.`,
       105,
-      startY + 2.8,
+      startY + 2.9,
       { align: 'center' }
     );
-    startY += 6.5;
+    startY += 5.8;
   } else if (financials.isProportionalStartMonth && effectiveStartDateBR && financials.eligibleCalendarDays && financials.totalDaysInMonth) {
     doc.setFillColor(238, 242, 255);
     doc.setDrawColor(199, 210, 254);
-    doc.roundedRect(8, startY - 1.0, 194, 5.5, 1, 1, 'FD');
-    doc.setFontSize(7.2);
+    doc.roundedRect(8, startY - 0.5, 194, 5.0, 1, 1, 'FD');
+    doc.setFontSize(6.9);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(67, 56, 202);
     doc.text(
       `Proporcional: ${financials.eligibleCalendarDays}/${financials.totalDaysInMonth} dias (Início ${effectiveStartDateBR}) • Base Integral ${formatCurrencyBR(financials.fullBaseSalary ?? financials.baseSalary)}`,
       105,
-      startY + 2.6,
+      startY + 2.7,
       { align: 'center' }
     );
-    startY += 6.0;
+    startY += 5.6;
   }
 
-  // 3. Financial & Performance Summary Metrics (Height: 10.2mm, 6 cards fitting 194mm width)
+  // Contagem correta de feriados/recessos úteis exibidos no espelho (mesmo sem PontoRecord gravado)
+  const gridHolidayRecessCount = monthDaysGrid.reduce((acc, item) => {
+    const status = item.record?.status || item.defaultStatus || 'normal';
+    const isBeforeAdm =
+      Boolean(effectiveStartDate && item.dateStr < effectiveStartDate) ||
+      status === 'pre_admissao' ||
+      status === 'nao_admitido';
+    if (isBeforeAdm) return acc;
+
+    const isWeekendDay = Boolean(
+      item.isWk ||
+      item.isWeekend ||
+      item.isSat ||
+      item.isSun ||
+      status === 'sabado' ||
+      status === 'domingo'
+    );
+    if (isWeekendDay) return acc;
+
+    const hasPunches = Boolean(
+      item.record?.entry1 ||
+      item.record?.entry2 ||
+      item.record?.exit1 ||
+      item.record?.exit2
+    );
+    if (hasPunches) return acc;
+
+    const isHolidayOrRecessDay =
+      status === 'feriado' ||
+      status === 'recesso' ||
+      Boolean(item.holidayItem);
+    return isHolidayOrRecessDay ? acc + 1 : acc;
+  }, 0);
+  const displayHolidaysRecessDays = Math.max(
+    (financials.paidHolidaysCount || 0) + (financials.paidRecessDaysCount || 0),
+    gridHolidayRecessCount
+  );
+
+  // 3. Financial & Performance Summary Metrics (Height: 9.6mm, 6 cards fitting 194mm width)
   const metrics = [
     {
       label: financials.isProportionalStartMonth && financials.eligibleCalendarDays && financials.totalDaysInMonth
@@ -1867,7 +1905,7 @@ export function drawSingleTimecardPage(
     },
     {
       label: 'Feriados/Recessos',
-      value: `${financials.paidHolidaysCount + financials.paidRecessDaysCount} dias`,
+      value: `${displayHolidaysRecessDays} ${displayHolidaysRecessDays === 1 ? 'dia' : 'dias'}`,
       color: [22, 163, 74] as [number, number, number],
     },
     {
@@ -1891,9 +1929,9 @@ export function drawSingleTimecardPage(
       color: [16, 185, 129] as [number, number, number],
     },
   ];
-  drawMetricBoxes(doc, 8, startY, 29.8, 10.2, 2.8, metrics);
+  drawMetricBoxes(doc, 8, startY, 29.8, 9.6, 2.8, metrics);
 
-  startY += 12.0;
+  startY += 11.4;
 
   // Check if target user has a continuous 6h shift
   const isContinuous = isContinuousShift(
@@ -1901,14 +1939,38 @@ export function drawSingleTimecardPage(
     contractSchedule
   );
 
-  // 4. Timesheet Table Data (Expanded row height for full A4 page presence)
+  const cleanSingleLine = (value?: string | null): string => {
+    const cleaned = String(value ?? '-')
+      .replace(/\s*\r?\n\s*/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    return cleaned || '-';
+  };
+
+  // 4. Timesheet Table Data (compact single-line rows so all 31 days fit strictly on Page 1)
   const tableData = monthDaysGrid.map((item) => {
     const rec = item.record;
     const status = rec?.status || item.defaultStatus || 'normal';
-    const holidayName = item.holidayItem?.name || item.holidayRecessName || '';
+    const holidayName = cleanSingleLine(item.holidayItem?.name || item.holidayRecessName || '');
+    const holidayLabel = holidayName === '-' ? '' : holidayName;
     const hasPunches = Boolean(rec?.entry1 || rec?.entry2 || rec?.exit1 || rec?.exit2);
-    const isDiaDescanso = item.isWk || Boolean(item.holidayItem) || status === 'sabado' || status === 'domingo' || status === 'feriado' || status === 'recesso';
-    const isBeforeAdmission = Boolean(effectiveStartDate && item.dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido';
+    const isWeekendDay = Boolean(
+      item.isWk ||
+      item.isWeekend ||
+      item.isSat ||
+      item.isSun ||
+      status === 'sabado' ||
+      status === 'domingo'
+    );
+    const isDiaDescanso =
+      isWeekendDay ||
+      Boolean(item.holidayItem) ||
+      status === 'feriado' ||
+      status === 'recesso';
+    const isBeforeAdmission =
+      Boolean(effectiveStartDate && item.dateStr < effectiveStartDate) ||
+      status === 'pre_admissao' ||
+      status === 'nao_admitido';
     const dayCalc = calculateDayWorkedMinutes(rec, contractSchedule, 5, undefined, isDiaDescanso, undefined, user, effectiveStartDate);
 
     const statusResult = getDayPontoStatus({
@@ -1916,13 +1978,14 @@ export function drawSingleTimecardPage(
       defaultStatus: status,
       isContinuous,
       dateStr: item.dateStr,
-      isWeekend: item.isWk,
-      holidayName,
+      isWeekend: isWeekendDay,
+      holidayName: holidayLabel,
       isDiaDescanso,
       startDate: effectiveStartDate,
       dataAdmissao: effectiveStartDate,
     });
-    const statusText = statusResult.label;
+    const statusText = cleanSingleLine(statusResult.label);
+    const obsText = cleanSingleLine(rec?.note || holidayLabel || '-');
 
     let workedHoursStr = '-';
     if (isBeforeAdmission) {
@@ -1941,7 +2004,7 @@ export function drawSingleTimecardPage(
 
     const dayStr = String(item.dayNumber).padStart(2, '0');
     const dayLabel = item.dayOfWeekLabel || item.dayOfWeekName || item.dayOfWeekShort || '';
-    const dayName = dayLabel.split('-')[0];
+    const dayName = cleanSingleLine(dayLabel.split('-')[0]);
     const preStartBadge = effectiveStartDateBR ? `— Anterior ao início (${effectiveStartDateBR})` : '— Anterior ao início';
 
     if (isBeforeAdmission) {
@@ -1953,7 +2016,7 @@ export function drawSingleTimecardPage(
           '—',
           '—',
           preStartBadge,
-          rec?.note || '-',
+          cleanSingleLine(rec?.note || '-'),
         ];
       }
       return [
@@ -1965,7 +2028,7 @@ export function drawSingleTimecardPage(
         '—',
         '—',
         preStartBadge,
-        rec?.note || '-',
+        cleanSingleLine(rec?.note || '-'),
       ];
     }
 
@@ -1977,7 +2040,7 @@ export function drawSingleTimecardPage(
         rec?.exit2 || rec?.exit1 || '-',
         workedHoursStr,
         statusText,
-        rec?.note || holidayName || '-',
+        obsText,
       ];
     }
 
@@ -1990,40 +2053,63 @@ export function drawSingleTimecardPage(
       rec?.exit2 || '-',
       workedHoursStr,
       statusText,
-      rec?.note || holidayName || '-',
+      obsText,
     ];
   });
 
   const tableHead = isContinuous
     ? [['Dia', 'Sem.', 'Entrada 1', 'Saída 1', 'Horas', 'Status / Ocorrência', 'Observações']]
-    : [['Dia', 'Sem.', 'Entrada 1', 'Saída Almoço', 'Retorno Almoço', 'Saída 2', 'Horas', 'Status / Ocorrência', 'Observações']];
+    : [['Dia', 'Sem.', 'Ent. 1', 'Saída 1', 'Ent. 2', 'Saída 2', 'Horas', 'Status / Ocorrência', 'Observações']];
+
+  // Dynamic vertical sizing so 28–31 day sheets fill ~90–95% of A4 safely on 1 page
+  const pageHeight = 297;
+  const footerLineY = pageHeight - 11; // 286mm (matches applyPageNumbersAndFooters)
+  const hasDigitalSig = Boolean(closingRecord?.signedDigitally);
+  const sigBottomReserve = 8.0; // nome (+3.6) + cargo (+7.0) + descenders
+  const footerClearance = 4.0; // folga limpa acima da linha do rodapé
+  const maxSignatureLineY = footerLineY - footerClearance - sigBottomReserve; // 274mm
+  const desiredOffset = hasDigitalSig ? 15.5 : 12.0;
+  const maxTableBottomY = maxSignatureLineY - desiredOffset; // 258.5mm (assinado) / 262.0mm (padrão)
+  const availableTableHeight = Math.max(120, maxTableBottomY - startY);
+
+  const headFontSize = isContinuous ? 7.8 : 7.5;
+  const headPadV = 1.6;
+  const headLineHeightMm = headFontSize * 1.15 * 0.352778;
+  const estimatedHeadHeight = headLineHeightMm + headPadV * 2 + 0.8;
+
+  const rowCount = Math.max(monthDaysGrid.length, 1);
+  const bodyFontSize = 8.0;
+  const bodyLineHeightMm = bodyFontSize * 1.15 * 0.352778; // ~3.25mm at 8pt
+  // Reserva 1.5mm de folga total para tolerância de arredondamento de bordas do autoTable
+  const targetRowBudget = (availableTableHeight - estimatedHeadHeight - 1.5) / rowCount;
+  const computedPadV = (targetRowBudget - bodyLineHeightMm) / 2;
+  // Mantém padding confortável (1.7–2.0mm quando há espaço; reduz levemente em 31d + banner + assinatura digital)
+  const bodyPadV = Math.max(1.35, Math.min(2.0, Number(computedPadV.toFixed(2))));
+  const bodyMinCellHeight = Math.max(5.2, Math.min(7.2, Number((bodyLineHeightMm + bodyPadV * 2).toFixed(2))));
 
   // Column styles fitting exactly 194mm (8mm margins on A4 portrait)
+  // Wide Status / Ocorrência & Observações keep full RECESSO / FERIADO labels on 1 line at 8pt
   const columnStyles = isContinuous
     ? {
-        0: { cellWidth: 10, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        1: { cellWidth: 16, halign: 'center' as const, fontSize: 7.6 },
-        2: { cellWidth: 22, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.2 },
-        3: { cellWidth: 22, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.2 },
-        4: { cellWidth: 20, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.2 },
-        5: { cellWidth: 54, halign: 'left' as const, fontSize: 7.4 },
-        6: { cellWidth: 50, halign: 'left' as const, fontSize: 7.2 },
+        0: { cellWidth: 8.5, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        1: { cellWidth: 15.5, halign: 'center' as const, fontSize: bodyFontSize },
+        2: { cellWidth: 15.5, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        3: { cellWidth: 15.5, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        4: { cellWidth: 16.0, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        5: { cellWidth: 73.0, halign: 'left' as const, fontSize: bodyFontSize, overflow: 'ellipsize' as const },
+        6: { cellWidth: 50.0, halign: 'left' as const, fontSize: bodyFontSize, overflow: 'ellipsize' as const },
       }
     : {
-        0: { cellWidth: 10, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        1: { cellWidth: 15, halign: 'center' as const, fontSize: 7.6 },
-        2: { cellWidth: 16, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        3: { cellWidth: 16, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        4: { cellWidth: 16, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        5: { cellWidth: 16, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        6: { cellWidth: 18, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: 8.0 },
-        7: { cellWidth: 50, halign: 'left' as const, fontSize: 7.4 },
-        8: { cellWidth: 37, halign: 'left' as const, fontSize: 7.2 },
+        0: { cellWidth: 7.5, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        1: { cellWidth: 14.0, halign: 'center' as const, fontSize: bodyFontSize },
+        2: { cellWidth: 11.0, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        3: { cellWidth: 11.0, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        4: { cellWidth: 11.0, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        5: { cellWidth: 11.0, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        6: { cellWidth: 14.5, halign: 'center' as const, fontStyle: 'bold' as const, fontSize: bodyFontSize },
+        7: { cellWidth: 70.5, halign: 'left' as const, fontSize: bodyFontSize, overflow: 'ellipsize' as const },
+        8: { cellWidth: 43.5, halign: 'left' as const, fontSize: bodyFontSize, overflow: 'ellipsize' as const },
       };
-
-  // Altura das linhas da tabela de registros diários ajustada para 1.55mm (libera respiro no terço inferior)
-  const daysCount = monthDaysGrid.length;
-  const verticalPadding = daysCount <= 28 ? 1.65 : (daysCount <= 29 ? 1.60 : 1.55);
 
   const runAutoTable: any = (autoTable as any)?.default || autoTable;
   runAutoTable(doc, {
@@ -2032,22 +2118,31 @@ export function drawSingleTimecardPage(
     body: tableData,
     theme: 'grid',
     pageBreak: 'avoid',
-    margin: { left: 8, right: 8 },
+    rowPageBreak: 'avoid',
+    margin: { top: 8, bottom: 8, left: 8, right: 8 },
+    styles: {
+      fontSize: bodyFontSize,
+      cellPadding: { top: bodyPadV, bottom: bodyPadV, left: 1.1, right: 1.1 },
+      overflow: 'ellipsize',
+      valign: 'middle',
+    },
     headStyles: {
       fillColor: [15, 23, 42],
       textColor: [255, 255, 255],
       fontStyle: 'bold',
-      fontSize: 8.0,
-      cellPadding: { top: 2.2, bottom: 2.2, left: 1.2, right: 1.2 },
+      fontSize: headFontSize,
+      cellPadding: { top: headPadV, bottom: headPadV, left: 0.6, right: 0.6 },
       halign: 'center',
       valign: 'middle',
       lineWidth: 0.15,
       lineColor: [203, 213, 225],
     },
     bodyStyles: {
-      fontSize: 7.4,
+      fontSize: bodyFontSize,
       textColor: [51, 65, 85],
-      cellPadding: { top: verticalPadding, bottom: verticalPadding, left: 1.2, right: 1.2 },
+      cellPadding: { top: bodyPadV, bottom: bodyPadV, left: 1.1, right: 1.1 },
+      minCellHeight: bodyMinCellHeight,
+      overflow: 'ellipsize',
       valign: 'middle',
       lineWidth: 0.12,
       lineColor: [226, 232, 240],
@@ -2062,6 +2157,7 @@ export function drawSingleTimecardPage(
         if (rawRow) {
           const status = rawRow.record?.status || rawRow.defaultStatus;
           const isBeforeAdmissao = (effectiveStartDate && rawRow.dateStr < effectiveStartDate) || status === 'pre_admissao' || status === 'nao_admitido';
+          const isWeekendRow = Boolean(rawRow.isWk || rawRow.isWeekend || rawRow.isSat || rawRow.isSun || status === 'sabado' || status === 'domingo');
 
           if (isBeforeAdmissao) {
             data.cell.styles.fillColor = [241, 245, 249]; // light slate neutro
@@ -2077,7 +2173,7 @@ export function drawSingleTimecardPage(
           } else if (status === 'feriado' || status === 'recesso') {
             data.cell.styles.fillColor = [236, 253, 245]; // light green
             data.cell.styles.textColor = [6, 95, 70];
-          } else if (rawRow.isWeekend) {
+          } else if (isWeekendRow) {
             data.cell.styles.fillColor = [241, 245, 249]; // slate-100
             data.cell.styles.textColor = [100, 116, 139];
           }
@@ -2086,18 +2182,18 @@ export function drawSingleTimecardPage(
     },
   });
 
-  // 5. Seção de Assinaturas com folga elegante (fixada com segurança em y = 262mm)
-  const finalY = (doc as any).lastAutoTable?.finalY || 232;
-  const lineY = Math.max(finalY + (closingRecord?.signedDigitally ? 14 : 10), 262);
+  // 5. Seção de Assinaturas logo abaixo da tabela (finalY + 12), garantida acima do rodapé da Página 1
+  const finalY = (doc as any).lastAutoTable?.finalY || 215;
+  const lineY = Math.min(finalY + desiredOffset, maxSignatureLineY);
 
   // Digital Signature banner if present
-  if (closingRecord?.signedDigitally) {
+  if (hasDigitalSig) {
     const bannerY = lineY - 10.5;
     doc.setFillColor(236, 253, 245);
     doc.setDrawColor(167, 243, 208);
-    doc.roundedRect(8, bannerY, 194, 6.0, 1, 1, 'FD');
+    doc.roundedRect(8, bannerY, 194, 5.8, 1, 1, 'FD');
 
-    doc.setFontSize(7.0);
+    doc.setFontSize(6.8);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(6, 95, 70);
     doc.text(
@@ -2105,34 +2201,34 @@ export function drawSingleTimecardPage(
         closingRecord.signedAt || ''
       ).toLocaleString('pt-BR')}  |  Hash: ${closingRecord.digitalSignatureHash || 'AUTÊNTICO'}`,
       11,
-      bannerY + 4.0
+      bannerY + 3.9
     );
   }
 
-  // Linhas de assinatura ancoradas em y = 262mm (respiro elegante acima do rodapé em 285mm)
+  // Linhas de assinatura acima do rodapé (rodapé inicia em y = 286mm)
   doc.setDrawColor(148, 163, 184);
   doc.setLineWidth(0.35);
   doc.line(16, lineY, 96, lineY);
   doc.line(114, lineY, 194, lineY);
 
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(51, 65, 85);
-  doc.text(userName, 56, lineY + 3.8, { align: 'center' });
-  doc.setFontSize(7.2);
+  doc.text(userName, 56, lineY + 3.6, { align: 'center' });
+  doc.setFontSize(7.0);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(100, 116, 139);
-  doc.text(`Colaborador(a) / ${userCargo}`, 56, lineY + 7.5, { align: 'center' });
+  doc.text(`Colaborador(a) / ${userCargo}`, 56, lineY + 7.0, { align: 'center' });
 
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(51, 65, 85);
-  doc.text(companyName, 154, lineY + 3.8, { align: 'center' });
-  doc.setFontSize(7.2);
+  doc.text(companyName, 154, lineY + 3.6, { align: 'center' });
+  doc.setFontSize(7.0);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(100, 116, 139);
   const companyShort = companyName.replace(/ - Gestão e Apoio/i, '').trim();
-  doc.text(`Coordenação do Integral / DP ${companyShort || companyName}`, 154, lineY + 7.5, { align: 'center' });
+  doc.text(`Coordenação do Integral / DP ${companyShort || companyName}`, 154, lineY + 7.0, { align: 'center' });
 }
 
 export function generateLivroPontoPDFReport(options: GenerateLivroPontoPDFOptions): PDFGenerationResult {
