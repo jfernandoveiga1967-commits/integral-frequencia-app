@@ -11,7 +11,7 @@ import { canManageStudents, canManageTurmas } from '../utils/authUtils';
 import { sortTurmasPedagogical, getNextAcademicTurma } from '../utils/turmaUtils';
 import { formatDiasFrequencia, ALL_DAYS_OF_WEEK, toISODateString, formatDateBR, formatHorarioSaida, isStudentScheduledForDay, getDayOfWeekFromDate } from '../utils/dateUtils';
 import { formatCurrencyBR } from '../utils/pontoUtils';
-import { Users, UserPlus, FileText, Trash2, Edit3, Check, X, Search, Sparkles, Layers, Plus, Info, ArrowRightLeft, CheckCircle2, ShieldAlert, Loader2, Calendar, CalendarDays, CheckSquare, UserX, UserCheck, Power, AlertCircle, RotateCcw, Clock, BookMarked, Printer, Upload, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, School, FileCheck, Car, BadgeDollarSign, Eraser, TrendingUp, Filter, GraduationCap, Zap, RefreshCw } from 'lucide-react';
+import { Users, UserPlus, FileText, Trash2, Edit3, Check, X, Search, Sparkles, Layers, Plus, Info, ArrowRightLeft, CheckCircle2, ShieldAlert, Loader2, Calendar, CalendarDays, CheckSquare, UserX, UserCheck, Power, AlertCircle, RotateCcw, Clock, BookMarked, Printer, Upload, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, School, FileCheck, Car, BadgeDollarSign, Eraser, TrendingUp, Filter, GraduationCap, Zap, RefreshCw, History } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { writeBatch, doc, collection, getDocs, query, where } from 'firebase/firestore';
 import { db, batchDeleteStudentsFromFirestore, unmarkCloudDeletedStudentIds, registerRecentLocalStudentEdit } from '../firebase';
@@ -20,6 +20,12 @@ import { broadcastSyncEvent } from '../services/syncService';
 import { audit2027Students, purgeSurplus2027Students, isStudentActive, reclassifyKlausTo4thYear } from '../services/studentService';
 import { resolveOfficialPlanFromStudentSchedule, registerExtraDayAvulso, cancelExtraDayAvulso } from '../services/financialService';
 import { registerDaySwap, cancelDaySwap } from '../services/daySwapService';
+import {
+  savePreImportBackupSnapshot,
+  computeE1ImportImpactPreview,
+  E1ImportImpactPreview,
+} from '../services/studentImportAuditService';
+import { StudentImportAuditModal } from './StudentImportAuditModal';
 import {
   consumePendingSofiaScreenFilter,
   SOFIA_SCREEN_FILTER_EVENT,
@@ -373,6 +379,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
   const [e1ParsedStudents, setE1ParsedStudents] = useState<E1ExtractedStudent[]>([]);
   const [expandedTurmaDetails, setExpandedTurmaDetails] = useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  // Auditoria/Reversão e Confirmação Obrigatória de Importação
+  const [showImportAuditModal, setShowImportAuditModal] = useState(false);
+  const [pendingE1Preview, setPendingE1Preview] = useState<E1ImportImpactPreview | null>(null);
+  const [pendingManualNames, setPendingManualNames] = useState<string[] | null>(null);
+  const [confirmImportChecked, setConfirmImportChecked] = useState(false);
+  const [preserveAbsentOnImport, setPreserveAbsentOnImport] = useState(true);
+  const [preserveInactiveOnImport, setPreserveInactiveOnImport] = useState(true);
 
   const e1TurmaCounts = React.useMemo(() => {
     const counts: Record<string, number> = {};
@@ -2071,256 +2085,35 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     e.preventDefault();
     setBatchFormError(null);
 
-    // Caso 1: Importação Multi-Turmas do Sistema E1 (Reconciliação Estrita com o Arquivo)
+    // Caso 1: Importação Multi-Turmas do Sistema E1 — exige confirmação prévia obrigatória com resumo de impacto
     if (e1ParsedStudents.length > 0) {
-      setIsSavingBatch(true);
-      try {
-        const targetYear = selectedAnoLetivo;
-        const targetTabela = getTabelaPlanosPorAno(targetYear);
-        const defaultPlanoKey: PlanoContratualType = 'Integral Semana (18:30h)';
-        const defaultPlanoInfo = targetTabela[defaultPlanoKey];
-
-        const validStudentsToSave = e1ParsedStudents.filter(
-          (st) => st.turma && st.turma.trim() && !isHeaderOrSystemText(st.name) && isStudentNameCell(st.name)
-        );
-
-        if (validStudentsToSave.length === 0) {
-          setBatchFormError('Nenhum aluno válido foi encontrado no arquivo E1 selecionado. Nenhuma alteração foi realizada.');
-          setIsSavingBatch(false);
-          return;
-        }
-
-        const currentLocal = loadStudents();
-        const existingYearDocsMap = new Map<string, Student>();
-
-        const registerExistingDoc = (raw: Partial<Student> & { id?: string }) => {
-          if (!raw || !raw.id) return;
-          const docYear = raw.anoLetivo !== undefined && raw.anoLetivo !== null ? Number(raw.anoLetivo) : 2026;
-          if (docYear !== targetYear) return;
-          const normalized = normalizeStudent({ ...raw, id: String(raw.id), anoLetivo: docYear });
-          const prev = existingYearDocsMap.get(normalized.id);
-          if (!prev) {
-            existingYearDocsMap.set(normalized.id, normalized);
-          } else {
-            const prevTime = prev.updatedAt ? new Date(prev.updatedAt).getTime() : 0;
-            const nextTime = normalized.updatedAt ? new Date(normalized.updatedAt).getTime() : 0;
-            if (nextTime >= prevTime) {
-              existingYearDocsMap.set(normalized.id, normalized);
-            }
-          }
-        };
-
-        currentLocal.forEach(registerExistingDoc);
-        (students || []).forEach(registerExistingDoc);
-
-        try {
-          const [alunosSnap, studentsSnap] = await Promise.all([
-            getDocs(query(collection(db, 'alunos'), where('anoLetivo', '==', targetYear))),
-            getDocs(query(collection(db, 'students'), where('anoLetivo', '==', targetYear))),
-          ]);
-          alunosSnap.forEach((docSnap) => {
-            registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
-          });
-          studentsSnap.forEach((docSnap) => {
-            registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
-          });
-        } catch (queryErr) {
-          console.warn('Aviso ao consultar alunos existentes no Firestore durante reconciliação E1:', queryErr);
-        }
-
-        const allExistingYearDocs = Array.from(existingYearDocsMap.values()).sort((a, b) => {
-          const aPref = a.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
-          const bPref = b.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
-          if (aPref !== bPref) return aPref - bPref;
-          const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-          const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-          return bTime - aTime;
-        });
-
-        const regularExistingYearDocs = allExistingYearDocs.filter(
-          (ex) => (ex.tipoContrato || 'regular') !== 'avulso'
-        );
-
-        // Mapa de desduplicação interna do próprio lote sendo importado
-        const batchUpsertMap = new Map<string, Student>();
-        const nowIso = new Date().toISOString();
-
-        validStudentsToSave.forEach((st) => {
-          const cleanName = sanitizeE1String(st.name);
-          const normName = normalizeStudentNameForMatching(cleanName);
-          const cleanMat = cleanMatriculaValue(st.matricula);
-          const cleanTurma = mapE1TurmaNameToOfficial(st.turma) as TurmaType;
-
-          // Busca por aluno regular pré-existente no mesmo ano letivo (nunca sobrescreve ocorrências avulsas)
-          const existingMatch = regularExistingYearDocs.find((ex) => {
-            const exCleanMat = ex.matricula ? cleanMatriculaValue(ex.matricula) : '';
-            if (cleanMat && isNumericMatricula(cleanMat) && exCleanMat && isNumericMatricula(exCleanMat)) {
-              return cleanMat === exCleanMat;
-            }
-            const exNormName = normalizeStudentNameForMatching(ex.name);
-            return Boolean(exNormName && normName && exNormName === normName);
-          });
-
-          // Trava de Unicidade Rígida: se já existir, preserva o ID canônico principal;
-          // se for novo, gera ID determinístico padronizado (aluno_${targetYear}_${ra || nome})
-          const studentId = existingMatch?.id || generateDeterministicStudentId(targetYear, cleanMat, cleanName);
-
-          // Preserva valores customizados pré-existentes (bolsa, planos, horários, atividades)
-          const resolvedDias = existingMatch?.diasFrequencia && existingMatch.diasFrequencia.length > 0
-            ? existingMatch.diasFrequencia
-            : (batchDiasFrequencia && batchDiasFrequencia.length > 0
-              ? batchDiasFrequencia
-              : (['segunda', 'terca', 'quarta', 'quinta', 'sexta'] as DayOfWeek[]));
-          const resolvedBatchSchedulePlan = resolveOfficialPlanFromStudentSchedule(
-            {
-              anoLetivo: targetYear,
-              tipoContrato: existingMatch?.tipoContrato || 'regular',
-              diasFrequencia: resolvedDias,
-              diasContratados: existingMatch?.diasContratados,
-              horariosSaida: existingMatch?.horariosSaida || {},
-              planoContratual: existingMatch?.planoContratual,
-              valorPlanoBase: existingMatch?.valorPlanoBase,
-              horarioPermanenciaLimite: existingMatch?.horarioPermanenciaLimite,
-            },
-            targetYear
-          );
-          const baseVal = existingMatch?.valorPlanoBase ?? resolvedBatchSchedulePlan.valorBase;
-          const descVal = existingMatch?.descontoBolsa ?? 0;
-          const finalVal = existingMatch?.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal);
-
-          const studentObj: Student = {
-            ...(existingMatch || {}),
-            id: studentId,
-            matricula: cleanMat || existingMatch?.matricula || '',
-            name: cleanName,
-            turma: cleanTurma,
-            anoLetivo: targetYear,
-            activities: existingMatch?.activities && existingMatch.activities.length > 0 ? existingMatch.activities : ['Rotina'],
-            tipoSaida: existingMatch?.tipoSaida || 'PAIS',
-            status: 'ativo',
-            statusMatricula: 'ativo',
-            inactivationDate: '',
-            inactivationReason: '',
-            tipoContrato: existingMatch?.tipoContrato || 'regular',
-            diasFrequencia: resolvedDias,
-            horariosSaida: existingMatch?.horariosSaida || {},
-            planoContratual: existingMatch?.planoContratual || resolvedBatchSchedulePlan.planoContratual,
-            horarioPermanenciaLimite: existingMatch?.horarioPermanenciaLimite || resolvedBatchSchedulePlan.horarioPadrao,
-            valorPlanoBase: baseVal,
-            descontoBolsa: descVal,
-            valorMensalidadeFinal: finalVal,
-            updatedAt: nowIso,
-          };
-
-          batchUpsertMap.set(studentId, studentObj);
-        });
-
-        const newStudentsList = Array.from(batchUpsertMap.values());
-        const keptIds = new Set(newStudentsList.map((s) => s.id));
-        const idsToExclude = regularExistingYearDocs
-          .map((ex) => ex.id)
-          .filter((id) => !keptIds.has(id));
-
-        const excludedUniqueStudents = new Set<string>();
-        regularExistingYearDocs.forEach((ex) => {
-          if (!keptIds.has(ex.id)) {
-            const norm = normalizeStudentNameForMatching(ex.name);
-            const matchedInNew = newStudentsList.some(
-              (ns) => normalizeStudentNameForMatching(ns.name) === norm
-            );
-            if (!matchedInNew && norm) {
-              excludedUniqueStudents.add(norm);
-            }
-          }
-        });
-
-        // Garante que alunos constantes no novo arquivo E1 (inclusive eventuais reativações) não permaneçam bloqueados na lista de exclusões
-        await unmarkCloudDeletedStudentIds(Array.from(keptIds));
-        newStudentsList.forEach((student) => registerRecentLocalStudentEdit(student));
-
-        // Gravação atômica em lotes (writeBatch) no Firestore (coleções 'alunos' e 'students')
-        const BATCH_CHUNK_SIZE = 150;
-        for (let i = 0; i < newStudentsList.length; i += BATCH_CHUNK_SIZE) {
-          const chunk = newStudentsList.slice(i, i + BATCH_CHUNK_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach((student) => {
-            const baseVal = student.valorPlanoBase ?? defaultPlanoInfo.valorBase;
-            const descVal = student.descontoBolsa ?? 0;
-            const payload = {
-              id: student.id,
-              matricula: student.matricula || student.id,
-              name: student.name,
-              turma: student.turma,
-              anoLetivo: student.anoLetivo,
-              activities: student.activities || ['Rotina'],
-              tipoSaida: student.tipoSaida || 'PAIS',
-              status: 'ativo',
-              statusMatricula: 'ativo',
-              inactivationDate: '',
-              inactivationReason: '',
-              tipoContrato: student.tipoContrato || 'regular',
-              diasFrequencia: student.diasFrequencia,
-              horariosSaida: student.horariosSaida || {},
-              planoContratual: student.planoContratual || defaultPlanoKey,
-              horarioPermanenciaLimite: student.horarioPermanenciaLimite || defaultPlanoInfo.horarioPadrao,
-              valorPlanoBase: baseVal,
-              descontoBolsa: descVal,
-              valorMensalidadeFinal: student.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal),
-              updatedAt: nowIso,
-            };
-            batch.set(doc(db, 'alunos', student.id), payload, { merge: true });
-            batch.set(doc(db, 'students', student.id), payload, { merge: true });
-          });
-          await batch.commit();
-        }
-
-        // Reconciliação estrita: exclui do Firestore e da lista local qualquer matrícula regular do ano letivo que não conste no novo arquivo E1 (e eventuais IDs duplicados legados)
-        if (idsToExclude.length > 0) {
-          await batchDeleteStudentsFromFirestore(idsToExclude);
-        }
-
-        // Atualiza o cache local e o estado global mantendo estritamente outros anos letivos + contratos avulsos + a lista fiel do E1
-        const preservedOtherStudents = currentLocal.filter((s) => {
-          if (!s || !s.id) return false;
-          const sYear = s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026;
-          if (sYear !== targetYear) return true;
-          if ((s.tipoContrato || 'regular') === 'avulso') return true;
-          return false;
-        });
-
-        const updatedMap = new Map<string, Student>();
-        preservedOtherStudents.forEach((s) => updatedMap.set(s.id, s));
-        newStudentsList.forEach((s) => updatedMap.set(s.id, s));
-        const updatedList = Array.from(updatedMap.values());
-
-        saveStudents(updatedList);
-        setStudents(updatedList);
-        onStudentsReplaced?.(updatedList);
-        broadcastSyncEvent('SYNC_STUDENTS', updatedList);
-
-        // Limpeza dos estados do modal e feedback
-        setE1ParsedStudents([]);
-        setUploadedFileName(null);
-        setBatchNamesText('');
-        setShowBatchForm(false);
-        const removedAbsentCount = excludedUniqueStudents.size;
-        setToastMsg({
-          text:
-            removedAbsentCount > 0
-              ? `Lista fiel E1 (${targetYear}) aplicada: ${newStudentsList.length} alunos implantados e ${removedAbsentCount} ausentes do arquivo excluídos.`
-              : `Lista fiel E1 (${targetYear}) aplicada com sucesso: exatamente ${newStudentsList.length} alunos registrados.`,
-          type: 'success',
-        });
-      } catch (err: any) {
-        console.error('Erro na gravação em lote no Firestore:', err);
-        setBatchFormError(err?.message || 'Erro ao gravar alunos no Firestore. Verifique sua conexão e tente novamente.');
-      } finally {
-        setIsSavingBatch(false);
+      const validStudentsToSave = e1ParsedStudents.filter(
+        (st) => st.turma && st.turma.trim() && !isHeaderOrSystemText(st.name) && isStudentNameCell(st.name)
+      );
+      if (validStudentsToSave.length === 0) {
+        setBatchFormError('Nenhum aluno válido foi encontrado no arquivo E1 selecionado. Nenhuma alteração foi realizada.');
+        return;
       }
+
+      const normalizedForPreview = validStudentsToSave.map((st) => ({
+        name: sanitizeE1String(st.name),
+        turma: mapE1TurmaNameToOfficial(st.turma) as string,
+        matricula: cleanMatriculaValue(st.matricula),
+      }));
+      const preview = computeE1ImportImpactPreview(
+        normalizedForPreview,
+        students || loadStudents(),
+        selectedAnoLetivo
+      );
+      setConfirmImportChecked(false);
+      setPreserveAbsentOnImport(true);
+      setPreserveInactiveOnImport(true);
+      setPendingManualNames(null);
+      setPendingE1Preview(preview);
       return;
     }
 
-    // Caso 2: Importação Manual por Nomes (fallback)
+    // Caso 2: Importação Manual por Nomes — exige confirmação prévia obrigatória
     const names = batchNamesText
       .split('\n')
       .map((n) => sanitizeE1String(n.trim()))
@@ -2334,17 +2127,320 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
       setBatchFormError('Você só tem permissão para importar alunos nas suas turmas vinculadas.');
       return;
     }
+    setConfirmImportChecked(false);
+    setPendingE1Preview(null);
+    setPendingManualNames(names);
+  };
+
+  const executeConfirmedE1BatchImport = async () => {
+    setBatchFormError(null);
     setIsSavingBatch(true);
     try {
+      const targetYear = selectedAnoLetivo;
+      const targetTabela = getTabelaPlanosPorAno(targetYear);
+      const defaultPlanoKey: PlanoContratualType = 'Integral Semana (18:30h)';
+      const defaultPlanoInfo = targetTabela[defaultPlanoKey];
+
+      const validStudentsToSave = e1ParsedStudents.filter(
+        (st) => st.turma && st.turma.trim() && !isHeaderOrSystemText(st.name) && isStudentNameCell(st.name)
+      );
+
+      if (validStudentsToSave.length === 0) {
+        setBatchFormError('Nenhum aluno válido foi encontrado no arquivo E1 selecionado. Nenhuma alteração foi realizada.');
+        setPendingE1Preview(null);
+        return;
+      }
+
+      const currentLocal = loadStudents();
+      const existingYearDocsMap = new Map<string, Student>();
+
+      const registerExistingDoc = (raw: Partial<Student> & { id?: string }) => {
+        if (!raw || !raw.id) return;
+        const docYear = raw.anoLetivo !== undefined && raw.anoLetivo !== null ? Number(raw.anoLetivo) : 2026;
+        if (docYear !== targetYear) return;
+        const normalized = normalizeStudent({ ...raw, id: String(raw.id), anoLetivo: docYear });
+        const prev = existingYearDocsMap.get(normalized.id);
+        if (!prev) {
+          existingYearDocsMap.set(normalized.id, normalized);
+        } else {
+          const prevTime = prev.updatedAt ? new Date(prev.updatedAt).getTime() : 0;
+          const nextTime = normalized.updatedAt ? new Date(normalized.updatedAt).getTime() : 0;
+          if (nextTime >= prevTime) {
+            existingYearDocsMap.set(normalized.id, normalized);
+          }
+        }
+      };
+
+      currentLocal.forEach(registerExistingDoc);
+      (students || []).forEach(registerExistingDoc);
+
+      try {
+        const [alunosSnap, studentsSnap] = await Promise.all([
+          getDocs(query(collection(db, 'alunos'), where('anoLetivo', '==', targetYear))),
+          getDocs(query(collection(db, 'students'), where('anoLetivo', '==', targetYear))),
+        ]);
+        alunosSnap.forEach((docSnap) => {
+          registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
+        });
+        studentsSnap.forEach((docSnap) => {
+          registerExistingDoc({ ...(docSnap.data() as any), id: docSnap.id });
+        });
+      } catch (queryErr) {
+        console.warn('Aviso ao consultar alunos existentes no Firestore durante reconciliação E1:', queryErr);
+      }
+
+      const allExistingYearDocs = Array.from(existingYearDocsMap.values()).sort((a, b) => {
+        const aPref = a.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
+        const bPref = b.id.startsWith(`aluno_${targetYear}_`) ? 0 : 1;
+        if (aPref !== bPref) return aPref - bPref;
+        const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
+        const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
+        return bTime - aTime;
+      });
+
+      const regularExistingYearDocs = allExistingYearDocs.filter(
+        (ex) => (ex.tipoContrato || 'regular') !== 'avulso'
+      );
+
+      // Mapa de desduplicação interna do próprio lote sendo importado
+      const batchUpsertMap = new Map<string, Student>();
+      const nowIso = new Date().toISOString();
+      const importBatchId = `e1_${targetYear}_${Date.now()}`;
+      const createdIds: string[] = [];
+      const updatedIds: string[] = [];
+      let skippedInactiveCount = 0;
+
+      validStudentsToSave.forEach((st) => {
+        const cleanName = sanitizeE1String(st.name);
+        const normName = normalizeStudentNameForMatching(cleanName);
+        const cleanMat = cleanMatriculaValue(st.matricula);
+        const cleanTurma = mapE1TurmaNameToOfficial(st.turma) as TurmaType;
+
+        // Busca por aluno regular pré-existente no mesmo ano letivo (nunca sobrescreve ocorrências avulsas)
+        const existingMatch = regularExistingYearDocs.find((ex) => {
+          const exCleanMat = ex.matricula ? cleanMatriculaValue(ex.matricula) : '';
+          if (cleanMat && isNumericMatricula(cleanMat) && exCleanMat && isNumericMatricula(exCleanMat)) {
+            return cleanMat === exCleanMat;
+          }
+          const exNormName = normalizeStudentNameForMatching(ex.name);
+          return Boolean(exNormName && normName && exNormName === normName);
+        });
+
+        if (existingMatch && preserveInactiveOnImport && !isStudentActive(existingMatch)) {
+          skippedInactiveCount += 1;
+          return;
+        }
+
+        const studentId = existingMatch?.id || generateDeterministicStudentId(targetYear, cleanMat, cleanName);
+        if (existingMatch) updatedIds.push(studentId);
+        else createdIds.push(studentId);
+
+        const resolvedDias = existingMatch?.diasFrequencia && existingMatch.diasFrequencia.length > 0
+          ? existingMatch.diasFrequencia
+          : (batchDiasFrequencia && batchDiasFrequencia.length > 0
+            ? batchDiasFrequencia
+            : (['segunda', 'terca', 'quarta', 'quinta', 'sexta'] as DayOfWeek[]));
+        const resolvedBatchSchedulePlan = resolveOfficialPlanFromStudentSchedule(
+          {
+            anoLetivo: targetYear,
+            tipoContrato: existingMatch?.tipoContrato || 'regular',
+            diasFrequencia: resolvedDias,
+            diasContratados: existingMatch?.diasContratados,
+            horariosSaida: existingMatch?.horariosSaida || {},
+            planoContratual: existingMatch?.planoContratual,
+            valorPlanoBase: existingMatch?.valorPlanoBase,
+            horarioPermanenciaLimite: existingMatch?.horarioPermanenciaLimite,
+          },
+          targetYear
+        );
+        const baseVal = existingMatch?.valorPlanoBase ?? resolvedBatchSchedulePlan.valorBase;
+        const descVal = existingMatch?.descontoBolsa ?? 0;
+        const finalVal = existingMatch?.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal);
+
+        const studentObj: Student = {
+          ...(existingMatch || {}),
+          id: studentId,
+          matricula: cleanMat || existingMatch?.matricula || '',
+          name: cleanName,
+          turma: cleanTurma,
+          anoLetivo: targetYear,
+          activities: existingMatch?.activities && existingMatch.activities.length > 0 ? existingMatch.activities : ['Rotina'],
+          tipoSaida: existingMatch?.tipoSaida || 'PAIS',
+          status: 'ativo',
+          statusMatricula: 'ativo',
+          inactivationDate: '',
+          inactivationReason: '',
+          tipoContrato: existingMatch?.tipoContrato || 'regular',
+          diasFrequencia: resolvedDias,
+          horariosSaida: existingMatch?.horariosSaida || {},
+          planoContratual: existingMatch?.planoContratual || resolvedBatchSchedulePlan.planoContratual,
+          horarioPermanenciaLimite: existingMatch?.horarioPermanenciaLimite || resolvedBatchSchedulePlan.horarioPadrao,
+          valorPlanoBase: baseVal,
+          descontoBolsa: descVal,
+          valorMensalidadeFinal: finalVal,
+          origemImportacao: 'E1_BATCH',
+          importBatchId,
+          importedAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        batchUpsertMap.set(studentId, studentObj);
+      });
+
+      const newStudentsList = Array.from(batchUpsertMap.values());
+      const keptIds = new Set(newStudentsList.map((s) => s.id));
+      const idsToExclude = preserveAbsentOnImport
+        ? []
+        : regularExistingYearDocs
+            .map((ex) => ex.id)
+            .filter((id) => !keptIds.has(id));
+
+      // BACKUP AUTOMÁTICO PRÉ-IMPORTAÇÃO (antes de gravar ou excluir qualquer documento)
+      await savePreImportBackupSnapshot({
+        batchId: importBatchId,
+        anoLetivo: targetYear,
+        createdAt: nowIso,
+        source: 'E1_BATCH',
+        fileName: uploadedFileName || `e1_${targetYear}.xls`,
+        actorName: currentUser?.name || currentUser?.email || 'Coordenador',
+        previousStudents: allExistingYearDocs,
+        createdIds: Array.from(new Set(createdIds)),
+        updatedIds: Array.from(new Set(updatedIds)),
+        deletedIds: idsToExclude,
+      });
+
+      const excludedUniqueStudents = new Set<string>();
+      if (!preserveAbsentOnImport) {
+        regularExistingYearDocs.forEach((ex) => {
+          if (!keptIds.has(ex.id)) {
+            const norm = normalizeStudentNameForMatching(ex.name);
+            const matchedInNew = newStudentsList.some(
+              (ns) => normalizeStudentNameForMatching(ns.name) === norm
+            );
+            if (!matchedInNew && norm) {
+              excludedUniqueStudents.add(norm);
+            }
+          }
+        });
+      }
+
+      await unmarkCloudDeletedStudentIds(Array.from(keptIds));
+      newStudentsList.forEach((student) => registerRecentLocalStudentEdit(student));
+
+      const BATCH_CHUNK_SIZE = 150;
+      for (let i = 0; i < newStudentsList.length; i += BATCH_CHUNK_SIZE) {
+        const chunk = newStudentsList.slice(i, i + BATCH_CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((student) => {
+          const baseVal = student.valorPlanoBase ?? defaultPlanoInfo.valorBase;
+          const descVal = student.descontoBolsa ?? 0;
+          const payload = {
+            id: student.id,
+            matricula: student.matricula || student.id,
+            name: student.name,
+            turma: student.turma,
+            anoLetivo: student.anoLetivo,
+            activities: student.activities || ['Rotina'],
+            tipoSaida: student.tipoSaida || 'PAIS',
+            status: 'ativo',
+            statusMatricula: 'ativo',
+            inactivationDate: '',
+            inactivationReason: '',
+            tipoContrato: student.tipoContrato || 'regular',
+            diasFrequencia: student.diasFrequencia,
+            horariosSaida: student.horariosSaida || {},
+            planoContratual: student.planoContratual || defaultPlanoKey,
+            horarioPermanenciaLimite: student.horarioPermanenciaLimite || defaultPlanoInfo.horarioPadrao,
+            valorPlanoBase: baseVal,
+            descontoBolsa: descVal,
+            valorMensalidadeFinal: student.valorMensalidadeFinal ?? Math.max(0, baseVal - descVal),
+            origemImportacao: 'E1_BATCH',
+            importBatchId,
+            importedAt: nowIso,
+            updatedAt: nowIso,
+          };
+          batch.set(doc(db, 'alunos', student.id), payload, { merge: true });
+          batch.set(doc(db, 'students', student.id), payload, { merge: true });
+        });
+        await batch.commit();
+      }
+
+      if (idsToExclude.length > 0) {
+        await batchDeleteStudentsFromFirestore(idsToExclude);
+      }
+
+      const excludedSet = new Set(idsToExclude);
+      const updatedMap = new Map<string, Student>();
+      currentLocal.forEach((s) => {
+        if (!s || !s.id) return;
+        const sYear = s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026;
+        if (sYear !== targetYear || (s.tipoContrato || 'regular') === 'avulso') {
+          updatedMap.set(s.id, s);
+        } else if (preserveAbsentOnImport || !excludedSet.has(s.id)) {
+          updatedMap.set(s.id, s);
+        }
+      });
+      newStudentsList.forEach((s) => updatedMap.set(s.id, s));
+      const updatedList = Array.from(updatedMap.values());
+
+      saveStudents(updatedList);
+      setStudents(updatedList);
+      onStudentsReplaced?.(updatedList);
+      broadcastSyncEvent('SYNC_STUDENTS', updatedList);
+
+      setPendingE1Preview(null);
+      setE1ParsedStudents([]);
+      setUploadedFileName(null);
+      setBatchNamesText('');
+      setShowBatchForm(false);
+      const removedAbsentCount = excludedUniqueStudents.size;
+      const summaryParts = [`${newStudentsList.length} gravados (${createdIds.length} novos, ${updatedIds.length} atualizados)`];
+      if (skippedInactiveCount > 0) summaryParts.push(`${skippedInactiveCount} inativos preservados`);
+      if (removedAbsentCount > 0) summaryParts.push(`${removedAbsentCount} ausentes excluídos`);
+      setToastMsg({
+        text: `Importação E1 (${targetYear}) concluída: ${summaryParts.join(' • ')}. Backup automático salvo.`,
+        type: 'success',
+      });
+    } catch (err: any) {
+      console.error('Erro na gravação em lote no Firestore:', err);
+      setBatchFormError(err?.message || 'Erro ao gravar alunos no Firestore. Verifique sua conexão e tente novamente.');
+      setPendingE1Preview(null);
+    } finally {
+      setIsSavingBatch(false);
+    }
+  };
+
+  const executeConfirmedManualBatchImport = async () => {
+    if (!pendingManualNames || pendingManualNames.length === 0) return;
+    setIsSavingBatch(true);
+    try {
+      const currentLocal = loadStudents();
+      const targetYear = selectedAnoLetivo;
+      await savePreImportBackupSnapshot({
+        batchId: `manual_${targetYear}_${Date.now()}`,
+        anoLetivo: targetYear,
+        createdAt: new Date().toISOString(),
+        source: 'MANUAL_BATCH',
+        fileName: `manual_${batchTurma}`,
+        actorName: currentUser?.name || currentUser?.email || 'Coordenador',
+        previousStudents: currentLocal.filter(
+          (s) => (s.anoLetivo !== undefined && s.anoLetivo !== null ? Number(s.anoLetivo) : 2026) === targetYear
+        ),
+        createdIds: [],
+        updatedIds: [],
+        deletedIds: [],
+      });
+
       const finalActivities = batchActivities.includes('Rotina')
         ? Array.from(new Set(batchActivities))
         : ['Rotina', ...Array.from(new Set(batchActivities))];
 
       if (onBatchAddStudents) {
         await Promise.resolve(
-          onBatchAddStudents(names, batchTurma, finalActivities, batchDiasFrequencia)
+          onBatchAddStudents(pendingManualNames, batchTurma, finalActivities, batchDiasFrequencia)
         );
       }
+      setPendingManualNames(null);
       setBatchNamesText('');
       setBatchDiasFrequencia(['segunda', 'terca', 'quarta', 'quinta', 'sexta']);
       setShowBatchForm(false);
@@ -2352,6 +2448,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
     } catch (err: any) {
       console.error('Error importing batch students:', err);
       setBatchFormError(err?.message || 'Erro ao importar alunos em lote. Tente novamente.');
+      setPendingManualNames(null);
     } finally {
       setIsSavingBatch(false);
     }
@@ -2684,6 +2781,18 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
                 <FileText className="w-4 h-4 text-indigo-400" />
                 <span>+ Importar Lote (E1)</span>
               </button>
+
+              {isCoordenador && (
+                <button
+                  type="button"
+                  onClick={() => setShowImportAuditModal(true)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-bold text-rose-200 bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/40 transition-all cursor-pointer flex items-center space-x-1.5"
+                  title="Auditar lotes importados por timestamp, conferir evidências e reverter importações indevidas"
+                >
+                  <History className="w-4 h-4 text-rose-300" />
+                  <span>Auditar / Reverter Importação</span>
+                </button>
+              )}
             </>
           )}
         </div>
@@ -6291,6 +6400,200 @@ export const StudentManager: React.FC<StudentManagerProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal: Confirmação Obrigatória Pré-Importação E1 */}
+      {pendingE1Preview && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/75 p-3 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-xl max-h-[90dvh] flex flex-col overflow-hidden">
+            <div className="flex items-start justify-between p-4 sm:p-5 border-b border-slate-200 bg-slate-50 shrink-0">
+              <div className="flex items-start space-x-3">
+                <div className="p-2 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                    Confirmar Importação E1 — Ano Letivo {selectedAnoLetivo}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Confira o impacto exato antes de gravar no Firestore. Um backup automático será salvo antes da alteração.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingBatch}
+                onClick={() => setPendingE1Preview(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-3 overflow-y-auto text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                  <span className="text-[10px] font-bold uppercase text-slate-500 block">No Arquivo</span>
+                  <span className="text-lg font-black text-slate-900">{pendingE1Preview.totalInFile}</span>
+                </div>
+                <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-2.5">
+                  <span className="text-[10px] font-bold uppercase text-indigo-700 block">Novos a Criar</span>
+                  <span className="text-lg font-black text-indigo-800">{pendingE1Preview.newStudents.length}</span>
+                </div>
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                  <span className="text-[10px] font-bold uppercase text-amber-700 block">Inativos no Lote</span>
+                  <span className="text-lg font-black text-amber-800">{pendingE1Preview.inactiveToReactivate.length}</span>
+                </div>
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-2.5">
+                  <span className="text-[10px] font-bold uppercase text-rose-700 block">Ausentes do Arq.</span>
+                  <span className="text-lg font-black text-rose-800">{pendingE1Preview.absentToDelete.length}</span>
+                </div>
+              </div>
+
+              {pendingE1Preview.isMassImportRisk && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-900 space-y-1">
+                  <p className="font-bold flex items-center space-x-1.5">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>Atenção: impacto elevado detectado!</span>
+                  </p>
+                  <p className="text-[11px]">
+                    Verifique se este arquivo do Sistema E1 contém <strong>somente alunos matriculados no Programa Integral</strong> (e não toda a escola). Atualmente há <strong>{pendingE1Preview.currentActiveCount}</strong> alunos ativos em {selectedAnoLetivo}.
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-2 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                <label className="flex items-start space-x-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={preserveAbsentOnImport}
+                    onChange={(e) => setPreserveAbsentOnImport(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>Preservar alunos atuais ausentes do arquivo</strong> (não excluir os {pendingE1Preview.absentToDelete.length} registros que não constam no relatório).
+                  </span>
+                </label>
+                <label className="flex items-start space-x-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={preserveInactiveOnImport}
+                    onChange={(e) => setPreserveInactiveOnImport(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>Não reativar alunos atualmente inativos/cancelados</strong> ({pendingE1Preview.inactiveToReactivate.length} encontrados neste arquivo).
+                  </span>
+                </label>
+              </div>
+
+              <label className="flex items-start space-x-2 p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-950 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmImportChecked}
+                  onChange={(e) => setConfirmImportChecked(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Confirmo que conferi a prévia acima e que desejo gravar estes alunos nas turmas do Programa Integral ({selectedAnoLetivo}).
+                </span>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 p-4 border-t border-slate-200 bg-slate-50 shrink-0">
+              <button
+                type="button"
+                disabled={isSavingBatch}
+                onClick={() => setPendingE1Preview(null)}
+                className="px-4 py-2 text-xs font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!confirmImportChecked || isSavingBatch}
+                onClick={executeConfirmedE1BatchImport}
+                className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isSavingBatch ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Salvando Backup e Importando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>Confirmar e Importar ({pendingE1Preview.totalInFile})</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirmação Obrigatória Pré-Importação Manual */}
+      {pendingManualNames && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/75 p-3 sm:p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start space-x-3">
+              <div className="p-2 bg-indigo-100 text-indigo-700 rounded-xl shrink-0">
+                <Users className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  Confirmar Cadastro Manual em Lote
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Serão cadastrados <strong>{pendingManualNames.length} alunos</strong> na turma <strong>{batchTurma}</strong> (Ano Letivo {selectedAnoLetivo}). Um backup automático será salvo antes da operação.
+                </p>
+              </div>
+            </div>
+            <label className="flex items-start space-x-2 text-xs text-slate-700 cursor-pointer bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <input
+                type="checkbox"
+                checked={confirmImportChecked}
+                onChange={(e) => setConfirmImportChecked(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>Confirmo que todos os nomes pertencem ao Programa Integral.</span>
+            </label>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isSavingBatch}
+                onClick={() => setPendingManualNames(null)}
+                className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!confirmImportChecked || isSavingBatch}
+                onClick={executeConfirmedManualBatchImport}
+                className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl cursor-pointer disabled:opacity-50 flex items-center space-x-1.5"
+              >
+                {isSavingBatch ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                <span>Confirmar ({pendingManualNames.length})</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Auditoria e Reversão Segura de Importações */}
+      <StudentImportAuditModal
+        isOpen={showImportAuditModal}
+        onClose={() => setShowImportAuditModal(false)}
+        initialAnoLetivo={selectedAnoLetivo}
+        students={students || []}
+        records={records || []}
+        actorName={currentUser?.name || currentUser?.email || 'Coordenador'}
+        onStudentsUpdated={(updatedList) => {
+          setStudents(updatedList);
+          onStudentsReplaced?.(updatedList);
+        }}
+        onNotify={(msg) => setToastMsg(msg)}
+      />
 
       {/* Modal: Registrar Dia Extra Avulso */}
       {extraDayModalStudent && (() => {

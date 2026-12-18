@@ -598,6 +598,15 @@ export function normalizeStudent(
       Array.isArray(s.trocasDias) ? s.trocasDias : existingStudent?.trocasDias
     ),
     notes,
+    ...(s.origemImportacao || fallback?.origemImportacao
+      ? { origemImportacao: String(s.origemImportacao || fallback?.origemImportacao) }
+      : {}),
+    ...(s.importBatchId || fallback?.importBatchId
+      ? { importBatchId: String(s.importBatchId || fallback?.importBatchId) }
+      : {}),
+    ...(normalizeUpdatedAtIso(s.importedAt || fallback?.importedAt)
+      ? { importedAt: normalizeUpdatedAtIso(s.importedAt || fallback?.importedAt) }
+      : {}),
     ...(updatedAt ? { updatedAt } : {}),
   };
 }

@@ -207,6 +207,9 @@ export interface Student {
   valorExtras?: number; // Alias de compatibilidade
   diasExtrasAvulsos?: ExtraDayRecord[]; // Dias Extras Avulsos pontuais (não alteram o plano mensal nem a grade fixa)
   trocasDias?: DaySwapRecord[]; // Trocas / permutas pontuais de dia (sem cobrança adicional e sem alterar a grade fixa)
+  origemImportacao?: string; // ex: 'E1_BATCH' | 'MANUAL_BATCH'
+  importBatchId?: string; // ID único do lote de importação para auditoria e reversão
+  importedAt?: string; // Timestamp ISO da importação
   updatedAt?: string; // Data/hora da última atualização
 }
 
